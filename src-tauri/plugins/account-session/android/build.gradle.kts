@@ -33,18 +33,13 @@ abstract class BuildSingBox @Inject constructor(
     }
 }
 
-// GeckoView spike (arm64): opt-in via MULTI_MUSE_GECKO=1 or
-// -PmultiMuseGecko=true. The light build excludes the spike sources and
-// never resolves GeckoView, so the engine (~90 MB) is not packaged and
-// BuildConfig.GECKO_ENABLED stays false.
-val geckoEnabled = providers.environmentVariable("MULTI_MUSE_GECKO").orNull == "1" ||
-    providers.gradleProperty("multiMuseGecko").orNull == "true"
+// GeckoView is the account browser engine in the main APK (arm64 only,
+// so the engine is packaged once for one ABI). The sources live in
+// src/main/java and always compile; there is no light/spike variant.
 val geckoVersion = "162.0.20261214154921"
 
-if (geckoEnabled) {
-    repositories {
-        maven { url = uri("https://maven.mozilla.org/maven2") }
-    }
+repositories {
+    maven { url = uri("https://maven.mozilla.org/maven2") }
 }
 
 android {
@@ -56,7 +51,7 @@ android {
     }
 
     defaultConfig {
-        buildConfigField("boolean", "GECKO_ENABLED", geckoEnabled.toString())
+        buildConfigField("boolean", "GECKO_ENABLED", "true")
     }
 
     defaultConfig {
@@ -82,16 +77,6 @@ androidComponents.onVariants { variant ->
     variant.sources.jniLibs?.addGeneratedSourceDirectory(task, BuildSingBox::outputDirectory)
 }
 
-// AGP 9's Kotlin source set only exposes `directories` (no exclude
-// patterns), so the spike sources live in src/gecko/java, outside the
-// default src/main/java root. Registering that directory only when the
-// spike is enabled keeps Gecko*.kt out of the light build entirely.
-if (geckoEnabled) {
-    android.sourceSets.named("main") {
-        kotlin.directories += "src/gecko/java"
-    }
-}
-
 kotlin {
     compilerOptions {
         jvmTarget = JvmTarget.JVM_17
@@ -106,7 +91,5 @@ dependencies {
     implementation("androidx.webkit:webkit:1.18.0")
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
     implementation(project(":tauri-android"))
-    if (geckoEnabled) {
-        implementation("org.mozilla.geckoview:geckoview-arm64-v8a:$geckoVersion")
-    }
+    implementation("org.mozilla.geckoview:geckoview-arm64-v8a:$geckoVersion")
 }

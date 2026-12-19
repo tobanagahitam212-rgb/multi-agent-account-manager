@@ -1,3 +1,5 @@
 -keep class org.chromium.support_lib_boundary.** { *; }
 -keep class androidx.webkit.** { *; }
 -keep class com.hendra.musemultiapp.** { *; }
+-keep class org.mozilla.geckoview.** { *; }
+-keep class org.mozilla.gecko.** { *; }
