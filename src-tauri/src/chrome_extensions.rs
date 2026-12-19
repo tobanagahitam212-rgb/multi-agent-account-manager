@@ -838,6 +838,7 @@ pub fn build_extension_runtime_js(app_data_dir: &Path) -> String {
 /// Merge the extension runtime into the mobile `desktop_bridge_script`
 /// channel so extensions are delivered even when no remote-control host is
 /// online. Returns `None` only when there is nothing to inject at all.
+#[cfg(mobile)]
 pub fn merge_into_bridge_script(bridge: Option<String>, app_data_dir: &Path) -> Option<String> {
   let ext_js = build_extension_runtime_js(app_data_dir);
   match (bridge, ext_js.is_empty()) {

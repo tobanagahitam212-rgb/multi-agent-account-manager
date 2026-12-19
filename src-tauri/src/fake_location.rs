@@ -111,6 +111,8 @@ pub fn build_fake_location_js(settings: &FakeLocationSettings) -> String {
     }}
     const orig = window.__maamFakeLocationOriginal;
     if (!cfg.enabled) {{
+      const stale = window.__maamFakeLocationWatchers;
+      if (stale) {{ stale.forEach((timer) => clearInterval(timer)); stale.clear(); }}
       geo.getCurrentPosition = orig.getCurrentPosition;
       geo.watchPosition = orig.watchPosition;
       geo.clearWatch = orig.clearWatch;
@@ -132,10 +134,9 @@ pub fn build_fake_location_js(settings: &FakeLocationSettings) -> String {
     geo.getCurrentPosition = (success, _error, _options) => {{
       if (typeof success === 'function') setTimeout(() => success(makePosition()), 0);
     }};
-    let nextWatchId = 1;
     const watchers = window.__maamFakeLocationWatchers || (window.__maamFakeLocationWatchers = new Map());
     geo.watchPosition = (success, _error, _options) => {{
-      const id = nextWatchId++;
+      const id = (window.__maamFakeLocationNextWatchId = (window.__maamFakeLocationNextWatchId || 0) + 1);
       if (typeof success === 'function') {{
         setTimeout(() => success(makePosition()), 0);
         watchers.set(id, setInterval(() => success(makePosition()), 5000));

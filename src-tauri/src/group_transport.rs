@@ -1213,7 +1213,8 @@ where
         ],
       };
       let decision = if global_auto_approve {
-        "continue_unlimited".to_string()
+        // Bounded batches: auto-approval must not remove the step limit.
+        "continue_more".to_string()
       } else {
         on_request_approval(checkpoint_req).await?
       };
