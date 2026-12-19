@@ -32,6 +32,11 @@ pub struct OpenMobileAccountPayload {
   pub is_cold_start: bool,
   #[serde(default)]
   pub desktop_bridge_script: Option<String>,
+  /// Browser-extension content-script runtime, delivered separately from
+  /// the desktop bridge so it can be registered as a document-start
+  /// script (Android `addDocumentStartJavaScript`, iOS atDocumentStart).
+  #[serde(default)]
+  pub extension_script: Option<String>,
 }
 
 #[cfg(mobile)]
@@ -584,6 +589,65 @@ pub async fn download_and_install_apk(
         "sha256": sha256,
         "filename": filename,
         "userAgent": user_agent,
+      }),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "android")]
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MockLocationStatus {
+  pub developer_options_enabled: bool,
+  pub mock_active: bool,
+  pub providers: Vec<String>,
+  pub error: Option<String>,
+}
+
+#[cfg(target_os = "android")]
+pub async fn open_developer_settings(app: &AppHandle) -> Result<bool, String> {
+  #[derive(Deserialize)]
+  struct Resp {
+    opened: bool,
+  }
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  let resp: Resp = bridge
+    .0
+    .run_mobile_plugin_async("openDeveloperSettings", serde_json::json!({}))
+    .await
+    .map_err(|e| e.to_string())?;
+  Ok(resp.opened)
+}
+
+#[cfg(target_os = "android")]
+pub async fn mock_location_status(app: &AppHandle) -> Result<MockLocationStatus, String> {
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  bridge
+    .0
+    .run_mobile_plugin_async("getMockLocationStatus", serde_json::json!({}))
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "android")]
+pub async fn set_mock_location(
+  app: &AppHandle,
+  enabled: bool,
+  latitude: f64,
+  longitude: f64,
+  accuracy_m: f64,
+) -> Result<MockLocationStatus, String> {
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  bridge
+    .0
+    .run_mobile_plugin_async(
+      "setMockLocation",
+      serde_json::json!({
+        "enabled": enabled,
+        "latitude": latitude,
+        "longitude": longitude,
+        "accuracyM": accuracy_m,
       }),
     )
     .await
