@@ -1197,7 +1197,7 @@ public class AccountSessionPlugin: Plugin {
   }
 
   @objc public func getDeviceIdentity(_ invoke: Invoke) {
-    let service = "com.ldjx.accountmanager.device"
+    let service = "com.hendra.musemultiapp.device"
     let account = "stable_device_id"
     let stableId = Self.loadOrCreateKeychainDeviceId(service: service, account: account)
     DispatchQueue.main.async {
