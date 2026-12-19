@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-move-mock-step"
+description = "Enables the move_mock_step command without any pre-configured scope."
+commands.allow = ["move_mock_step"]
+
+[[permission]]
+identifier = "deny-move-mock-step"
+description = "Denies the move_mock_step command without any pre-configured scope."
+commands.deny = ["move_mock_step"]
