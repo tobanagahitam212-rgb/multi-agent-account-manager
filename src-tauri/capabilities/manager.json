@@ -150,6 +150,12 @@
     "allow-get-browser-bridge-status",
     "allow-update-browser-bridge-config",
     "allow-open-browser-extension-dir",
+    "allow-list-browser-extensions",
+    "allow-install-browser-extension-zip",
+    "allow-install-browser-extension-chunk",
+    "allow-install-browser-extension-url",
+    "allow-set-browser-extension-enabled",
+    "allow-delete-browser-extension",
     "allow-get-im-channel-statuses",
     "allow-save-im-channel",
     "allow-delete-im-channel",
@@ -167,6 +173,9 @@
     "allow-delete-mcp-server",
     "allow-test-mcp-server",
     "allow-pick-local-attachment-files",
-    "allow-stop-group-relay"
+    "allow-stop-group-relay",
+    "allow-open-developer-settings",
+    "allow-get-mock-location-status",
+    "allow-apply-mock-location"
   ]
 }
