@@ -38,9 +38,12 @@ abstract class BuildSingBox @Inject constructor(
 // src/main/java and always compile; there is no light/spike variant.
 val geckoVersion = "162.0.20261214154921"
 
-repositories {
-    maven { url = uri("https://maven.mozilla.org/maven2") }
-}
+// No project-level repositories block here: the generated Tauri app
+// declares repositories in settings.gradle with a mode that ignores
+// project repositories, so a Mozilla repo declared here never resolves
+// GeckoView. The release workflow registers https://maven.mozilla.org/maven2/
+// in the generated settings.gradle dependencyResolutionManagement instead
+// (and fails the build if that patch cannot be applied).
 
 android {
     namespace = "com.hendra.musemultiapp.session"
