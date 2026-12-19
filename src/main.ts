@@ -2070,8 +2070,9 @@ function suggestedProxyNodesForFakeLocation(label: string, timezone: string): st
     }
     for (const proxy of pool.proxies ?? []) {
       const namePart = proxy.split("#").pop() ?? "";
-      if (namePart && namePart !== proxy && matches(decodeURIComponent(namePart))) {
-        out.push(`${pool.name} · ${decodeURIComponent(namePart)}`);
+      const decodedName = (() => { try { return decodeURIComponent(namePart); } catch { return namePart; } })();
+      if (namePart && namePart !== proxy && matches(decodedName)) {
+        out.push(`${pool.name} · ${decodedName}`);
       }
     }
   }
@@ -2147,7 +2148,7 @@ type AutoDetectResult = {
 };
 
 function isPrivateOrLocalHost(hostname: string): boolean {
-  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
   if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) return true;
   if (host === "::1" || host.startsWith("fe80:") || host.startsWith("fc") && host.includes(":") || host.startsWith("fd") && host.includes(":")) return true;
   const m = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
@@ -2182,7 +2183,7 @@ function parseAutoDetectUrl(raw: string): URL | null {
 function detectAgentFromUrl(raw: string): AutoDetectResult | null {
   const url = parseAutoDetectUrl(raw);
   if (!url) return null;
-  const hostname = url.hostname.toLowerCase();
+  const hostname = url.hostname.toLowerCase().replace(/\.+$/, "");
   for (const entry of AUTO_DETECT_CATALOG) {
     if (entry.domains.some((d) => hostname === d || hostname.endsWith(`.${d}`))) {
       return {
@@ -26916,8 +26917,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
     document.querySelector("#fake-location-save-btn")?.addEventListener("click", async () => {
       if (modal.kind !== "fake-location" || modal.busy) return;
-      const latitude = Number(modal.latitudeDraft.replace(",", "."));
-      const longitude = Number(modal.longitudeDraft.replace(",", "."));
+      const parseCoord = (draft: string) =>
+        /^[-+]?\d+(\.\d+)?$/.test(draft.trim().replace(",", "."))
+          ? Number(draft.trim().replace(",", "."))
+          : Number.NaN;
+      const latitude = parseCoord(modal.latitudeDraft);
+      const longitude = parseCoord(modal.longitudeDraft);
       const accuracy = Number(modal.accuracyDraft);
       if (!Number.isFinite(latitude) || latitude < -90 || latitude > 90) {
         modal.error = t("纬度必须在 -90 到 90 之间");
