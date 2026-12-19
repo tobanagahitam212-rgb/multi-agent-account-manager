@@ -63,14 +63,14 @@ const pendingNoteRpc = new Map();
 function callNoteRpc(payload, timeoutMs = 12000) {
   if (connectionStatus !== "connected") {
     return Promise.reject(
-      new Error(trBg("尚未连接到本地叠号桌面端", "Not connected to Diehao Desktop"))
+      new Error(trBg("尚未连接到本地Muse Multi App 桌面端", "Not connected to Muse Multi App Desktop"))
     );
   }
   const requestId = `note_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       pendingNoteRpc.delete(requestId);
-      reject(new Error(trBg("请求叠号笔记本超时", "Notebook request timed out")));
+      reject(new Error(trBg("请求 Muse Multi App 笔记本超时", "Notebook request timed out")));
     }, timeoutMs);
     pendingNoteRpc.set(requestId, { resolve, reject, timer });
     if (!sendWs({ ...payload, requestId })) {
@@ -442,7 +442,7 @@ async function connectWs(force = false) {
     for (const entry of pendingNoteRpc.values()) {
       clearTimeout(entry.timer);
       entry.reject(
-        new Error(trBg("与叠号桌面端的连接已断开", "Disconnected from Diehao Desktop"))
+        new Error(trBg("与Muse Multi App 桌面端的连接已断开", "Disconnected from Muse Multi App Desktop"))
       );
     }
     pendingNoteRpc.clear();
@@ -459,7 +459,7 @@ async function connectWs(force = false) {
         pendingUserPrompt: null,
         error:
           ev?.reason ||
-          trBg("与叠号桌面端的连接已断开", "Disconnected from Diehao Desktop"),
+          trBg("与Muse Multi App 桌面端的连接已断开", "Disconnected from Muse Multi App Desktop"),
       };
     }
     void cleanupAutomationSession();
@@ -472,7 +472,7 @@ async function connectWs(force = false) {
   socket.addEventListener("error", () => {
     if (ws !== socket) return;
     if (connectionStatus === "connecting") {
-      lastError = trBg("无法连接到本地叠号桌面端", "Unable to connect to Diehao Desktop");
+      lastError = trBg("无法连接到本地Muse Multi App 桌面端", "Unable to connect to Muse Multi App Desktop");
     }
   });
 }
@@ -603,8 +603,8 @@ function currentOverlayLabel(actionDetail) {
   const who = acc ? acc.alias : "AI";
   const engineTag = activeEngine === "cdp" ? "CDP" : "DOM";
   return actionDetail
-    ? trBg(`叠号 (${engineTag}) · ${who}：${actionDetail}`, `Diehao (${engineTag}) · ${who}: ${actionDetail}`)
-    : trBg(`叠号 (${engineTag}) · ${who} 正在操控页面…`, `Diehao (${engineTag}) · ${who} controlling page…`);
+    ? trBg(`Muse Multi App (${engineTag}) · ${who}：${actionDetail}`, `Muse Multi App (${engineTag}) · ${who}: ${actionDetail}`)
+    : trBg(`Muse Multi App (${engineTag}) · ${who} 正在操控页面…`, `Muse Multi App (${engineTag}) · ${who} controlling page…`);
 }
 
 chrome.webNavigation?.onCommitted?.addListener((details) => {
@@ -1277,7 +1277,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (connectionStatus !== "connected") {
       sendResponse({
         ok: false,
-        error: trBg("尚未连接到本地叠号桌面端", "Not connected to Diehao Desktop"),
+        error: trBg("尚未连接到本地Muse Multi App 桌面端", "Not connected to Muse Multi App Desktop"),
       });
       return false;
     }
@@ -1596,7 +1596,7 @@ async function readGoogleCookiesForTab(tab) {
       }
     }
   } else {
-    throw new Error("扩展缺少 cookies 权限，请在 chrome://extensions 中重新加载「叠号浏览器伴侣」");
+    throw new Error("扩展缺少 cookies 权限，请在 chrome://extensions 中重新加载「Muse Multi App 浏览器伴侣」");
   }
 
   const dedup = new Map();
