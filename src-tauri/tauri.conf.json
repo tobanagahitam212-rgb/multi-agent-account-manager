@@ -17,7 +17,7 @@
   },
   "bundle": {
     "active": true,
-    "shortDescription": "AI 助手账号切换器",
+    "shortDescription": "Pengelola multi-akun asisten AI",
     "targets": ["dmg", "nsis"],
     "macOS": {
       "minimumSystemVersion": "14.0"
