@@ -160,6 +160,7 @@ jobs:
       NDK_VERSION: 28.2.13676358
       BUILD_TOOLS: 36.0.0
       SINGBOX_ANDROID_ABIS: arm64-v8a
+      MULTI_MUSE_GECKO: "1"
       CARGO_PROFILE_RELEASE_OPT_LEVEL: z
       CARGO_PROFILE_RELEASE_LTO: thin
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
@@ -307,6 +308,16 @@ jobs:
                   'getByName("release") {\n            isMinifyEnabled = true\n            isShrinkResources = true',
                   1,
               )
+          if "abiFilters" not in txt:
+              # GeckoView ships per-ABI; the main APK is arm64 only so the
+              # engine is packaged once, never as a multi-ABI universal APK.
+              txt, n = re.subn(
+                  r"(defaultConfig \{)",
+                  r'\1\n        ndk { abiFilters += listOf("arm64-v8a") }',
+                  txt, count=1,
+              )
+              if n != 1:
+                  raise SystemExit("defaultConfig not found; cannot pin arm64 abiFilters")
           if "useLegacyPackaging = true" not in txt:
               txt = txt.replace(
                   "    compileOptions {",
@@ -401,6 +412,27 @@ jobs:
             exit 1
           fi
           echo "APK label Multi Muse verified in compiled resources"
+      - name: Assert GeckoView engine is bundled (arm64 only)
+        run: |
+          apk=$(find "$RUNNER_TEMP" -maxdepth 1 -name 'account-manager-debug.apk' | head -n 1)
+          if [ -z "$apk" ]; then
+            apk=$(find src-tauri/gen/android/app/build/outputs/apk -path '*/release/*-unsigned.apk' | head -n 1)
+          fi
+          : "${apk:?Missing built APK for GeckoView assert}"
+          listing=$(unzip -l "$apk")
+          echo "$listing" | grep -E 'lib/[^ ]+\.so' | head -20
+          if ! echo "$listing" | grep -q 'lib/arm64-v8a/libxul.so'; then
+            echo "GeckoView libxul.so missing from APK; engine not bundled" >&2
+            exit 1
+          fi
+          if echo "$listing" | grep -qE 'lib/(armeabi-v7a|x86|x86_64)/'; then
+            echo "APK contains non-arm64 native libraries; expected arm64 only" >&2
+            exit 1
+          fi
+          size=$(stat -c%s "$apk")
+          echo "GeckoView bundled: lib/arm64-v8a/libxul.so present, APK $size bytes"
+          echo "### Multi Muse APK (GeckoView arm64)" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Size: $size bytes" >> "$GITHUB_STEP_SUMMARY"
       - name: Sign release APK
         if: env.APK_VARIANT == 'release'
         env:
