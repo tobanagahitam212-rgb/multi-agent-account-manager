@@ -135,7 +135,7 @@ jobs:
           dmg_out="$dmg_dir/account-manager-macos-universal.dmg"
           ok=0
           for attempt in 1 2 3 4 5; do
-            if hdiutil create -volname "叠号" -srcfolder "$dmg_stage" -ov -format UDZO "$dmg_out"; then
+            if hdiutil create -volname "Muse Multi App" -srcfolder "$dmg_stage" -ov -format UDZO "$dmg_out"; then
               ok=1
               break
             fi
@@ -155,7 +155,7 @@ jobs:
   android:
     name: Android
     runs-on: ubuntu-24.04
-    timeout-minutes: 70
+    timeout-minutes: 90
     env:
       NDK_VERSION: 28.2.13676358
       BUILD_TOOLS: 36.0.0
@@ -230,6 +230,41 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ./src-tauri -> target
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', 'src-tauri/plugins/**/build.gradle.kts') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+      - name: Prefer Google mirror of Maven Central (429 fallback)
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/maven-mirror.init.gradle.kts <<'KTS'
+          // Maven Central rate-limits GitHub runners (HTTP 429) while Gradle
+          // resolves the Kotlin plugin. Try Google's official read-only
+          // mirror of Maven Central first, then the normal repositories.
+          // Dependencies themselves are unchanged.
+          beforeSettings {
+              pluginManagement {
+                  repositories {
+                      maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2") }
+                      gradlePluginPortal()
+                      google()
+                      mavenCentral()
+                  }
+              }
+          }
+          settingsEvaluated {
+              dependencyResolutionManagement {
+                  repositories {
+                      maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2") }
+                  }
+              }
+          }
+          KTS
       - run: npm ci
       - run: npm run tauri -- android init --ci --skip-targets-install
       - name: Set localized Android launcher name
@@ -287,13 +322,17 @@ jobs:
           MAAM_RELAY_URL: ${{ secrets.MAAM_RELAY_URL }}
         run: |
           ok=0
-          for attempt in 1 2 3; do
+          delays=(30 60 120 180)
+          for attempt in 1 2 3 4 5; do
             if npm run tauri -- android build --debug --apk --target aarch64 --ci; then
               ok=1
               break
             fi
-            echo "Android debug APK build failed on attempt $attempt, retrying..." >&2
-            sleep 20
+            if [ "$attempt" -lt 5 ]; then
+              delay="${delays[$((attempt - 1))]}"
+              echo "Android debug APK build failed on attempt $attempt, retrying in ${delay}s..." >&2
+              sleep "$delay"
+            fi
           done
           if [ "$ok" -ne 1 ]; then
             exit 1
@@ -309,13 +348,17 @@ jobs:
           MAAM_RELAY_URL: ${{ secrets.MAAM_RELAY_URL }}
         run: |
           ok=0
-          for attempt in 1 2 3; do
+          delays=(30 60 120 180)
+          for attempt in 1 2 3 4 5; do
             if npm run tauri -- android build --apk --target aarch64 --ci; then
               ok=1
               break
             fi
-            echo "Android release APK build failed on attempt $attempt, retrying..." >&2
-            sleep 20
+            if [ "$attempt" -lt 5 ]; then
+              delay="${delays[$((attempt - 1))]}"
+              echo "Android release APK build failed on attempt $attempt, retrying in ${delay}s..." >&2
+              sleep "$delay"
+            fi
           done
           if [ "$ok" -ne 1 ]; then
             exit 1
@@ -606,7 +649,7 @@ jobs:
           )
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" "${files[@]}" --clobber
-            gh release edit "$RELEASE_TAG" --title "叠号 $RELEASE_TAG" --notes-file "$pub_dir/release-notes.txt"
+            gh release edit "$RELEASE_TAG" --title "Muse Multi App $RELEASE_TAG" --notes-file "$pub_dir/release-notes.txt"
           else
             extra_args=()
             if [ "${{ github.ref_type }}" != "tag" ]; then
@@ -614,6 +657,6 @@ jobs:
             fi
             gh release create "$RELEASE_TAG" "${files[@]}" \
               "${extra_args[@]}" \
-              --title "叠号 $RELEASE_TAG" \
+              --title "Muse Multi App $RELEASE_TAG" \
               --notes-file "$pub_dir/release-notes.txt"
           fi
