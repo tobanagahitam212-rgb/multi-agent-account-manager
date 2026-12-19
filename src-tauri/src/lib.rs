@@ -3127,6 +3127,44 @@ struct MockLocationStatusOut {
   providers: Vec<String>,
   error: Option<String>,
   supported: bool,
+  latitude: f64,
+  longitude: f64,
+  speed_mps: f64,
+  bearing_deg: f64,
+  moving: bool,
+}
+
+impl MockLocationStatusOut {
+  #[cfg(target_os = "android")]
+  fn from_status(s: crate::platform::mobile::MockLocationStatus) -> Self {
+    Self {
+      developer_options_enabled: s.developer_options_enabled,
+      mock_active: s.mock_active,
+      providers: s.providers,
+      error: s.error,
+      supported: true,
+      latitude: s.latitude,
+      longitude: s.longitude,
+      speed_mps: s.speed_mps,
+      bearing_deg: s.bearing_deg,
+      moving: s.moving,
+    }
+  }
+
+  fn unsupported() -> Self {
+    Self {
+      developer_options_enabled: false,
+      mock_active: false,
+      providers: Vec::new(),
+      error: None,
+      supported: false,
+      latitude: 0.0,
+      longitude: 0.0,
+      speed_mps: 0.0,
+      bearing_deg: 0.0,
+      moving: false,
+    }
+  }
 }
 
 #[tauri::command]
@@ -3156,24 +3194,12 @@ async fn get_mock_location_status(
   #[cfg(target_os = "android")]
   {
     let s = crate::platform::mobile::mock_location_status(&app).await?;
-    Ok(MockLocationStatusOut {
-      developer_options_enabled: s.developer_options_enabled,
-      mock_active: s.mock_active,
-      providers: s.providers,
-      error: s.error,
-      supported: true,
-    })
+    Ok(MockLocationStatusOut::from_status(s))
   }
   #[cfg(not(target_os = "android"))]
   {
     let _ = app;
-    Ok(MockLocationStatusOut {
-      developer_options_enabled: false,
-      mock_active: false,
-      providers: Vec::new(),
-      error: None,
-      supported: false,
-    })
+    Ok(MockLocationStatusOut::unsupported())
   }
 }
 
@@ -3199,24 +3225,56 @@ async fn apply_mock_location(
       fl.accuracy_m as f64,
     )
     .await?;
-    Ok(MockLocationStatusOut {
-      developer_options_enabled: s.developer_options_enabled,
-      mock_active: s.mock_active,
-      providers: s.providers,
-      error: s.error,
-      supported: true,
-    })
+    Ok(MockLocationStatusOut::from_status(s))
   }
   #[cfg(not(target_os = "android"))]
   {
     let _ = app;
-    Ok(MockLocationStatusOut {
-      developer_options_enabled: false,
-      mock_active: false,
-      providers: Vec::new(),
-      error: None,
-      supported: false,
-    })
+    Ok(MockLocationStatusOut::unsupported())
+  }
+}
+
+#[tauri::command]
+async fn set_mock_movement(
+  app: AppHandle,
+  webview: tauri::Webview,
+  speed_mps: f64,
+  bearing_deg: f64,
+) -> Result<MockLocationStatusOut, String> {
+  if webview.label() != "manager" {
+    return Err("Hanya halaman pengelola yang bisa menggerakkan mock location".to_string());
+  }
+  #[cfg(target_os = "android")]
+  {
+    let s = crate::platform::mobile::set_mock_movement(&app, speed_mps, bearing_deg).await?;
+    Ok(MockLocationStatusOut::from_status(s))
+  }
+  #[cfg(not(target_os = "android"))]
+  {
+    let _ = (app, speed_mps, bearing_deg);
+    Ok(MockLocationStatusOut::unsupported())
+  }
+}
+
+#[tauri::command]
+async fn move_mock_step(
+  app: AppHandle,
+  webview: tauri::Webview,
+  bearing_deg: f64,
+  meters: f64,
+) -> Result<MockLocationStatusOut, String> {
+  if webview.label() != "manager" {
+    return Err("Hanya halaman pengelola yang bisa menggerakkan mock location".to_string());
+  }
+  #[cfg(target_os = "android")]
+  {
+    let s = crate::platform::mobile::move_mock_step(&app, bearing_deg, meters).await?;
+    Ok(MockLocationStatusOut::from_status(s))
+  }
+  #[cfg(not(target_os = "android"))]
+  {
+    let _ = (app, bearing_deg, meters);
+    Ok(MockLocationStatusOut::unsupported())
   }
 }
 
@@ -3745,6 +3803,8 @@ pub fn run() {
       open_developer_settings,
       get_mock_location_status,
       apply_mock_location,
+      set_mock_movement,
+      move_mock_step,
       export_sync_bundle,
       import_sync_bundle,
       start_lan_sync_share,

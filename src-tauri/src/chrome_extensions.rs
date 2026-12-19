@@ -406,6 +406,48 @@ pub fn parse_options_path(manifest: &serde_json::Value) -> Option<String> {
     })
 }
 
+/// Kind of background context the manifest declares, if any:
+/// `"service_worker"` (MV3), `"scripts"` or `"page"` (MV2). None of these
+/// run in a WebView, so the popup panel uses this to warn honestly instead
+/// of leaving the user staring at a popup that spins forever waiting for
+/// its background (the Urban VPN case).
+pub fn parse_background_kind(manifest: &serde_json::Value) -> Option<&'static str> {
+  let background = manifest.get("background")?;
+  if background.get("service_worker").is_some() {
+    Some("service_worker")
+  } else if background.get("scripts").is_some() {
+    Some("scripts")
+  } else if background.get("page").is_some() {
+    Some("page")
+  } else {
+    None
+  }
+}
+
+/// Fallback link for a popup that cannot work without its background:
+/// the manifest `homepage_url`, else where the package was installed from
+/// (Chrome Web Store page / direct URL). Only https URLs are handed to
+/// the panel, which opens them in the system browser.
+fn parse_homepage_url(
+  manifest: Option<&serde_json::Value>,
+  source_url: Option<&str>,
+) -> Option<String> {
+  let candidates = [
+    manifest
+      .and_then(|m| m.get("homepage_url"))
+      .and_then(|v| v.as_str()),
+    source_url,
+  ];
+  candidates.into_iter().flatten().find_map(|raw| {
+    let parsed = url::Url::parse(raw.trim()).ok()?;
+    if parsed.scheme() == "https" && parsed.host_str().is_some_and(|h| !h.is_empty()) {
+      Some(parsed.to_string())
+    } else {
+      None
+    }
+  })
+}
+
 /// `action.default_title` / `browser_action.default_title`, shown as the
 /// popup header subtitle when it differs from the extension name.
 fn parse_default_title(manifest: &serde_json::Value) -> Option<String> {
@@ -878,15 +920,7 @@ pub fn install_extension_package_bytes(
   let content_scripts = parse_content_scripts(&manifest);
 
   let mut warnings: Vec<String> = Vec::new();
-  let has_background = manifest
-    .get("background")
-    .map(|b| {
-      b.get("service_worker").is_some()
-        || b.get("scripts").is_some()
-        || b.get("page").is_some()
-    })
-    .unwrap_or(false);
-  if has_background {
+  if parse_background_kind(&manifest).is_some() {
     warnings.push("background_unsupported".to_string());
   }
   let popup_path = parse_popup_path(&manifest);
@@ -1565,6 +1599,14 @@ pub fn build_extension_panel_json(app_data_dir: &Path) -> String {
       .clone()
       .or_else(|| manifest.as_ref().and_then(parse_options_path));
     let default_title = manifest.as_ref().and_then(parse_default_title);
+    // Re-derive background/homepage from the manifest too: metas written
+    // before these fields existed must still warn in the popup panel.
+    let background_kind = manifest.as_ref().and_then(parse_background_kind);
+    let homepage_url = parse_homepage_url(manifest.as_ref(), meta.source_url.as_deref());
+    let mut warnings = meta.warnings.clone();
+    if background_kind.is_some() && !warnings.iter().any(|w| w == "background_unsupported") {
+      warnings.push("background_unsupported".to_string());
+    }
     // Cap the manifest handed to the popup shim; huge manifests (long
     // web_accessible_resources lists etc.) fall back to the fields popup
     // code realistically reads.
@@ -1597,7 +1639,10 @@ pub fn build_extension_panel_json(app_data_dir: &Path) -> String {
       "hasContentScripts": !meta.content_scripts.is_empty(),
       "contentScriptMatches": meta.content_scripts.iter()
         .flat_map(|cs| cs.matches.iter().cloned()).collect::<Vec<_>>(),
-      "warnings": meta.warnings,
+      "hasBackground": background_kind.is_some(),
+      "backgroundKind": background_kind,
+      "homepageUrl": homepage_url,
+      "warnings": warnings,
       "messages": load_i18n_messages(&dir),
       "manifest": manifest_value,
     }));
@@ -2114,6 +2159,7 @@ mod tests {
           "default_locale": "en",
           "action": { "default_popup": "popup.html", "default_title": "Sample Popup" },
           "options_ui": { "page": "options.html" },
+          "homepage_url": "https://example.com/sample-ext",
           "background": { "service_worker": "bg.js" },
           "content_scripts": [{
             "matches": ["*://*.claude.ai/*"],
@@ -2337,6 +2383,16 @@ mod tests {
     assert_eq!(item["defaultTitle"], "Sample Popup");
     assert_eq!(item["enabled"], true);
     assert_eq!(item["hasContentScripts"], true);
+    // Background/homepage are re-derived from the manifest so the popup
+    // panel can warn + offer fallbacks even for legacy metas.
+    assert_eq!(item["hasBackground"], true);
+    assert_eq!(item["backgroundKind"], "service_worker");
+    assert_eq!(item["homepageUrl"], "https://example.com/sample-ext");
+    assert!(item["warnings"]
+      .as_array()
+      .unwrap()
+      .iter()
+      .any(|w| w == "background_unsupported"));
     assert_eq!(item["messages"]["appName"], "Sample Ext");
     assert!(extensions_root_path(&dir).ends_with("browser-extensions"));
     let _ = std::fs::remove_dir_all(&dir);
@@ -2363,6 +2419,9 @@ mod tests {
     let panel: serde_json::Value =
       serde_json::from_str(&build_extension_panel_json(&dir)).unwrap();
     assert_eq!(panel.as_array().unwrap()[0]["enabled"], false);
+    assert_eq!(panel.as_array().unwrap()[0]["hasBackground"], false);
+    assert!(panel.as_array().unwrap()[0]["backgroundKind"].is_null());
+    assert!(panel.as_array().unwrap()[0]["homepageUrl"].is_null());
     let _ = std::fs::remove_dir_all(&dir);
   }
 

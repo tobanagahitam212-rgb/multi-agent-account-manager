@@ -227,3 +227,117 @@ pub fn build_fake_location_js(settings: &FakeLocationSettings) -> String {
     locale_json = locale_json,
   )
 }
+
+/// Mean Earth radius, metres. Kept identical to MockLocationManager.kt
+/// so the webview position and the Android mock position can advance
+/// with the same movement math once speed/bearing settings exist.
+#[allow(dead_code)]
+pub const EARTH_RADIUS_M: f64 = 6_371_008.8;
+
+/// Normalize a bearing to [0, 360) degrees clockwise from north.
+#[allow(dead_code)]
+pub fn normalize_bearing_deg(bearing_deg: f64) -> f64 {
+  ((bearing_deg % 360.0) + 360.0) % 360.0
+}
+
+/// Normalize a longitude to [-180, 180), crossing the antimeridian.
+#[allow(dead_code)]
+pub fn normalize_longitude_deg(longitude_deg: f64) -> f64 {
+  ((longitude_deg + 540.0) % 360.0) - 180.0
+}
+
+/// Great-circle destination from (`latitude_deg`, `longitude_deg`)
+/// travelling `distance_m` metres (may be negative) along
+/// `bearing_deg`. Spherical Earth; same formula as
+/// `MockLocationManager.destinationPoint` in Kotlin. Handles the
+/// antimeridian and pole crossings. Not wired to settings yet:
+/// `FakeLocationSettings` (storage.rs) has no speed/bearing fields, so
+/// the webview override above still reports a static position with
+/// null heading/speed until the coordinator adds those fields.
+#[allow(dead_code)]
+pub fn destination_point(
+  latitude_deg: f64,
+  longitude_deg: f64,
+  distance_m: f64,
+  bearing_deg: f64,
+) -> (f64, f64) {
+  let angular = distance_m / EARTH_RADIUS_M;
+  let bearing = normalize_bearing_deg(bearing_deg).to_radians();
+  let phi1 = latitude_deg.clamp(-90.0, 90.0).to_radians();
+  let lambda1 = normalize_longitude_deg(longitude_deg).to_radians();
+  let sin_phi2 = phi1.sin() * angular.cos() + phi1.cos() * angular.sin() * bearing.cos();
+  let phi2 = sin_phi2.clamp(-1.0, 1.0).asin();
+  let lambda2 = lambda1
+    + (bearing.sin() * angular.sin() * phi1.cos())
+      .atan2(angular.cos() - phi1.sin() * phi2.sin());
+  (
+    phi2.to_degrees().clamp(-90.0, 90.0),
+    normalize_longitude_deg(lambda2.to_degrees()),
+  )
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn haversine_m(lat1: f64, lng1: f64, lat2: f64, lng2: f64) -> f64 {
+    let d_phi = (lat2 - lat1).to_radians();
+    let d_lambda = (lng2 - lng1).to_radians();
+    let a = (d_phi / 2.0).sin().powi(2)
+      + lat1.to_radians().cos() * lat2.to_radians().cos() * (d_lambda / 2.0).sin().powi(2);
+    2.0 * EARTH_RADIUS_M * a.sqrt().asin()
+  }
+
+  #[test]
+  fn east_one_degree_at_equator() {
+    let one_degree_m = EARTH_RADIUS_M * std::f64::consts::PI / 180.0;
+    let (lat, lng) = destination_point(0.0, 0.0, one_degree_m, 90.0);
+    assert!(lat.abs() < 1e-9, "lat={lat}");
+    assert!((lng - 1.0).abs() < 1e-9, "lng={lng}");
+  }
+
+  #[test]
+  fn walking_north_from_toronto() {
+    // 1.4 m/s for 60 s = 84 m due north: latitude grows, longitude fixed.
+    let (lat, lng) = destination_point(43.65, -79.38, 84.0, 0.0);
+    assert!(lat > 43.65 && lat < 43.651, "lat={lat}");
+    assert!((lng + 79.38).abs() < 1e-9, "lng={lng}");
+    assert!((haversine_m(43.65, -79.38, lat, lng) - 84.0).abs() < 0.01);
+  }
+
+  #[test]
+  fn crosses_antimeridian() {
+    let (lat, lng) = destination_point(0.0, 179.9999, 100.0, 90.0);
+    assert!(lat.abs() < 1e-9, "lat={lat}");
+    assert!(lng < -179.999, "lng={lng}");
+  }
+
+  #[test]
+  fn crosses_pole() {
+    // 100 m north from ~11 m south of the pole lands on the far side:
+    // latitude decreases again and longitude flips by ~180 degrees.
+    let (lat, lng) = destination_point(89.9999, 0.0, 100.0, 0.0);
+    assert!(lat < 89.9999 && lat > 89.999, "lat={lat}");
+    assert!((lng.abs() - 180.0).abs() < 0.01, "lng={lng}");
+  }
+
+  #[test]
+  fn bearing_and_longitude_normalize() {
+    assert_eq!(normalize_bearing_deg(370.0), 10.0);
+    assert_eq!(normalize_bearing_deg(-90.0), 270.0);
+    assert_eq!(normalize_longitude_deg(180.0), -180.0);
+    assert_eq!(normalize_longitude_deg(-181.0), 179.0);
+    // Wrapped bearings travel identically.
+    assert_eq!(
+      destination_point(43.65, -79.38, 50.0, 450.0),
+      destination_point(43.65, -79.38, 50.0, 90.0)
+    );
+  }
+
+  #[test]
+  fn zero_distance_stays_put() {
+    let (lat, lng) = destination_point(43.65, -79.38, 0.0, 123.0);
+    assert!((lat - 43.65).abs() < 1e-12, "lat={lat}");
+    assert!((lng + 79.38).abs() < 1e-12, "lng={lng}");
+  }
+}
