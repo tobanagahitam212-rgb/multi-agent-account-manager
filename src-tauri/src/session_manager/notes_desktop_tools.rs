@@ -2937,6 +2937,7 @@ impl SessionManager {
     telemetry_enabled: Option<bool>,
     raw_shortcut: &str,
     auto_approve: Option<bool>,
+    fake_location: Option<crate::storage::FakeLocationSettings>,
     isolate_same_proxy_keep_alive: Option<bool>,
     max_warm_desktop_views: Option<u8>,
     idle_reclaim_mins: Option<u16>,
@@ -3024,6 +3025,10 @@ impl SessionManager {
     };
 
     let next_auto_approve = auto_approve.unwrap_or_else(|| self.auto_approve.load(Ordering::SeqCst));
+    let next_fake_location = match fake_location {
+      Some(v) => Some(v.normalized()?),
+      None => None,
+    };
 
     let (snap, warm_labels, suspended_labels, should_trigger_prewarm) = {
       let mut locked = self.inner.lock().await;
@@ -3102,6 +3107,9 @@ impl SessionManager {
       locked.store.settings.telemetry_enabled = next_telemetry_enabled;
       locked.store.settings.global_shortcut = shortcut;
       locked.store.settings.auto_approve = next_auto_approve;
+      if let Some(fl) = &next_fake_location {
+        locked.store.settings.fake_location = fl.clone();
+      }
       locked.store.settings.isolate_same_proxy_keep_alive = next_isolate;
       locked.store.settings.max_warm_desktop_views = next_max_warm;
       locked.store.settings.idle_reclaim_mins = next_idle_reclaim;
@@ -3163,6 +3171,11 @@ impl SessionManager {
       crate::platform::set_prevent_sleep(next_prevent_sleep);
       crate::observability::set_telemetry_enabled(next_telemetry_enabled);
       self.auto_approve.store(next_auto_approve, Ordering::SeqCst);
+      if let Some(fl) = &next_fake_location {
+        if let Ok(mut guard) = self.fake_location.lock() {
+          *guard = fl.clone();
+        }
+      }
       self.ui_zoom_percent.store(next_ui_zoom, Ordering::SeqCst);
       locked.global_shortcut_active = global_shortcut_active;
       locked.global_shortcut_error = global_shortcut_error;
@@ -3199,11 +3212,13 @@ impl SessionManager {
         "(() => {{ try {{ window.__maamAutoApprove = {}; if (typeof window.__maamSyncAutoApproveWatcher === 'function') window.__maamSyncAutoApproveWatcher(); if (window.__maamAutoApprove && typeof window.__maamScanAutoApprove === 'function') window.__maamScanAutoApprove(); }} catch (_) {{}} }})()",
         if next_auto_approve { "true" } else { "false" }
       );
+      let fake_location_js = self.fake_location_js();
       for (label, wv) in app.webviews() {
         if label == "manager" || suspended_labels.contains(&label) {
           continue;
         }
         let _ = wv.eval(&sync_js);
+        let _ = wv.eval(&fake_location_js);
       }
       Self::apply_ui_zoom_to_webviews(app, snap.settings.ui_zoom_percent, &warm_labels);
       if should_trigger_prewarm {
@@ -3224,6 +3239,7 @@ impl SessionManager {
         "(() => {{ try {{ window.__maamAutoApprove = {}; if (typeof window.__maamSyncAutoApproveWatcher === 'function') window.__maamSyncAutoApproveWatcher(); if (window.__maamAutoApprove && typeof window.__maamScanAutoApprove === 'function') window.__maamScanAutoApprove(); }} catch (_) {{}} }})()",
         if next_auto_approve { "true" } else { "false" }
       );
+      let sync_js = format!("{sync_js}\n{}", self.fake_location_js());
       let seq = self.current_seq.load(Ordering::SeqCst);
       let app_sync = app.clone();
       tauri::async_runtime::spawn(async move {

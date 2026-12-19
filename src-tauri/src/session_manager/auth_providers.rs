@@ -2412,6 +2412,7 @@ impl SessionManager {
       if let Some(ref tz) = timezone {
         builder = builder.initialization_script(platform::build_timezone_override_init_js(tz));
       }
+      builder = builder.initialization_script(self.fake_location_js());
 
       #[cfg(target_os = "macos")]
       {
@@ -2530,6 +2531,7 @@ impl SessionManager {
       let timezone_init_script = Self::build_mobile_session_init_script(
         timezone.as_deref(),
         self.auto_approve.load(Ordering::SeqCst),
+        &self.fake_location_js(),
       );
       let payload = crate::platform::mobile::OpenMobileAccountPayload {
         provider_id: account.provider_id.as_str().to_string(),

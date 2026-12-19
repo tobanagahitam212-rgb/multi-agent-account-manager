@@ -1692,6 +1692,10 @@ impl SessionManager {
     if let Some(ref tz_script) = timezone_js {
       builder = builder.initialization_script(tz_script);
     }
+    // Fake-location profile runs after the account timezone override so
+    // geolocation + browser timezone are one consistent place when ON,
+    // and disabling it falls back to the account timezone.
+    builder = builder.initialization_script(self.fake_location_js());
     let popup_timezone_js = timezone_js;
 
     let mut builder = builder
@@ -1869,6 +1873,7 @@ impl SessionManager {
       } else {
         popup_builder
       };
+      let popup_builder = popup_builder.initialization_script(mgr_for_popup.fake_location_js());
       #[cfg(target_os = "macos")]
       let popup_builder = popup_builder.user_agent(
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
@@ -1905,6 +1910,7 @@ impl SessionManager {
               }
             );
             let _ = win.eval(&sync_js);
+            let _ = win.eval(&mgr_popup_load.fake_location_js());
           }
         }
       })
@@ -2023,6 +2029,7 @@ impl SessionManager {
             }
           );
           let _ = wv.eval(&sync_auto_js);
+          let _ = wv.eval(&mgr_for_load.fake_location_js());
           if !handle_page_load {
             return;
           }
@@ -3248,15 +3255,16 @@ impl SessionManager {
   }
 
   #[cfg(mobile)]
-  pub(super) fn build_mobile_session_init_script(timezone: Option<&str>, auto_approve: bool) -> Option<String> {
+  pub(super) fn build_mobile_session_init_script(timezone: Option<&str>, auto_approve: bool, fake_location_js: &str) -> Option<String> {
     let flag = if auto_approve { "true" } else { "false" };
     let approve_js = format!(
       "(() => {{\n  if (window !== window.top) return;\n  window.__maamAutoApprove = {flag};\n{WEBVIEW_AUTO_APPROVE_WATCHER_JS}\n  if (window.__maamAutoApprove === true && typeof window.__maamScanAutoApprove === 'function') {{\n    window.__maamScanAutoApprove();\n  }}\n}})();"
     );
-    match timezone.map(platform::build_timezone_override_init_js) {
-      Some(tz_js) if !tz_js.trim().is_empty() => Some(format!("{tz_js}\n{approve_js}")),
-      _ => Some(approve_js),
-    }
+    let base = match timezone.map(platform::build_timezone_override_init_js) {
+      Some(tz_js) if !tz_js.trim().is_empty() => format!("{tz_js}\n{approve_js}"),
+      _ => approve_js,
+    };
+    Some(format!("{base}\n{fake_location_js}"))
   }
 
   #[cfg(mobile)]
@@ -3345,6 +3353,7 @@ impl SessionManager {
     let timezone_init_script = Self::build_mobile_session_init_script(
       account.timezone.as_deref(),
       self.auto_approve.load(Ordering::SeqCst),
+      &self.fake_location_js(),
     );
     let payload = crate::platform::mobile::OpenMobileAccountPayload {
       provider_id: account.provider_id.as_str().to_string(),

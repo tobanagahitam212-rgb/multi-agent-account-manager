@@ -1081,6 +1081,7 @@ pub struct SessionManager {
   last_sync_timestamp: AtomicU64,
   minimize_to_tray: AtomicBool,
   pub(crate) auto_approve: AtomicBool,
+  pub(crate) fake_location: std::sync::Mutex<crate::storage::FakeLocationSettings>,
   ui_zoom_percent: AtomicU16,
   protocol_capture: AtomicBool,
   main_window_focused: AtomicBool,
@@ -1200,6 +1201,7 @@ impl SessionManager {
     #[cfg(desktop)]
     crate::platform::set_prevent_sleep(loaded.store.settings.prevent_sleep);
     let initial_auto_approve = loaded.store.settings.auto_approve;
+    let initial_fake_location = loaded.store.settings.fake_location.clone();
     let initial_ui_zoom = normalize_ui_zoom_percent(loaded.store.settings.ui_zoom_percent);
     let initial_provider = loaded
       .store
@@ -1231,6 +1233,7 @@ impl SessionManager {
       last_sync_timestamp: AtomicU64::new(0),
       minimize_to_tray: AtomicBool::new(initial_minimize),
       auto_approve: AtomicBool::new(initial_auto_approve),
+      fake_location: std::sync::Mutex::new(initial_fake_location),
       ui_zoom_percent: AtomicU16::new(initial_ui_zoom),
       protocol_capture: AtomicBool::new(false),
       main_window_focused: AtomicBool::new(true),
@@ -4173,4 +4176,11 @@ struct DesktopProbeResult {
   quota_pct: Option<u8>,
   quota_detail: Option<QuotaDetail>,
   pending_hotkey: Option<u8>,
+}
+
+impl SessionManager {
+  pub(crate) fn fake_location_js(&self) -> String {
+    let settings = self.fake_location.lock().map(|g| g.clone()).unwrap_or_default();
+    crate::fake_location::build_fake_location_js(&settings)
+  }
 }
