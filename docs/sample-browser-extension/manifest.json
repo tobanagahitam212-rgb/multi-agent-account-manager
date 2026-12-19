@@ -1,0 +1,1 @@
+{"content_scripts":[{"css":["content.css"],"js":["content.js"],"matches":["*://*/*"],"run_at":"document_idle"}],"description":"Contoh content script: menampilkan badge kecil di halaman akun untuk membuktikan ekstensi berjalan.","manifest_version":3,"name":"Contoh Ekstensi Muse Multi App","version":"1.0.0"}
