@@ -23,7 +23,7 @@ function loadLanguage(): AppLanguage {
 
 let language = loadLanguage();
 document.documentElement.lang = language;
-document.title = "Muse Multi App";
+document.title = "Multi Muse";
 
 export function getLanguage(): AppLanguage {
   return language;
@@ -32,7 +32,7 @@ export function getLanguage(): AppLanguage {
 export function setLanguage(next: AppLanguage): void {
   language = next;
   document.documentElement.lang = next;
-  document.title = "Muse Multi App";
+  document.title = "Multi Muse";
   try {
     localStorage.setItem(LANGUAGE_STORAGE_KEY, next);
   } catch {
@@ -67,8 +67,8 @@ const CJK_ALL_RE = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/g;
 export function stripHan(value: string, generic: string): string {
   if (!CJK_RE.test(value) && !value.includes("Diehao")) return value;
   const cleaned = value
-    .replaceAll("叠号", "Muse Multi App")
-    .replaceAll("Diehao", "Muse Multi App")
+    .replaceAll("叠号", "Multi Muse")
+    .replaceAll("Diehao", "Multi Muse")
     .replace(CJK_ALL_RE, "")
     .replace(/[「」『』【】]/g, "")
     .replace(/（/g, "(")
@@ -84,7 +84,7 @@ export function stripHan(value: string, generic: string): string {
 }
 
 function genericLabel(): string {
-  return "Muse Multi App";
+  return "Multi Muse";
 }
 
 function genericError(): string {
@@ -464,13 +464,13 @@ const BACKEND_EXACT_EN: Readonly<Record<string, string>> = {
   "指挥拆解": "Commander breakdown",
   "已读取笔记，继续回复…": "Notes read, continuing reply…",
   "请先完成前序评审阶段": "Finish the previous review stage first",
-  "仅账号管理页可以登录叠号账号": "Only Account Manager can sign in to a Muse Multi App account",
-  "仅账号管理页可以退出叠号账号": "Only Account Manager can sign out of a Muse Multi App account",
-  "请先登录叠号账号": "Please sign in to your Muse Multi App account first",
-  "浏览器扩展未响应（请确认已更新并重新加载「叠号浏览器伴侣」扩展）": "Browser extension did not respond (update and reload the Muse Multi App companion extension)",
+  "仅账号管理页可以登录叠号账号": "Only Account Manager can sign in to a Multi Muse account",
+  "仅账号管理页可以退出叠号账号": "Only Account Manager can sign out of a Multi Muse account",
+  "请先登录叠号账号": "Please sign in to your Multi Muse account first",
+  "浏览器扩展未响应（请确认已更新并重新加载「叠号浏览器伴侣」扩展）": "Browser extension did not respond (update and reload the Multi Muse companion extension)",
   "等待系统浏览器 Gemini 登录超时，请重新点击登录或手动粘贴 Cookie": "Gemini system-browser sign-in timed out. Try again or paste cookies manually.",
-  "系统通知权限未授予，请在系统设置中允许「叠号」发送通知": "Allow notifications for Muse Multi App in your system settings.",
-  "叠号 · 通知测试": "Muse Multi App · Test notification",
+  "系统通知权限未授予，请在系统设置中允许「叠号」发送通知": "Allow notifications for Multi Muse in your system settings.",
+  "叠号 · 通知测试": "Multi Muse · Test notification",
 };
 
 // Indonesian first for the backend strings users hit most; the rest fall
@@ -583,13 +583,13 @@ const BACKEND_EXACT_ID: Readonly<Record<string, string>> = {
   "指挥拆解": "Pemecahan tugas komandan",
   "已读取笔记，继续回复…": "Catatan dibaca, lanjut membalas…",
   "请先完成前序评审阶段": "Selesaikan tahap review sebelumnya dulu",
-  "仅账号管理页可以登录叠号账号": "Hanya Pengelola Akun yang bisa masuk akun Muse Multi App",
-  "仅账号管理页可以退出叠号账号": "Hanya Pengelola Akun yang bisa keluar akun Muse Multi App",
-  "请先登录叠号账号": "Masuk akun Muse Multi App dulu",
-  "浏览器扩展未响应（请确认已更新并重新加载「叠号浏览器伴侣」扩展）": "Ekstensi browser tidak merespons (perbarui dan muat ulang ekstensi pendamping Muse Multi App)",
+  "仅账号管理页可以登录叠号账号": "Hanya Pengelola Akun yang bisa masuk akun Multi Muse",
+  "仅账号管理页可以退出叠号账号": "Hanya Pengelola Akun yang bisa keluar akun Multi Muse",
+  "请先登录叠号账号": "Masuk akun Multi Muse dulu",
+  "浏览器扩展未响应（请确认已更新并重新加载「叠号浏览器伴侣」扩展）": "Ekstensi browser tidak merespons (perbarui dan muat ulang ekstensi pendamping Multi Muse)",
   "等待系统浏览器 Gemini 登录超时，请重新点击登录或手动粘贴 Cookie": "Login Gemini lewat browser sistem timeout, coba lagi atau tempel cookie manual",
-  "系统通知权限未授予，请在系统设置中允许「叠号」发送通知": "Izinkan notifikasi Muse Multi App di pengaturan sistem.",
-  "叠号 · 通知测试": "Muse Multi App · Tes notifikasi",
+  "系统通知权限未授予，请在系统设置中允许「叠号」发送通知": "Izinkan notifikasi Multi Muse di pengaturan sistem.",
+  "叠号 · 通知测试": "Multi Muse · Tes notifikasi",
   "控制队列：空闲": "Antrean kontrol: kosong",
   "刷新队列": "Muat ulang antrean",
 };
@@ -746,7 +746,7 @@ function translateBackend(trimmed: string): string | null {
 export function tBackend(source: string): string {
   if (!source) return source;
   if (!CJK_RE.test(source)) {
-    return source.replaceAll("Diehao", "Muse Multi App");
+    return source.replaceAll("Diehao", "Multi Muse");
   }
   return translateBackend(source.trim()) ?? stripHan(source, genericError());
 }

@@ -15480,6 +15480,160 @@ body.wx-split-dragging {
   padding-right: 4px;
 }
 
+/* Fake GPS world map (OSM tiles + offline grid fallback). Colors, radius,
+   and type follow the source app variables; no new visual language. */
+.fake-map-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--ui-radius-md, 10px);
+  background: var(--stage-bg);
+  color: var(--text-sub);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+.fake-map-status-dot {
+  flex: none;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--text-muted);
+}
+.fake-map-status.is-on {
+  border-color: var(--card-active-border);
+  background: var(--card-active);
+  color: var(--text-main);
+}
+.fake-map-status.is-on .fake-map-status-dot {
+  background: var(--online);
+  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.18);
+}
+.fake-map {
+  position: relative;
+  height: 300px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--ui-radius-md, 10px);
+  overflow: hidden;
+  background: var(--stage-bg);
+  touch-action: none;
+  cursor: grab;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.fake-map:active {
+  cursor: grabbing;
+}
+.fake-map-grid,
+.fake-map-tiles {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+.fake-map-tile {
+  position: absolute;
+  max-width: none;
+  pointer-events: none;
+}
+.fake-map-accuracy {
+  position: absolute;
+  border: 1.5px solid var(--primary);
+  background: var(--primary-soft);
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+}
+.fake-map-pin {
+  position: absolute;
+  transform: translate(-50%, -100%);
+  pointer-events: none;
+  filter: drop-shadow(0 2px 3px rgba(15, 23, 42, 0.35));
+  line-height: 0;
+}
+.fake-map-zoom {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--ui-radius-sm, 8px);
+  overflow: hidden;
+  background: var(--list-bg);
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.14);
+}
+.fake-map-zoom-btn {
+  width: 40px;
+  height: 40px;
+  border: none;
+  background: transparent;
+  color: var(--text-main);
+  font-size: 20px;
+  line-height: 1;
+  cursor: pointer;
+}
+.fake-map-zoom-btn + .fake-map-zoom-btn {
+  border-top: 1px solid var(--border);
+}
+.fake-map-zoom-btn:active:not(:disabled) {
+  background: var(--card-hover);
+}
+.fake-map-zoom-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.fake-map-attrib {
+  position: absolute;
+  right: 6px;
+  bottom: 4px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.78);
+  color: #475569;
+  font-size: 9.5px;
+  line-height: 1.4;
+  pointer-events: none;
+}
+.fake-map-offline {
+  position: absolute;
+  left: 10px;
+  right: 60px;
+  top: 10px;
+  padding: 7px 10px;
+  border: 1px solid var(--warn-border);
+  border-radius: var(--ui-radius-sm, 8px);
+  background: var(--warn-bg);
+  color: var(--warn-text);
+  font-size: 11px;
+  line-height: 1.45;
+  cursor: pointer;
+}
+.fake-map-readout {
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--ui-radius-md, 10px);
+  background: var(--stage-bg);
+  color: var(--text-main);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.55;
+  white-space: pre-line;
+  word-break: break-word;
+}
+.fake-map-actions {
+  display: flex;
+  gap: 8px;
+}
+.fake-map-actions .btn {
+  flex: 1;
+  height: var(--ui-touch-h, 44px);
+  font-size: 14px;
+  font-weight: 650;
+}
+
 /* ---------------------------------------------------------------------------
    UI polish layer: precise toggles/buttons, smooth + light motion.
    Visual language, colors, and font stay with the source app; this layer only
@@ -15887,3 +16041,183 @@ textarea:focus-visible,
   transition-duration: 0.01ms !important;
   scroll-behavior: auto !important;
 }
+
+/* ---------------------------------------------------------------------------
+   UI/UX audit pass (ui-ux-pro-max + ui-ux-designer): precision, not redesign.
+   Hierarchy/consistency/progressive disclosure stay with the source app:
+   same colors, font, stroke-SVG icon language and source geometry. This
+   layer only (1) restores source radii/padding where the earlier polish
+   layer drifted, (2) makes icon optical sizes uniform inside shared
+   containers, (3) gives every toolbar/menu/dialog control one alignment
+   grid and a real touch target, (4) keeps motion cheap (transform/opacity/
+   color only, no `transition: all`, no new blur/shadow), and (5) brings
+   the new extension list + Fake GPS map dialog onto the same grid.
+   No feature, label, or flow changes.
+   --------------------------------------------------------------------------- */
+
+/* 1) Source geometry restored (polish layer had rounded these off-spec). */
+.rail-btn { border-radius: 12px; }
+.account-row { padding: 7px 10px; border-radius: 11px; }
+.modal-card { padding: 16px; gap: 11px; border-radius: 14px; }
+.wx-plus-menu { border-radius: 8px; }
+.wx-plus-item { border-radius: 6px; }
+.mobile-quick-item { border-radius: 9px; }
+.mini-btn { border-radius: 6px; }
+.wx-plus-btn { border-radius: 6px; }
+.action-icon-btn { border-radius: 6px; }
+.setting-row, .filter-cfg-row { border-radius: 9px; }
+.modal-input { border-radius: 9px; }
+.me-cell-icon { width: 28px; height: 28px; border-radius: 8px; }
+.fake-map, .fake-map-status, .fake-map-readout { border-radius: 10px; }
+.fake-map-zoom, .fake-map-offline { border-radius: 8px; }
+
+/* 2) One optical icon size per shared container. Source icons are stroke
+   SVGs but were authored at 13-20px inside the same Me-cell box, so rows
+   looked uneven; normalize the glyph, keep the source paths/stroke. */
+.me-cell-icon svg { width: 19px; height: 19px; display: block; flex: none; }
+.mobile-nav-icon svg { width: 21px; height: 21px; display: block; }
+.wx-plus-icon svg, .mobile-quick-logo svg { width: 18px; height: 18px; display: block; }
+.settings-nav-link-icon svg { width: 17px; height: 17px; display: block; }
+.browser-ext-icon-fallback svg { width: 20px; height: 20px; display: block; }
+.btn svg, .icon-btn svg, .mini-btn svg, .ghost-icon-btn svg,
+.wx-plus-btn svg, .action-icon-btn svg, .wx-hdr-btn svg,
+.lg-topbar-chip svg, .modal-close-x svg {
+  display: block;
+  flex: none;
+}
+.btn, .icon-btn, .mini-btn, .lg-topbar-chip { gap: 6px; }
+.icon-btn { gap: 5px; }
+
+/* 3) Toolbar / topbar / tab alignment + touch targets. The wx header
+   buttons were 30px and untouched by the earlier polish layer. */
+.wx-hdr-btn, .wx-drawer-corner-btn {
+  height: 32px;
+  min-height: 32px;
+  line-height: 1.2;
+  transition:
+    background-color var(--ui-dur-fast) var(--ui-ease),
+    border-color var(--ui-dur-fast) var(--ui-ease),
+    color var(--ui-dur-fast) var(--ui-ease),
+    transform var(--ui-dur-fast) var(--ui-ease);
+  -webkit-tap-highlight-color: transparent;
+}
+.wx-hdr-btn.icon-only, .wx-drawer-corner-btn { width: 32px; }
+.wx-hdr-btn:active:not(:disabled) { transform: scale(0.96); }
+.wx-mobile .wx-hdr-btn, .mobile-shell .wx-hdr-btn {
+  height: 40px;
+  min-height: 40px;
+  padding: 0 12px;
+}
+.wx-mobile .wx-hdr-btn.icon-only, .mobile-shell .wx-hdr-btn.icon-only {
+  width: 40px;
+  padding: 0;
+}
+.lg-topbar-chip {
+  min-height: 30px;
+  padding: 0 11px;
+  line-height: 1.2;
+  -webkit-tap-highlight-color: transparent;
+}
+.mobile-tab { min-height: var(--ui-touch-h); line-height: 1.25; }
+.mobile-nav-item { min-height: 54px; gap: 3px; -webkit-tap-highlight-color: transparent; }
+.mobile-nav-label { line-height: 1.25; }
+.modal-close-x { width: 32px; height: 32px; flex: none; }
+.mobile-shell .modal-close-x, .wx-mobile .modal-close-x { width: 40px; height: 40px; }
+
+/* Menus/dialogs: title row, footer and fields share the card grid; long
+   lists scroll inside without chaining scroll to the page behind. */
+.ext-form-head, .account-modal-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 32px;
+}
+.modal-title { line-height: 1.3; }
+.modal-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.modal-field > span { line-height: 1.35; }
+select.modal-input { appearance: auto; }
+.modal-footer { flex-wrap: wrap; }
+.tpl-list, .fake-location-presets, .browser-ext-list {
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+.inline-modal { overscroll-behavior: contain; }
+
+/* 4) Cheap motion: replace every remaining `transition: all`. */
+.group-member-chip, .group-target-chip, .group-member-option,
+.group-pin-icon-btn, .workflow-hop-btn, .target-category-badge,
+.sync-tab-btn, .cloud-provider-tab, .settings-tab-btn,
+.appearance-seg-btn, .glass-seg-btn, .glass-cmd-pill,
+.settings-nav-item, .glass-account-pill, .account-auth-tab {
+  transition:
+    background-color var(--ui-dur-fast) var(--ui-ease),
+    border-color var(--ui-dur-fast) var(--ui-ease),
+    color var(--ui-dur-fast) var(--ui-ease),
+    opacity var(--ui-dur-fast) var(--ui-ease),
+    transform var(--ui-dur-fast) var(--ui-ease);
+}
+
+/* 5a) Extension manager list: icon/text/toggle/actions on one row grid.
+   Before, toggle + update + delete were inline siblings that squeezed the
+   text column on narrow screens; now the row wraps cleanly, the switch
+   stays on the title line, and actions keep a full touch height. */
+.browser-ext-item {
+  flex-wrap: wrap;
+  align-items: center;
+  padding: 10px 12px;
+  gap: 8px 10px;
+  border-radius: 8px;
+}
+.browser-ext-item .tpl-item-main { flex: 1 1 180px; }
+.browser-ext-item .tpl-item-head { flex-wrap: wrap; row-gap: 2px; }
+.browser-ext-icon { width: 36px; height: 36px; border-radius: 8px; }
+.browser-ext-install { gap: 10px; }
+.browser-ext-install .btn { min-height: var(--ui-touch-h); }
+.browser-ext-url-row { align-items: stretch; gap: 8px; }
+.browser-ext-url-row .btn { min-height: var(--ui-touch-h); white-space: nowrap; }
+@media (max-width: 480px) {
+  .browser-ext-url-row { flex-direction: column; }
+  .browser-ext-url-row .btn { width: 100%; }
+}
+
+/* 5b) Fake GPS / Ganti Lokasi dialog: same card grid as other dialogs.
+   Toggle row no longer double-spaces (card gap + its own margin), map
+   height follows the viewport instead of forcing 300px + scroll on small
+   phones, zoom gets a 44px target, preset chips get the selected state
+   they were missing (.mini-btn.primary had no style at all). */
+.modal-card .ai-note-toggle-row {
+  margin-bottom: 0;
+  min-height: 56px;
+  padding: 6px 8px 6px 12px;
+  gap: 12px;
+  border-radius: 9px;
+}
+.ai-note-toggle-text { min-width: 0; line-height: 1.35; }
+.ai-note-toggle-text small { display: block; line-height: 1.4; margin-top: 2px; }
+.fake-map { height: clamp(240px, 38vh, 320px); }
+.fake-map-zoom-btn {
+  width: var(--ui-touch-h);
+  height: var(--ui-touch-h);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  -webkit-tap-highlight-color: transparent;
+}
+.fake-map-offline { right: 66px; text-align: left; }
+.fake-map-status, .fake-map-readout { padding: 9px 12px; }
+.fake-map-actions { flex-wrap: wrap; }
+.fake-map-actions .btn { flex: 1 1 150px; min-height: var(--ui-touch-h); }
+.fake-location-presets { gap: 8px; margin: 0; padding-right: 2px; }
+.fake-location-presets .mini-btn { padding: 0 13px; white-space: nowrap; }
+.mini-btn.primary {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #ffffff;
+}
+.mini-btn.primary:hover:not(:disabled) { background: var(--primary-hover); }
+#fake-location-dev-settings-btn, #fake-location-mock-check-btn {
+  flex: 1 1 170px;
+  min-height: var(--ui-touch-h);
+}
+#fake-location-apply-tz-btn { min-height: var(--ui-touch-h); }

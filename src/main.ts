@@ -561,6 +561,11 @@ type ModalMode =
       latitudeDraft: string;
       longitudeDraft: string;
       accuracyDraft: string;
+      mapZoom?: number;
+      mapCenterLat?: number;
+      mapCenterLng?: number;
+      mockActive?: boolean;
+      tilesOffline?: boolean;
       mockStatus?: string;
       busy?: boolean;
       error?: string;
@@ -2117,6 +2122,73 @@ function suggestedProxyNodesForFakeLocation(label: string, timezone: string): st
 function fakeLocationSummary(): string {
   const fl = currentFakeLocation();
   return `${fl.label} (${(fl.latitudeE6 / 1e6).toFixed(4)}, ${(fl.longitudeE6 / 1e6).toFixed(4)}) · ${fl.timezone} · ${fl.locale}`;
+}
+
+// ---- Fake GPS world map: OpenStreetMap slippy tiles, hand-rolled ----
+// No map library, no CDN, no API key. Web-Mercator math only; tiles are
+// plain <img> from tile.openstreetmap.org (attribution shown on the map).
+// If tiles cannot load (offline, or the webview CSP blocks remote images),
+// the dialog falls back to a canvas graticule grid with preset dots and
+// tap/drag/zoom, manual input, and city presets keep working.
+const FAKE_MAP_TILE_SIZE = 256;
+const FAKE_MAP_MIN_ZOOM = 1;
+const FAKE_MAP_MAX_ZOOM = 18;
+const FAKE_MAP_MAX_LAT = 85.05112878;
+function clampFakeMapLat(lat: number): number {
+  return Math.min(FAKE_MAP_MAX_LAT, Math.max(-FAKE_MAP_MAX_LAT, lat));
+}
+function wrapFakeMapLng(lng: number): number {
+  return ((((lng + 180) % 360) + 360) % 360) - 180;
+}
+function fakeMapWorldSize(zoom: number): number {
+  return FAKE_MAP_TILE_SIZE * Math.pow(2, zoom);
+}
+function fakeMapLngToWorldX(lng: number, zoom: number): number {
+  return ((wrapFakeMapLng(lng) + 180) / 360) * fakeMapWorldSize(zoom);
+}
+function fakeMapLatToWorldY(lat: number, zoom: number): number {
+  const rad = (clampFakeMapLat(lat) * Math.PI) / 180;
+  const merc = Math.log(Math.tan(rad) + 1 / Math.cos(rad));
+  return (0.5 - merc / (2 * Math.PI)) * fakeMapWorldSize(zoom);
+}
+function fakeMapWorldXToLng(x: number, zoom: number): number {
+  return wrapFakeMapLng((x / fakeMapWorldSize(zoom)) * 360 - 180);
+}
+function fakeMapWorldYToLat(y: number, zoom: number): number {
+  const merc = Math.PI * (1 - (2 * y) / fakeMapWorldSize(zoom));
+  return clampFakeMapLat((Math.atan(Math.sinh(merc)) * 180) / Math.PI);
+}
+function fakeMapTileUrl(zoom: number, tileX: number, tileY: number): string {
+  const n = Math.pow(2, zoom);
+  const x = ((tileX % n) + n) % n;
+  return `https://tile.openstreetmap.org/${zoom}/${x}/${tileY}.png`;
+}
+function nearestFakeLocationPreset(lat: number, lng: number): {
+  preset: (typeof FAKE_LOCATION_PRESETS)[number];
+  distanceKm: number;
+} {
+  const rad = Math.PI / 180;
+  let best = FAKE_LOCATION_PRESETS[0];
+  let bestKm = Number.POSITIVE_INFINITY;
+  for (const preset of FAKE_LOCATION_PRESETS) {
+    const dLat = (preset.latitude - lat) * rad;
+    const dLng = wrapFakeMapLng(preset.longitude - lng) * rad;
+    const a =
+      Math.sin(dLat / 2) ** 2 +
+      Math.cos(lat * rad) * Math.cos(preset.latitude * rad) * Math.sin(dLng / 2) ** 2;
+    const km = 6371 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    if (km < bestKm) {
+      bestKm = km;
+      best = preset;
+    }
+  }
+  return { preset: best, distanceKm: bestKm };
+}
+function fakeLocationLocaleForPoint(label: string, lat: number, lng: number, timezone: string): string {
+  // Free map point: locale follows the nearest preset city (so a point near
+  // Montreal still reads fr-CA); exact preset labels keep their own locale.
+  if (FAKE_LOCATION_PRESETS.some((x) => x.label === label)) return fakeLocationLocale(label, timezone);
+  return fakeLocationLocale(nearestFakeLocationPreset(lat, lng).preset.label, timezone);
 }
 const ICON_AUTO_DETECT = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.5" y2="16.5"/><path d="M11 8v3l2 2"/></svg>`;
 const ICON_NOTEBOOK_SM = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><line x1="8" y1="7" x2="15" y2="7"/></svg>`;
@@ -8132,7 +8204,7 @@ function browserExtensionWarningText(code: string): string {
     return t("该扩展包含 background service worker/页面，WebView 不支持，该部分不会运行");
   }
   if (code === "popup_unsupported") {
-    return t("Popup ekstensi tidak didukung WebView, bagian itu tidak akan tampil");
+    return t("Popup tersedia dari tombol puzzle di toolbar atas saat akun dibuka");
   }
   if (code === "no_content_scripts") {
     return t("该扩展没有 content script，在应用内浏览器中不会产生效果");
@@ -11440,7 +11512,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <div class="ext-form-head">
             <div class="modal-title">${tHtml("浏览器扩展")}</div>
           </div>
-          <div class="modal-hint">${tHtml("仅支持 content script（JS/CSS 注入页面）与 chrome.storage.local、chrome.runtime.getURL/sendMessage 等基础 API。WebView 不支持 background service worker、扩展弹窗、devtools 与完整 Chrome API。更改将在页面重新加载后生效。")}</div>
+          <div class="modal-hint">${tHtml("Content script (JS/CSS) berjalan di halaman akun. Ketuk ikon puzzle di toolbar atas saat akun dibuka untuk melihat ekstensi aktif, membuka popup/options-nya, dan menyalakan/mematikannya (halaman dimuat ulang). Background service worker, devtools, dan API Chrome lengkap tidak didukung WebView.")}</div>
           <div class="modal-hint">${tHtml("Ekstensi hanya berjalan di situs yang cocok dengan pola matches di manifest-nya (mis. *://*/* atau *://*.claude.ai/*). Ekstensi khusus situs lain tidak akan berpengaruh di halaman akun.")}</div>
           ${
             ext.error
@@ -11478,6 +11550,11 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                           : ""
                       }
                       <div class="tpl-preview">${escapeHtml(t("{0} 个内容脚本", item.contentScripts.length))}</div>
+                      ${
+                        item.popupPath || item.optionsPath
+                          ? `<div class="tpl-preview">${escapeHtml([item.popupPath ? t("Popup: {0}", item.popupPath) : "", item.optionsPath ? t("Options: {0}", item.optionsPath) : ""].filter(Boolean).join(" · "))}</div>`
+                          : ""
+                      }
                       ${
                         item.contentScripts.length > 0
                           ? `<div class="tpl-preview">${escapeHtml(t("Berjalan di: {0}", [...new Set(item.contentScripts.flatMap((cs) => cs.matches))].slice(0, 3).join(", ")))}</div>`
@@ -11536,13 +11613,36 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <div class="modal-hint">${tHtml("虚拟定位说明")}</div>
           ${fl.error ? `<div class="modal-hint error-hint">${escapeHtml(tBackend(fl.error))}</div>` : ""}
           ${fl.notice ? `<div class="modal-hint">${escapeHtml(tBackend(fl.notice))}</div>` : ""}
+          ${(() => { const saved = currentFakeLocation(); return `
+          <div class="fake-map-status ${saved.enabled ? "is-on" : ""}" id="fake-location-status">
+            <span class="fake-map-status-dot" aria-hidden="true"></span>
+            <span id="fake-location-status-text">${escapeHtml(saved.enabled ? t("Mock GPS aktif") : t("Mock GPS berhenti"))} — ${escapeHtml(saved.enabled ? saved.label : fl.label)} (${escapeHtml(saved.enabled ? String(saved.latitudeE6 / 1e6) : fl.latitudeDraft)}, ${escapeHtml(saved.enabled ? String(saved.longitudeE6 / 1e6) : fl.longitudeDraft)})</span>
+          </div>`; })()}
           <label class="ai-note-toggle-row ${fl.enabled ? "is-on" : ""}">
             <span class="ai-note-toggle-text">
               <strong>${tHtml("启用虚拟定位")}</strong>
-              <small>${escapeHtml(t("当前位置"))}: ${escapeHtml(fl.label)} (${escapeHtml(fl.latitudeDraft)}, ${escapeHtml(fl.longitudeDraft)})</small>
+              <small id="fake-location-current">${escapeHtml(t("当前位置"))}: ${escapeHtml(fl.label)} (${escapeHtml(fl.latitudeDraft)}, ${escapeHtml(fl.longitudeDraft)})</small>
             </span>
             <input id="fake-location-enabled" type="checkbox" class="setting-checkbox" ${fl.enabled ? "checked" : ""} ${busy ? "disabled" : ""} />
           </label>
+          <div class="fake-map" id="fake-location-map" tabindex="0" role="application" aria-label="${tHtml("Peta dunia Fake GPS")}">
+            <canvas class="fake-map-grid" id="fake-location-map-grid"></canvas>
+            <div class="fake-map-tiles" id="fake-location-map-tiles"></div>
+            <div class="fake-map-accuracy" id="fake-location-map-accuracy" aria-hidden="true"></div>
+            <div class="fake-map-pin" id="fake-location-map-pin" aria-hidden="true"><svg width="30" height="38" viewBox="0 0 24 30" fill="none"><path d="M12 29S2.5 19.6 2.5 11.5a9.5 9.5 0 0 1 19 0C21.5 19.6 12 29 12 29z" fill="var(--danger)" stroke="#ffffff" stroke-width="1.6"/><circle cx="12" cy="11.5" r="3.6" fill="#ffffff"/></svg></div>
+            <div class="fake-map-zoom">
+              <button class="fake-map-zoom-btn" type="button" data-fake-map-zoom="1" aria-label="${tHtml("Perbesar peta")}" ${busy ? "disabled" : ""}>+</button>
+              <button class="fake-map-zoom-btn" type="button" data-fake-map-zoom="-1" aria-label="${tHtml("Perkecil peta")}" ${busy ? "disabled" : ""}>−</button>
+            </div>
+            <div class="fake-map-attrib">© OpenStreetMap contributors</div>
+            <div class="fake-map-offline" id="fake-location-map-offline" ${fl.tilesOffline ? "" : "hidden"}>${tHtml("Peta offline (grid) — tile OpenStreetMap tidak termuat. Ketuk peta tetap memilih titik; pencarian kota, preset, dan input manual tetap jalan. Ketuk catatan ini untuk mencoba memuat tile lagi.")}</div>
+          </div>
+          <div class="fake-map-readout" id="fake-location-map-readout"></div>
+          <div class="modal-hint">${tHtml("Geser peta, ketuk untuk menaruh pin, cubit atau tombol + / − untuk zoom. Titik bebas memakai zona waktu & bahasa kota preset terdekat.")}</div>
+          <div class="fake-map-actions">
+            <button id="fake-location-start-btn" class="btn primary fake-map-start" type="button" ${busy ? "disabled" : ""}>${busy ? tHtml("正在处理…") : currentFakeLocation().enabled ? tHtml("Terapkan titik ini") : tHtml("Mulai Mock GPS")}</button>
+            <button id="fake-location-stop-btn" class="btn danger-outline fake-map-stop" type="button" ${busy || (!fl.enabled && !currentFakeLocation().enabled) ? "disabled" : ""}>${tHtml("Berhenti Mock GPS")}</button>
+          </div>
           <div class="modal-hint">${tHtml("选择城市")}</div>
           <input id="fake-location-search" class="modal-input" placeholder="${tHtml("搜索城市")}" value="${escapeHtml(fl.searchDraft ?? "")}" autocomplete="off" ${busy ? "disabled" : ""} />
           <div class="fake-location-presets">
@@ -11557,9 +11657,9 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               ${[...new Map(FAKE_LOCATION_PRESETS.map((preset) => [preset.timezone, preset])).values()].map((preset) => `<option value="${escapeHtml(preset.timezone)}" ${fl.timezoneDraft === preset.timezone ? "selected" : ""}>${escapeHtml(preset.timezone)}</option>`).join("")}
             </select>
           </label>
-          <div class="modal-hint">${escapeHtml(t("定位一致性摘要", fl.label, fl.latitudeDraft, fl.longitudeDraft, fl.timezoneDraft))}</div>
-          ${(() => { const suggested = suggestedProxyNodesForFakeLocation(fl.label, fl.timezoneDraft); return suggested.length > 0 ? `<div class="modal-hint">${escapeHtml(t("推荐代理节点"))}: ${escapeHtml(suggested.join("；"))}</div>` : `<div class="modal-hint">${tHtml("代理 IP 提醒")}</div>`; })()}
-          <div class="modal-hint">${escapeHtml(t("Bahasa browser mengikuti kota: {0}", fakeLocationLocale(fl.label, fl.timezoneDraft)))}</div>
+          <div class="modal-hint" id="fake-location-summary"></div>
+          <div class="modal-hint" id="fake-location-proxy-hint"></div>
+          <div class="modal-hint" id="fake-location-language-hint"></div>
           <div class="modal-hint">${tHtml("Panduan mock location Android")}</div>
           ${fl.mockStatus ? `<div class="modal-hint">${escapeHtml(fl.mockStatus)}</div>` : ""}
           <div class="sync-inline-row">
@@ -26891,6 +26991,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       latitudeDraft: String(fl.latitudeE6 / 1e6),
       longitudeDraft: String(fl.longitudeE6 / 1e6),
       accuracyDraft: String(fl.accuracyM),
+      mapCenterLat: fl.latitudeE6 / 1e6,
+      mapCenterLng: fl.longitudeE6 / 1e6,
+      mapZoom: fl.enabled ? 12 : 4,
     });
   });
   document.querySelector<HTMLInputElement>("#me-fake-location-checkbox")?.addEventListener("change", (ev) => {
@@ -26909,6 +27012,382 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     })();
   });
   if (modal.kind === "fake-location") {
+    // ---- Fake GPS world map engine (tiles + offline grid fallback) ----
+    // Interactions mutate the modal draft + DOM directly (no full render),
+    // so dragging/zooming never reloads tiles or loses the pin. A render()
+    // rebuilds the map from mapZoom/mapCenterLat/mapCenterLng in the modal.
+    const flModal = modal;
+    const mapEl = document.querySelector<HTMLElement>("#fake-location-map");
+    const parseFakeCoord = (draft: string) =>
+      /^[-+]?\d+(\.\d+)?$/.test(draft.trim().replace(",", "."))
+        ? Number(draft.trim().replace(",", "."))
+        : Number.NaN;
+    const fakePinLatLng = (): { lat: number; lng: number } => {
+      const lat = parseFakeCoord(flModal.latitudeDraft);
+      const lng = parseFakeCoord(flModal.longitudeDraft);
+      return {
+        lat: Number.isFinite(lat) ? Math.min(90, Math.max(-90, lat)) : 43.6532,
+        lng: Number.isFinite(lng) ? wrapFakeMapLng(lng) : -79.3832,
+      };
+    };
+    if (flModal.mapZoom === undefined || flModal.mapCenterLat === undefined || flModal.mapCenterLng === undefined) {
+      const pin = fakePinLatLng();
+      flModal.mapCenterLat = pin.lat;
+      flModal.mapCenterLng = pin.lng;
+      flModal.mapZoom = flModal.enabled ? 12 : 4;
+    }
+    const tilePool = new Map<string, HTMLImageElement>();
+    let tilesLoaded = 0;
+    let tilesErrored = 0;
+    let drawQueued = false;
+    const syncFakeMapText = () => {
+      const pin = fakePinLatLng();
+      const nearest = nearestFakeLocationPreset(pin.lat, pin.lng);
+      const locale = fakeLocationLocaleForPoint(flModal.label, pin.lat, pin.lng, flModal.timezoneDraft);
+      const setText = (selector: string, text: string) => {
+        const el = document.querySelector<HTMLElement>(selector);
+        if (el) el.textContent = text;
+      };
+      setText(
+        "#fake-location-map-readout",
+        `${flModal.label} · ${pin.lat.toFixed(6)}, ${pin.lng.toFixed(6)}\n` +
+          t("Terdekat: {0} ({1} km) · zona waktu {2} · bahasa {3}", nearest.preset.label, nearest.distanceKm < 10 ? nearest.distanceKm.toFixed(1) : String(Math.round(nearest.distanceKm)), flModal.timezoneDraft, locale)
+      );
+      setText("#fake-location-summary", t("定位一致性摘要", flModal.label, flModal.latitudeDraft, flModal.longitudeDraft, flModal.timezoneDraft));
+      const suggested = suggestedProxyNodesForFakeLocation(flModal.label, flModal.timezoneDraft);
+      setText("#fake-location-proxy-hint", suggested.length > 0 ? `${t("推荐代理节点")}: ${suggested.join("；")}` : t("代理 IP 提醒"));
+      setText("#fake-location-language-hint", t("Bahasa browser mengikuti kota: {0}", locale));
+      setText("#fake-location-current", `${t("当前位置")}: ${flModal.label} (${flModal.latitudeDraft}, ${flModal.longitudeDraft})`);
+      const saved = currentFakeLocation();
+      setText("#fake-location-status-text", saved.enabled
+        ? `${t("Mock GPS aktif")} — ${saved.label} (${saved.latitudeE6 / 1e6}, ${saved.longitudeE6 / 1e6})`
+        : `${t("Mock GPS berhenti")} — ${flModal.label} (${flModal.latitudeDraft}, ${flModal.longitudeDraft})`);
+      const statusEl = document.querySelector<HTMLElement>("#fake-location-status");
+      if (statusEl) statusEl.classList.toggle("is-on", saved.enabled);
+      const latInput = document.querySelector<HTMLInputElement>("#fake-location-lat");
+      if (latInput && document.activeElement !== latInput) latInput.value = flModal.latitudeDraft;
+      const lngInput = document.querySelector<HTMLInputElement>("#fake-location-lng");
+      if (lngInput && document.activeElement !== lngInput) lngInput.value = flModal.longitudeDraft;
+      const tzSelect = document.querySelector<HTMLSelectElement>("#fake-location-timezone");
+      if (tzSelect && tzSelect.value !== flModal.timezoneDraft) tzSelect.value = flModal.timezoneDraft;
+      document.querySelectorAll<HTMLButtonElement>("[data-fake-location-preset]").forEach((btn) => {
+        btn.classList.toggle("primary", btn.dataset.fakeLocationPreset === flModal.label);
+      });
+    };
+    const drawFakeMap = () => {
+      drawQueued = false;
+      if (!mapEl || modal.kind !== "fake-location") return;
+      const width = mapEl.clientWidth;
+      const height = mapEl.clientHeight;
+      if (width < 40 || height < 40) return;
+      const zoom = Math.min(FAKE_MAP_MAX_ZOOM, Math.max(FAKE_MAP_MIN_ZOOM, flModal.mapZoom ?? 4));
+      flModal.mapZoom = zoom;
+      const centerLat = clampFakeMapLat(flModal.mapCenterLat ?? 0);
+      const centerLng = wrapFakeMapLng(flModal.mapCenterLng ?? 0);
+      flModal.mapCenterLat = centerLat;
+      flModal.mapCenterLng = centerLng;
+      const centerX = fakeMapLngToWorldX(centerLng, zoom);
+      const centerY = fakeMapLatToWorldY(centerLat, zoom);
+      const topLeftX = centerX - width / 2;
+      const topLeftY = centerY - height / 2;
+      const world = fakeMapWorldSize(zoom);
+      const toScreenX = (lng: number) => {
+        let dx = fakeMapLngToWorldX(lng, zoom) - centerX;
+        dx = ((((dx + world / 2) % world) + world) % world) - world / 2;
+        return width / 2 + dx;
+      };
+      // Offline fallback grid (always under the tiles).
+      const canvas = document.querySelector<HTMLCanvasElement>("#fake-location-map-grid");
+      if (canvas) {
+        const dpr = Math.min(2, window.devicePixelRatio || 1);
+        if (canvas.width !== Math.round(width * dpr) || canvas.height !== Math.round(height * dpr)) {
+          canvas.width = Math.round(width * dpr);
+          canvas.height = Math.round(height * dpr);
+        }
+        const ctx = canvas.getContext("2d");
+        if (ctx) {
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+          const styles = getComputedStyle(mapEl);
+          ctx.fillStyle = styles.getPropertyValue("--stage-bg").trim() || "#eef3f8";
+          ctx.fillRect(0, 0, width, height);
+          const lineColor = styles.getPropertyValue("--border-strong").trim() || "#cbd5e1";
+          const textColor = styles.getPropertyValue("--text-sub").trim() || "#64748b";
+          const primary = styles.getPropertyValue("--primary").trim() || "#0064e0";
+          const steps = [45, 30, 15, 10, 5, 2, 1, 0.5, 0.2, 0.1, 0.05, 0.02, 0.01, 0.005];
+          const pxPerDegLng = world / 360;
+          const step = steps.find((v) => v * pxPerDegLng >= 56) ?? 0.005;
+          ctx.font = "10px sans-serif";
+          ctx.lineWidth = 1;
+          for (let lng = -180; lng <= 180; lng += step) {
+            const x = toScreenX(lng);
+            if (x < -40 || x > width + 40) continue;
+            ctx.strokeStyle = lineColor;
+            ctx.globalAlpha = lng === 0 ? 0.9 : 0.45;
+            ctx.beginPath();
+            ctx.moveTo(Math.round(x) + 0.5, 0);
+            ctx.lineTo(Math.round(x) + 0.5, height);
+            ctx.stroke();
+            ctx.globalAlpha = 1;
+            ctx.fillStyle = textColor;
+            ctx.fillText(`${Number(lng.toFixed(3))}°`, x + 3, height - 5);
+          }
+          for (let lat = -75; lat <= 75; lat += step) {
+            const y = fakeMapLatToWorldY(lat, zoom) - topLeftY;
+            if (y < -20 || y > height + 20) continue;
+            ctx.strokeStyle = lineColor;
+            ctx.globalAlpha = lat === 0 ? 0.9 : 0.45;
+            ctx.beginPath();
+            ctx.moveTo(0, Math.round(y) + 0.5);
+            ctx.lineTo(width, Math.round(y) + 0.5);
+            ctx.stroke();
+            ctx.globalAlpha = 1;
+            ctx.fillStyle = textColor;
+            ctx.fillText(`${Number(lat.toFixed(3))}°`, 4, y - 3);
+          }
+          for (const preset of FAKE_LOCATION_PRESETS) {
+            const x = toScreenX(preset.longitude);
+            const y = fakeMapLatToWorldY(preset.latitude, zoom) - topLeftY;
+            if (x < -60 || x > width + 60 || y < -20 || y > height + 20) continue;
+            ctx.fillStyle = primary;
+            ctx.beginPath();
+            ctx.arc(x, y, 3, 0, Math.PI * 2);
+            ctx.fill();
+            if (zoom >= 3.5) {
+              ctx.fillStyle = textColor;
+              ctx.fillText(preset.label, x + 5, y + 3);
+            }
+          }
+        }
+      }
+      // OSM tiles (skipped once they have failed: grid mode until retry).
+      const tilesEl = document.querySelector<HTMLElement>("#fake-location-map-tiles");
+      if (tilesEl) {
+        if (flModal.tilesOffline) {
+          tilesEl.replaceChildren();
+          tilePool.clear();
+        } else {
+          const tileZoom = Math.round(zoom);
+          const tileDisp = FAKE_MAP_TILE_SIZE * Math.pow(2, zoom - tileZoom);
+          const maxTile = Math.pow(2, tileZoom) - 1;
+          const x0 = Math.floor(topLeftX / tileDisp);
+          const x1 = Math.floor((topLeftX + width) / tileDisp);
+          const y0 = Math.max(0, Math.floor(topLeftY / tileDisp));
+          const y1 = Math.min(maxTile, Math.floor((topLeftY + height) / tileDisp));
+          const wanted = new Set<string>();
+          for (let tx = x0; tx <= x1; tx += 1) {
+            for (let ty = y0; ty <= y1; ty += 1) {
+              const key = `${tileZoom}/${tx}/${ty}`;
+              wanted.add(key);
+              let img = tilePool.get(key);
+              if (!img) {
+                img = document.createElement("img");
+                img.alt = "";
+                img.draggable = false;
+                img.className = "fake-map-tile";
+                img.src = fakeMapTileUrl(tileZoom, tx, ty);
+                img.addEventListener("load", () => {
+                  tilesLoaded += 1;
+                  if (flModal.tilesOffline) {
+                    flModal.tilesOffline = false;
+                    const note = document.querySelector<HTMLElement>("#fake-location-map-offline");
+                    if (note) note.hidden = true;
+                  }
+                });
+                img.addEventListener("error", () => {
+                  tilesErrored += 1;
+                  img?.remove();
+                  tilePool.delete(key);
+                  if (tilesLoaded === 0 && tilesErrored >= 3 && !flModal.tilesOffline) {
+                    flModal.tilesOffline = true;
+                    const note = document.querySelector<HTMLElement>("#fake-location-map-offline");
+                    if (note) note.hidden = false;
+                    scheduleDrawFakeMap();
+                  }
+                });
+                tilePool.set(key, img);
+                tilesEl.appendChild(img);
+              }
+              img.style.width = `${tileDisp + 1}px`;
+              img.style.height = `${tileDisp + 1}px`;
+              img.style.left = `${tx * tileDisp - topLeftX}px`;
+              img.style.top = `${ty * tileDisp - topLeftY}px`;
+            }
+          }
+          for (const [key, img] of [...tilePool]) {
+            if (!wanted.has(key)) {
+              img.remove();
+              tilePool.delete(key);
+            }
+          }
+        }
+      }
+      // Pin + accuracy circle.
+      const pin = fakePinLatLng();
+      const pinX = toScreenX(pin.lng);
+      const pinY = fakeMapLatToWorldY(pin.lat, zoom) - topLeftY;
+      const pinEl = document.querySelector<HTMLElement>("#fake-location-map-pin");
+      const accEl = document.querySelector<HTMLElement>("#fake-location-map-accuracy");
+      const pinVisible = pinX >= -40 && pinX <= width + 40 && pinY >= -50 && pinY <= height + 10;
+      if (pinEl) {
+        pinEl.style.display = pinVisible ? "" : "none";
+        pinEl.style.left = `${pinX}px`;
+        pinEl.style.top = `${pinY}px`;
+      }
+      if (accEl) {
+        const accuracyM = Number(flModal.accuracyDraft);
+        const metersPerPixel = (156543.03392 * Math.cos((clampFakeMapLat(pin.lat) * Math.PI) / 180)) / Math.pow(2, zoom);
+        const diameter = Number.isFinite(accuracyM) && metersPerPixel > 0 ? Math.min(640, Math.max(10, (2 * accuracyM) / metersPerPixel)) : 0;
+        accEl.style.display = pinVisible && diameter > 0 ? "" : "none";
+        accEl.style.width = `${diameter}px`;
+        accEl.style.height = `${diameter}px`;
+        accEl.style.left = `${pinX}px`;
+        accEl.style.top = `${pinY}px`;
+      }
+      syncFakeMapText();
+    };
+    const scheduleDrawFakeMap = () => {
+      if (drawQueued) return;
+      drawQueued = true;
+      requestAnimationFrame(drawFakeMap);
+    };
+    const setFakeMapPoint = (lat: number, lng: number, presetLabel?: string) => {
+      const clampedLat = Math.min(90, Math.max(-90, lat));
+      const wrappedLng = wrapFakeMapLng(lng);
+      flModal.latitudeDraft = clampedLat.toFixed(6);
+      flModal.longitudeDraft = wrappedLng.toFixed(6);
+      const preset = presetLabel ? FAKE_LOCATION_PRESETS.find((x) => x.label === presetLabel) : undefined;
+      if (preset) {
+        flModal.label = preset.label;
+        flModal.timezoneDraft = preset.timezone;
+      } else {
+        const nearest = nearestFakeLocationPreset(clampedLat, wrappedLng);
+        flModal.label = t("Titik peta dekat {0}", nearest.preset.label);
+        flModal.timezoneDraft = nearest.preset.timezone;
+      }
+      flModal.error = undefined;
+      scheduleDrawFakeMap();
+    };
+    const zoomFakeMapBy = (delta: number, anchorX?: number, anchorY?: number) => {
+      if (!mapEl) return;
+      const width = mapEl.clientWidth;
+      const height = mapEl.clientHeight;
+      const oldZoom = flModal.mapZoom ?? 4;
+      const newZoom = Math.min(FAKE_MAP_MAX_ZOOM, Math.max(FAKE_MAP_MIN_ZOOM, oldZoom + delta));
+      if (newZoom === oldZoom) return;
+      const ax = anchorX ?? width / 2;
+      const ay = anchorY ?? height / 2;
+      const ratio = Math.pow(2, newZoom - oldZoom);
+      const anchorWorldX = fakeMapLngToWorldX(flModal.mapCenterLng ?? 0, oldZoom) + (ax - width / 2);
+      const anchorWorldY = fakeMapLatToWorldY(flModal.mapCenterLat ?? 0, oldZoom) + (ay - height / 2);
+      flModal.mapZoom = newZoom;
+      flModal.mapCenterLng = fakeMapWorldXToLng(anchorWorldX * ratio - (ax - width / 2), newZoom);
+      flModal.mapCenterLat = fakeMapWorldYToLat(anchorWorldY * ratio - (ay - height / 2), newZoom);
+      scheduleDrawFakeMap();
+    };
+    const panFakeMapBy = (dxPx: number, dyPx: number) => {
+      const zoom = flModal.mapZoom ?? 4;
+      flModal.mapCenterLng = fakeMapWorldXToLng(fakeMapLngToWorldX(flModal.mapCenterLng ?? 0, zoom) - dxPx, zoom);
+      flModal.mapCenterLat = fakeMapWorldYToLat(fakeMapLatToWorldY(flModal.mapCenterLat ?? 0, zoom) - dyPx, zoom);
+      scheduleDrawFakeMap();
+    };
+    if (mapEl) {
+      const pointers = new Map<number, { x: number; y: number }>();
+      // offsetX is relative to the tile/pin child under the finger, so
+      // always measure from the map box itself.
+      const mapPoint = (ev: PointerEvent | MouseEvent | WheelEvent) => {
+        const rect = mapEl.getBoundingClientRect();
+        return { x: ev.clientX - rect.left, y: ev.clientY - rect.top };
+      };
+      let downAt = 0;
+      let downX = 0;
+      let downY = 0;
+      let dragged = false;
+      let pinchDist = 0;
+      let pinchMid = { x: 0, y: 0 };
+      mapEl.addEventListener("pointerdown", (ev) => {
+        if (flModal.busy) return;
+        if ((ev.target as HTMLElement).closest(".fake-map-zoom, .fake-map-offline")) return;
+        mapEl.setPointerCapture(ev.pointerId);
+        const pt = mapPoint(ev);
+        pointers.set(ev.pointerId, pt);
+        if (pointers.size === 1) {
+          downAt = Date.now();
+          downX = pt.x;
+          downY = pt.y;
+          dragged = false;
+        } else if (pointers.size === 2) {
+          const [a, b] = [...pointers.values()];
+          pinchDist = Math.hypot(a.x - b.x, a.y - b.y);
+          pinchMid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+          dragged = true;
+        }
+      });
+      mapEl.addEventListener("pointermove", (ev) => {
+        const prev = pointers.get(ev.pointerId);
+        if (!prev || flModal.busy) return;
+        const pt = mapPoint(ev);
+        pointers.set(ev.pointerId, pt);
+        if (pointers.size === 2) {
+          const [a, b] = [...pointers.values()];
+          const dist = Math.hypot(a.x - b.x, a.y - b.y);
+          const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+          if (pinchDist > 0 && dist > 0) zoomFakeMapBy(Math.log2(dist / pinchDist), mid.x, mid.y);
+          panFakeMapBy(mid.x - pinchMid.x, mid.y - pinchMid.y);
+          pinchDist = dist;
+          pinchMid = mid;
+          return;
+        }
+        if (Math.hypot(pt.x - downX, pt.y - downY) > 6) dragged = true;
+        if (dragged) panFakeMapBy(pt.x - prev.x, pt.y - prev.y);
+      });
+      const endPointer = (ev: PointerEvent) => {
+        const wasTap = pointers.size === 1 && !dragged && Date.now() - downAt < 600;
+        pointers.delete(ev.pointerId);
+        if (pointers.size < 2) pinchDist = 0;
+        if (!wasTap || flModal.busy) return;
+        const zoom = flModal.mapZoom ?? 4;
+        const pt = mapPoint(ev);
+        const worldX = fakeMapLngToWorldX(flModal.mapCenterLng ?? 0, zoom) + (pt.x - mapEl.clientWidth / 2);
+        const worldY = fakeMapLatToWorldY(flModal.mapCenterLat ?? 0, zoom) + (pt.y - mapEl.clientHeight / 2);
+        setFakeMapPoint(fakeMapWorldYToLat(worldY, zoom), fakeMapWorldXToLng(worldX, zoom));
+      };
+      mapEl.addEventListener("pointerup", endPointer);
+      mapEl.addEventListener("pointercancel", endPointer);
+      mapEl.addEventListener("wheel", (ev) => {
+        if (flModal.busy) return;
+        ev.preventDefault();
+        const pt = mapPoint(ev);
+        zoomFakeMapBy(ev.deltaY < 0 ? 0.4 : -0.4, pt.x, pt.y);
+      }, { passive: false });
+      mapEl.addEventListener("dblclick", (ev) => {
+        if (!flModal.busy) { const pt = mapPoint(ev); zoomFakeMapBy(1, pt.x, pt.y); }
+      });
+      mapEl.addEventListener("keydown", (ev) => {
+        if (flModal.busy) return;
+        if (ev.key === "ArrowLeft") panFakeMapBy(64, 0);
+        else if (ev.key === "ArrowRight") panFakeMapBy(-64, 0);
+        else if (ev.key === "ArrowUp") panFakeMapBy(0, 64);
+        else if (ev.key === "ArrowDown") panFakeMapBy(0, -64);
+        else if (ev.key === "+" || ev.key === "=") zoomFakeMapBy(1);
+        else if (ev.key === "-") zoomFakeMapBy(-1);
+        else return;
+        ev.preventDefault();
+      });
+      mapEl.querySelectorAll<HTMLButtonElement>("[data-fake-map-zoom]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          if (!flModal.busy) zoomFakeMapBy(Number(btn.dataset.fakeMapZoom ?? 0));
+        });
+      });
+      document.querySelector<HTMLElement>("#fake-location-map-offline")?.addEventListener("click", () => {
+        // Retry tiles (e.g. connection came back) without reopening dialog.
+        flModal.tilesOffline = false;
+        tilesErrored = 0;
+        const note = document.querySelector<HTMLElement>("#fake-location-map-offline");
+        if (note) note.hidden = true;
+        scheduleDrawFakeMap();
+      });
+      drawFakeMap();
+    }
     document.querySelector<HTMLInputElement>("#fake-location-enabled")?.addEventListener("change", (ev) => {
       if (modal.kind === "fake-location") {
         modal.enabled = (ev.currentTarget as HTMLInputElement).checked;
@@ -26931,6 +27410,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         modal.timezoneDraft = preset.timezone;
         modal.latitudeDraft = String(preset.latitude);
         modal.longitudeDraft = String(preset.longitude);
+        modal.mapCenterLat = preset.latitude;
+        modal.mapCenterLng = preset.longitude;
+        modal.mapZoom = Math.max(modal.mapZoom ?? 4, 10);
         modal.error = undefined;
         render();
       });
@@ -26940,9 +27422,22 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         if (modal.kind === "fake-location") apply((ev.currentTarget as HTMLInputElement).value);
       });
     };
-    bindDraft("#fake-location-lat", (v) => { if (modal.kind === "fake-location") { modal.latitudeDraft = v; modal.label = t("自定义坐标"); } });
-    bindDraft("#fake-location-lng", (v) => { if (modal.kind === "fake-location") { modal.longitudeDraft = v; modal.label = t("自定义坐标"); } });
-    bindDraft("#fake-location-accuracy", (v) => { if (modal.kind === "fake-location") modal.accuracyDraft = v; });
+    const manualCoordChanged = () => {
+      if (modal.kind !== "fake-location") return;
+      const lat = parseFakeCoord(modal.latitudeDraft);
+      const lng = parseFakeCoord(modal.longitudeDraft);
+      modal.label = t("自定义坐标");
+      if (Number.isFinite(lat) && lat >= -90 && lat <= 90 && Number.isFinite(lng) && lng >= -180 && lng <= 180) {
+        modal.timezoneDraft = nearestFakeLocationPreset(lat, lng).preset.timezone;
+        modal.mapCenterLat = lat;
+        modal.mapCenterLng = lng;
+        modal.mapZoom = Math.max(modal.mapZoom ?? 4, 6);
+      }
+      scheduleDrawFakeMap();
+    };
+    bindDraft("#fake-location-lat", (v) => { if (modal.kind === "fake-location") { modal.latitudeDraft = v; manualCoordChanged(); } });
+    bindDraft("#fake-location-lng", (v) => { if (modal.kind === "fake-location") { modal.longitudeDraft = v; manualCoordChanged(); } });
+    bindDraft("#fake-location-accuracy", (v) => { if (modal.kind === "fake-location") { modal.accuracyDraft = v; scheduleDrawFakeMap(); } });
     document.querySelector<HTMLSelectElement>("#fake-location-timezone")?.addEventListener("change", (ev) => {
       if (modal.kind === "fake-location") {
         modal.timezoneDraft = (ev.currentTarget as HTMLSelectElement).value;
@@ -26954,7 +27449,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       try {
         const opened = await invoke<boolean>("open_developer_settings");
         if (modal.kind === "fake-location") {
-          modal.mockStatus = opened ? t("Pengaturan developer dibuka. Aktifkan Opsi Developer, lalu pilih Muse Multi App sebagai aplikasi mock location.") : t("Pengaturan developer hanya tersedia di Android.");
+          modal.mockStatus = opened ? t("Pengaturan developer dibuka. Aktifkan Opsi Developer, lalu pilih Multi Muse sebagai aplikasi mock location.") : t("Pengaturan developer hanya tersedia di Android.");
           render();
         }
       } catch (err) {
@@ -26970,11 +27465,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         const status = await invoke<MockStatus>("apply_mock_location");
         if (modal.kind === "fake-location") {
           modal.busy = false;
+          modal.mockActive = status.mockActive;
           modal.mockStatus = !status.supported
             ? t("Mock GPS sistem hanya tersedia di Android. Di platform ini yang berlaku override browser.")
             : status.mockActive
               ? t("Mock GPS aktif di provider: {0}. GPS sistem Android sekarang membaca koordinat pilihanmu.", status.providers.join(", "))
-              : t("Mock GPS belum aktif. Opsi Developer: {0}. Pilih Muse Multi App sebagai aplikasi mock location, lalu simpan Ganti Lokasi lagi. {1}", status.developerOptionsEnabled ? t("aktif") : t("nonaktif"), status.error ?? "");
+              : t("Mock GPS belum aktif. Opsi Developer: {0}. Pilih Multi Muse sebagai aplikasi mock location, lalu simpan Ganti Lokasi lagi. {1}", status.developerOptionsEnabled ? t("aktif") : t("nonaktif"), status.error ?? "");
           render();
         }
       } catch (err) {
@@ -27010,14 +27506,15 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         render();
       }
     });
-    document.querySelector("#fake-location-save-btn")?.addEventListener("click", async () => {
+    // Save the draft point. Saving settings is what pushes geolocation +
+    // timezone + language into account webviews and (on Android) the mock
+    // location providers; apply_mock_location then reports whether the
+    // system GPS actually accepted it. Mulai/Berhenti are the same save
+    // with enabled forced on/off, like a normal fake-GPS app.
+    const saveFakeLocation = async (enabledOverride?: boolean) => {
       if (modal.kind !== "fake-location" || modal.busy) return;
-      const parseCoord = (draft: string) =>
-        /^[-+]?\d+(\.\d+)?$/.test(draft.trim().replace(",", "."))
-          ? Number(draft.trim().replace(",", "."))
-          : Number.NaN;
-      const latitude = parseCoord(modal.latitudeDraft);
-      const longitude = parseCoord(modal.longitudeDraft);
+      const latitude = parseFakeCoord(modal.latitudeDraft);
+      const longitude = parseFakeCoord(modal.longitudeDraft);
       const accuracy = Number(modal.accuracyDraft);
       if (!Number.isFinite(latitude) || latitude < -90 || latitude > 90) {
         modal.error = t("纬度必须在 -90 到 90 之间");
@@ -27034,6 +27531,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         render();
         return;
       }
+      const enabled = enabledOverride ?? modal.enabled;
+      const label = modal.label;
+      const timezone = modal.timezoneDraft;
       modal.busy = true;
       modal.error = undefined;
       modal.notice = undefined;
@@ -27042,21 +27542,51 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         minimizeToTray: snapshot?.settings.minimizeToTray ?? false,
         globalShortcut: snapshot?.settings.globalShortcut ?? "",
         fakeLocation: {
-          enabled: modal.enabled,
-          label: modal.label,
+          enabled,
+          label,
           latitudeE6: Math.round(latitude * 1e6),
           longitudeE6: Math.round(longitude * 1e6),
           accuracyM: Math.round(accuracy),
-          timezone: modal.timezoneDraft,
-          locale: fakeLocationLocale(modal.label, modal.timezoneDraft),
+          timezone,
+          locale: fakeLocationLocaleForPoint(label, latitude, longitude, timezone),
         },
       });
-      if (modal.kind === "fake-location") {
-        modal.busy = false;
-        if (ok) modal.notice = t("虚拟定位已保存");
+      if (modal.kind !== "fake-location") return;
+      modal.busy = false;
+      if (!ok) {
         render();
+        return;
       }
-    });
+      modal.enabled = enabled;
+      if (enabledOverride === undefined) {
+        modal.notice = t("虚拟定位已保存");
+        render();
+        return;
+      }
+      modal.notice = enabled
+        ? t("Mock GPS dimulai di {0} ({1}, {2}).", label, latitude.toFixed(6), longitude.toFixed(6))
+        : t("Mock GPS dihentikan.");
+      try {
+        type MockStatus = { developerOptionsEnabled: boolean; mockActive: boolean; providers: string[]; error?: string | null; supported: boolean };
+        const status = await invoke<MockStatus>("apply_mock_location");
+        if (modal.kind === "fake-location") {
+          modal.mockActive = status.mockActive;
+          modal.mockStatus = !status.supported
+            ? t("Mock GPS sistem hanya tersedia di Android. Di platform ini yang berlaku override browser.")
+            : enabled
+              ? status.mockActive
+                ? t("Mock GPS aktif di provider: {0}. GPS sistem Android sekarang membaca koordinat pilihanmu.", status.providers.join(", "))
+                : t("Mock GPS belum aktif. Opsi Developer: {0}. Pilih Multi Muse sebagai aplikasi mock location, lalu simpan Ganti Lokasi lagi. {1}", status.developerOptionsEnabled ? t("aktif") : t("nonaktif"), status.error ?? "")
+              : t("GPS sistem Android kembali ke lokasi asli; override browser juga mati.");
+        }
+      } catch (err) {
+        if (modal.kind === "fake-location") modal.mockStatus = String(err);
+      }
+      if (modal.kind === "fake-location") render();
+    };
+    document.querySelector("#fake-location-save-btn")?.addEventListener("click", () => void saveFakeLocation());
+    document.querySelector("#fake-location-start-btn")?.addEventListener("click", () => void saveFakeLocation(true));
+    document.querySelector("#fake-location-stop-btn")?.addEventListener("click", () => void saveFakeLocation(false));
   }
   document.querySelector<HTMLInputElement>("#browser-ext-url-input")?.addEventListener("input", (ev) => {
     if (modal.kind === "browser-extensions") {

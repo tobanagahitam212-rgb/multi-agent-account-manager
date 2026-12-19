@@ -85,6 +85,8 @@ export interface BrowserExtensionMeta {
   installedAtMs: number;
   chromeId?: string | null;
   sourceUrl?: string | null;
+  popupPath?: string | null;
+  optionsPath?: string | null;
 }
 
 export interface BrowserBridgeUpdateResponse {
