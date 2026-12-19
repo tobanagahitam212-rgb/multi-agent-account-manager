@@ -158,7 +158,7 @@ jobs:
     timeout-minutes: 90
     env:
       NDK_VERSION: 28.2.13676358
-      BUILD_TOOLS: 36.0.0
+      BUILD_TOOLS: 37.0.0
       SINGBOX_ANDROID_ABIS: arm64-v8a
       MULTI_MUSE_GECKO: "1"
       CARGO_PROFILE_RELEASE_OPT_LEVEL: z
@@ -223,7 +223,11 @@ jobs:
           cache-dependency-path: src-tauri/mobile-sing-box/go.sum
       - name: Install Android SDK and NDK
         run: |
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;$BUILD_TOOLS" "ndk;$NDK_VERSION"
+          # GeckoView 162 / androidx.core 1.19.1 AAR metadata requires
+          # compileSdk 37.2+; install that exact minor platform (API 37
+          # packages carry a minor version: android-37.2, not android-37).
+          # android-36 stays for generated modules still pinned to 36.
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.2" "platforms;android-36" "build-tools;$BUILD_TOOLS" "ndk;$NDK_VERSION"
           echo "NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -386,14 +390,35 @@ jobs:
               sys.exit("applicationId is not com.hendra.musemultiapp; side-by-side install would clash")
           print("Launcher name Multi Muse, applicationId com.hendra.musemultiapp verified")
           PY
-      - name: Pin Android compileSdk/targetSdk to 36
+      - name: Pin Android compileSdk 37.2, targetSdk 36
         run: |
           python3 - <<'PY'
-          import pathlib, re
+          import pathlib, re, sys
           p = pathlib.Path("src-tauri/gen/android/app/build.gradle.kts")
+          if not p.exists():
+              sys.exit("Generated app/build.gradle.kts not found; cannot pin compileSdk")
           txt = p.read_text(encoding="utf-8")
-          txt = re.sub(r"\bcompileSdk\s*=\s*\d+", "compileSdk = 36", txt)
-          txt = re.sub(r"\btargetSdk\s*=\s*\d+", "targetSdk = 36", txt)
+          # GeckoView 162 / androidx.core 1.19.1 AAR metadata requires
+          # compileSdk 37.2+. Minor API level DSL (AGP 8.13+/9); plain
+          # `compileSdk = 37` would be 37.0 and still fail the check.
+          compile_block = (
+              "compileSdk {\n"
+              "        version = release(37) {\n"
+              "            minorApiLevel = 2\n"
+              "        }\n"
+              "    }"
+          )
+          txt, n = re.subn(
+              r"\bcompileSdk\s*(?:=\s*\d+(?:\.\d+)?|\{\s*version\s*=\s*release\(\d+\)(?:\s*\{\s*minorApiLevel\s*=\s*\d+\s*\})?\s*\})",
+              compile_block, txt, count=1)
+          if n != 1:
+              sys.exit("compileSdk not found in generated app/build.gradle.kts; cannot pin 37.2")
+          # targetSdk stays 36: raising compileSdk only widens the API
+          # surface we compile against, it must not opt the app into
+          # Android 17 runtime behavior changes.
+          txt, n = re.subn(r"\btargetSdk\s*=\s*\d+", "targetSdk = 36", txt, count=1)
+          if n != 1:
+              sys.exit("targetSdk not found in generated app/build.gradle.kts; cannot pin 36")
           if "isMinifyEnabled = true" not in txt:
               txt = txt.replace(
                   'getByName("release") {',
@@ -416,7 +441,10 @@ jobs:
                   "    packaging {\n        jniLibs {\n            useLegacyPackaging = true\n        }\n    }\n    compileOptions {",
                   1,
               )
+          if "minorApiLevel = 2" not in txt or "targetSdk = 36" not in txt:
+              sys.exit("compileSdk 37.2 / targetSdk 36 pin did not apply")
           p.write_text(txt, encoding="utf-8")
+          print("compileSdk 37.2 (minorApiLevel 2), targetSdk 36 verified")
           PY
       - name: Build test APK
         if: env.APK_VARIANT == 'debug'
