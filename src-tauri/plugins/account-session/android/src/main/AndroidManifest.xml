@@ -79,9 +79,7 @@
             android:exported="false"
             android:launchMode="singleTop"
             android:theme="@style/Theme.AppCompat.Light.NoActionBar" />
-        <!-- GeckoView spike account browser. Only reachable in the arm64
-             spike build (BuildConfig.GECKO_ENABLED); in the light build the
-             activity is never launched and GeckoView classes are absent. -->
+        <!-- GeckoView account browser: the main APK's account engine. -->
         <activity
             android:name="com.hendra.musemultiapp.GeckoAccountActivity"
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|screenLayout|uiMode"
