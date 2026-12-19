@@ -2326,7 +2326,7 @@ impl SessionManager {
     // browser at LAN or loopback services.
     {
       let host = parsed_url.host_str().unwrap_or_default().to_ascii_lowercase();
-      let host = host.trim_start_matches('[').trim_end_matches(']');
+      let host = host.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.');
       let private = host == "localhost"
         || host.ends_with(".localhost")
         || host.ends_with(".local")

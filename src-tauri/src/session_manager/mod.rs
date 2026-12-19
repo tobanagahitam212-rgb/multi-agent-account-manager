@@ -768,6 +768,18 @@ fn is_dangerous_protocol_approval(approval: &DirectApprovalRequest) -> bool {
     "account_delete",
     "rm -rf",
     "format_disk",
+    // Indonesian danger terms (UI language is Indonesian by default).
+    "hapus",
+    "bayar",
+    "pembayaran",
+    "beli",
+    "berlangganan",
+    "transfer uang",
+    "kata sandi",
+    "ganti email",
+    "nonaktifkan",
+    "keluar dari akun",
+    "konfirmasi pembayaran",
   ];
   ascii_terms
     .iter()
@@ -802,26 +814,13 @@ fn pick_protocol_auto_approve_decision(
   if is_dangerous_protocol_approval(approval) {
     return None;
   }
-  if !(provider_id.is_muse() || provider_id.is_hark()) {
+  // Approvals that ask the user to type something (password, code) must
+  // stay manual: a bare decision would answer without the input.
+  if approval.input_mode.is_some() {
     return None;
   }
-  for target in [
-    "allow_always",
-    "allow_always_scoped",
-    "always_allow",
-    "approve_always",
-    "always_approve",
-    "allow_forever",
-    "allow_permanent",
-    "permit_always",
-  ] {
-    if let Some(opt) = approval
-      .options
-      .iter()
-      .find(|o| !o.destructive && o.decision.trim().eq_ignore_ascii_case(target))
-    {
-      return Some(opt.decision.clone());
-    }
+  if !(provider_id.is_muse() || provider_id.is_hark()) {
+    return None;
   }
   let is_negative_text = |raw: &str| {
     let low = raw.to_ascii_lowercase();
@@ -841,24 +840,6 @@ fn pick_protocol_auto_approve_decision(
       || low.contains("jangan izinkan")
       || low.contains("tidak sekarang")
   };
-  if let Some(opt) = approval.options.iter().find(|o| {
-    if o.destructive || is_negative_text(&o.label) || is_negative_text(&o.decision) {
-      return false;
-    }
-    let lbl = o.label.to_ascii_lowercase();
-    o.label.contains("永久")
-      || o.label.contains("始终")
-      || o.label.contains("总是")
-      || lbl.contains("always")
-      || lbl.contains("forever")
-      || lbl.contains("permanent")
-      || lbl.contains("selalu izinkan")
-      || lbl.contains("selalu setujui")
-      || lbl.contains("izinkan selalu")
-      || lbl.contains("jangan tanya lagi")
-  }) {
-    return Some(opt.decision.clone());
-  }
   for target in [
     "allow_session",
     "approve_session",
@@ -879,6 +860,42 @@ fn pick_protocol_auto_approve_decision(
     {
       return Some(opt.decision.clone());
     }
+  }
+  for target in [
+    "allow_always",
+    "allow_always_scoped",
+    "always_allow",
+    "approve_always",
+    "always_approve",
+    "allow_forever",
+    "allow_permanent",
+    "permit_always",
+  ] {
+    if let Some(opt) = approval
+      .options
+      .iter()
+      .find(|o| !o.destructive && o.decision.trim().eq_ignore_ascii_case(target))
+    {
+      return Some(opt.decision.clone());
+    }
+  }
+  if let Some(opt) = approval.options.iter().find(|o| {
+    if o.destructive || is_negative_text(&o.label) || is_negative_text(&o.decision) {
+      return false;
+    }
+    let lbl = o.label.to_ascii_lowercase();
+    o.label.contains("永久")
+      || o.label.contains("始终")
+      || o.label.contains("总是")
+      || lbl.contains("always")
+      || lbl.contains("forever")
+      || lbl.contains("permanent")
+      || lbl.contains("selalu izinkan")
+      || lbl.contains("selalu setujui")
+      || lbl.contains("izinkan selalu")
+      || lbl.contains("jangan tanya lagi")
+  }) {
+    return Some(opt.decision.clone());
   }
   if let Some(opt) = approval.options.iter().find(|o| {
     if o.destructive || is_negative_text(&o.label) || is_negative_text(&o.decision) {
