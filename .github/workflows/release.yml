@@ -364,6 +364,43 @@ jobs:
           if [ "$ok" -ne 1 ]; then
             exit 1
           fi
+      - name: Assert APK label is Muse Multi App (no Diehao in generated resources)
+        run: |
+          python3 - <<'PY'
+          import pathlib, sys
+          # The beforeBuildCommand sync script rewrites labels during the build,
+          # so re-check the generated tree AFTER building, not just before.
+          roots = [pathlib.Path("src-tauri/gen/android/app/src/main/res"),
+                   pathlib.Path("src-tauri/gen/android/app/src/main/AndroidManifest.xml")]
+          bad = []
+          for root in roots:
+              files = root.rglob("*.xml") if root.is_dir() else [root]
+              for f in files:
+                  if f.exists() and ("Diehao" in f.read_text(encoding="utf-8", errors="ignore")
+                                     or "叠号" in f.read_text(encoding="utf-8", errors="ignore")):
+                      bad.append(str(f))
+          if bad:
+              sys.exit(f"Generated Android resources still branded Diehao: {bad}")
+          print("Generated Android resources clean of Diehao/叠号")
+          PY
+          apk=$(find "$RUNNER_TEMP" -maxdepth 1 -name 'account-manager-debug.apk' | head -n 1)
+          if [ -z "$apk" ]; then
+            apk=$(find src-tauri/gen/android/app/build/outputs/apk -path '*/release/*-unsigned.apk' | head -n 1)
+          fi
+          : "${apk:?Missing built APK for label assert}"
+          aapt2="$ANDROID_HOME/build-tools/$BUILD_TOOLS/aapt2"
+          "$aapt2" dump badging "$apk" > "$RUNNER_TEMP/badging.txt"
+          grep -E "^application-label" "$RUNNER_TEMP/badging.txt"
+          grep -q "^application-label:'Muse Multi App'$" "$RUNNER_TEMP/badging.txt"
+          if grep -E "^application-label" "$RUNNER_TEMP/badging.txt" | grep -vq ":'Muse Multi App'$"; then
+            echo "APK application label is not Muse Multi App in every locale" >&2
+            exit 1
+          fi
+          if "$aapt2" dump resources "$apk" | grep -qiE 'diehao|叠号'; then
+            echo "Compiled APK resources still contain Diehao/叠号" >&2
+            exit 1
+          fi
+          echo "APK label Muse Multi App verified in compiled resources"
       - name: Sign release APK
         if: env.APK_VARIANT == 'release'
         env:
