@@ -6,6 +6,7 @@ import android.content.Context
 import android.net.Uri
 import android.util.Log
 import org.json.JSONObject
+import org.mozilla.geckoview.AllowOrDeny
 import org.mozilla.geckoview.GeckoPreferenceController
 import org.mozilla.geckoview.GeckoResult
 import org.mozilla.geckoview.GeckoRuntime
@@ -49,8 +50,20 @@ object GeckoSpike {
         return created
     }
 
-    /** Permission prompt: asks the user through the activity callback. */
-    var permissionPrompt: ((WebExtension, Array<String>, Array<String>) -> GeckoResult<WebExtensionController.PromptDelegate.AllowOrDeny>)? = null
+    /**
+     * Permission prompts: ask the user through the activity callbacks.
+     * GeckoView 162 PromptDelegate passes three arrays (permissions,
+     * origins, data-collection permissions); install prompts answer
+     * with PermissionPromptResponse, optional/update with AllowOrDeny
+     * (top-level org.mozilla.geckoview.AllowOrDeny in 162).
+     */
+    var permissionPrompt: ((
+        WebExtension, Array<String>, Array<String>, Array<String>,
+    ) -> GeckoResult<WebExtension.PermissionPromptResponse>)? = null
+
+    var optionalPrompt: ((
+        WebExtension, Array<String>, Array<String>, Array<String>,
+    ) -> GeckoResult<AllowOrDeny>)? = null
 
     private class PromptDelegate(private val appContext: Context) :
         WebExtensionController.PromptDelegate {
@@ -58,14 +71,22 @@ object GeckoSpike {
             extension: WebExtension,
             permissions: Array<out String>,
             origins: Array<out String>,
-        ): GeckoResult<WebExtensionController.PromptDelegate.AllowOrDeny> {
+            dataCollectionPermissions: Array<out String>,
+        ): GeckoResult<WebExtension.PermissionPromptResponse> {
             val prompt = permissionPrompt
             return if (prompt != null) {
                 @Suppress("UNCHECKED_CAST")
-                prompt(extension, permissions as Array<String>, origins as Array<String>)
+                prompt(
+                    extension,
+                    permissions as Array<String>,
+                    origins as Array<String>,
+                    dataCollectionPermissions as Array<String>,
+                )
             } else {
                 // No UI attached: deny rather than silently install.
-                GeckoResult.fromValue(WebExtensionController.PromptDelegate.AllowOrDeny.DENY)
+                GeckoResult.fromValue(
+                    WebExtension.PermissionPromptResponse(false, false, false),
+                )
             }
         }
 
@@ -73,15 +94,39 @@ object GeckoSpike {
             extension: WebExtension,
             permissions: Array<out String>,
             origins: Array<out String>,
-        ): GeckoResult<WebExtensionController.PromptDelegate.AllowOrDeny> =
-            onInstallPromptRequest(extension, permissions, origins)
+            dataCollectionPermissions: Array<out String>,
+        ): GeckoResult<AllowOrDeny> = askOptional(
+            extension, permissions, origins, dataCollectionPermissions,
+        )
 
         override fun onUpdatePrompt(
             extension: WebExtension,
             newPermissions: Array<out String>,
             newOrigins: Array<out String>,
-        ): GeckoResult<WebExtensionController.PromptDelegate.AllowOrDeny> =
-            onInstallPromptRequest(extension, newPermissions, newOrigins)
+            newDataCollectionPermissions: Array<out String>,
+        ): GeckoResult<AllowOrDeny> = askOptional(
+            extension, newPermissions, newOrigins, newDataCollectionPermissions,
+        )
+
+        private fun askOptional(
+            extension: WebExtension,
+            permissions: Array<out String>,
+            origins: Array<out String>,
+            dataCollectionPermissions: Array<out String>,
+        ): GeckoResult<AllowOrDeny> {
+            val prompt = optionalPrompt
+            return if (prompt != null) {
+                @Suppress("UNCHECKED_CAST")
+                prompt(
+                    extension,
+                    permissions as Array<String>,
+                    origins as Array<String>,
+                    dataCollectionPermissions as Array<String>,
+                )
+            } else {
+                GeckoResult.fromValue(AllowOrDeny.DENY)
+            }
+        }
     }
 
     /**
@@ -112,7 +157,10 @@ object GeckoSpike {
         Thread {
             try {
                 val xpi = ChromeToXpiConverter.convert(context, source)
-                GeckoPreferenceController.setGeckoPref("xpinstall.signatures.required", false)
+                GeckoPreferenceController.setGeckoPref(
+                    "xpinstall.signatures.required", false,
+                    GeckoPreferenceController.PREF_BRANCH_USER,
+                )
                     .accept(
                         {
                             runtime(context).webExtensionController.install(
@@ -142,7 +190,10 @@ object GeckoSpike {
 
     private fun restoreSignaturePref() {
         try {
-            GeckoPreferenceController.setGeckoPref("xpinstall.signatures.required", true)
+            GeckoPreferenceController.setGeckoPref(
+                "xpinstall.signatures.required", true,
+                GeckoPreferenceController.PREF_BRANCH_USER,
+            )
         } catch (t: Throwable) {
             Log.w(TAG, "restore signature pref failed", t)
         }

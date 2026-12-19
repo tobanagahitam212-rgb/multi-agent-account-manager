@@ -17,12 +17,12 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import org.mozilla.geckoview.AllowOrDeny
 import org.mozilla.geckoview.GeckoResult
 import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoSessionSettings
 import org.mozilla.geckoview.GeckoView
 import org.mozilla.geckoview.WebExtension
-import org.mozilla.geckoview.WebExtensionController
 import org.mozilla.geckoview.WebResponse
 import java.io.File
 
@@ -84,8 +84,11 @@ class GeckoAccountActivity : AppCompatActivity() {
             insets
         }
 
-        GeckoSpike.permissionPrompt = { extension, permissions, origins ->
-            promptInstall(extension, permissions, origins)
+        GeckoSpike.permissionPrompt = { extension, permissions, origins, dataCollection ->
+            promptInstall(extension, permissions, origins, dataCollection)
+        }
+        GeckoSpike.optionalPrompt = { extension, permissions, origins, dataCollection ->
+            promptOptional(extension, permissions, origins, dataCollection)
         }
 
         try {
@@ -185,7 +188,7 @@ class GeckoAccountActivity : AppCompatActivity() {
             override fun onLoadRequest(
                 session: GeckoSession,
                 request: GeckoSession.NavigationDelegate.LoadRequest,
-            ): GeckoResult<GeckoSession.NavigationDelegate.AllowOrDeny>? {
+            ): GeckoResult<AllowOrDeny>? {
                 val uri = Uri.parse(request.uri)
                 if (uri.scheme != "http" && uri.scheme != "https" && uri.scheme != "about") {
                     // Deep links / external schemes go to the system.
@@ -193,9 +196,9 @@ class GeckoAccountActivity : AppCompatActivity() {
                         startActivity(Intent(Intent.ACTION_VIEW, uri))
                     } catch (_: Throwable) {
                     }
-                    return GeckoResult.fromValue(GeckoSession.NavigationDelegate.AllowOrDeny.DENY)
+                    return GeckoResult.fromValue(AllowOrDeny.DENY)
                 }
-                return GeckoResult.fromValue(GeckoSession.NavigationDelegate.AllowOrDeny.ALLOW)
+                return GeckoResult.fromValue(AllowOrDeny.ALLOW)
             }
         }
         target.contentDelegate = object : GeckoSession.ContentDelegate {
@@ -431,26 +434,61 @@ class GeckoAccountActivity : AppCompatActivity() {
         extension: WebExtension,
         permissions: Array<String>,
         origins: Array<String>,
-    ): GeckoResult<WebExtensionController.PromptDelegate.AllowOrDeny> {
-        val result = GeckoResult<WebExtensionController.PromptDelegate.AllowOrDeny>()
+        dataCollection: Array<String>,
+    ): GeckoResult<WebExtension.PermissionPromptResponse> {
+        // GeckoView 162: install prompts answer with a
+        // PermissionPromptResponse (permissions / private mode /
+        // technical-and-interaction data), not AllowOrDeny.
+        val result = GeckoResult<WebExtension.PermissionPromptResponse>()
+        promptExtension(extension, permissions, origins, dataCollection,
+            onAllow = {
+                result.complete(
+                    WebExtension.PermissionPromptResponse(true, false, true),
+                )
+            },
+            onDeny = {
+                result.complete(
+                    WebExtension.PermissionPromptResponse(false, false, false),
+                )
+            },
+        )
+        return result
+    }
+
+    private fun promptOptional(
+        extension: WebExtension,
+        permissions: Array<String>,
+        origins: Array<String>,
+        dataCollection: Array<String>,
+    ): GeckoResult<AllowOrDeny> {
+        val result = GeckoResult<AllowOrDeny>()
+        promptExtension(extension, permissions, origins, dataCollection,
+            onAllow = { result.complete(AllowOrDeny.ALLOW) },
+            onDeny = { result.complete(AllowOrDeny.DENY) },
+        )
+        return result
+    }
+
+    private fun promptExtension(
+        extension: WebExtension,
+        permissions: Array<String>,
+        origins: Array<String>,
+        dataCollection: Array<String>,
+        onAllow: () -> Unit,
+        onDeny: () -> Unit,
+    ) {
         runOnUiThread {
             val name = extension.metaData.name ?: extension.id
-            val detail = (permissions + origins).joinToString("\n").ifBlank { "-" }
+            val detail = (permissions + origins + dataCollection)
+                .joinToString("\n").ifBlank { "-" }
             AlertDialog.Builder(this)
                 .setTitle("Pasang ekstensi?")
                 .setMessage("$name\n\nIzin yang diminta:\n$detail")
-                .setPositiveButton("Pasang") { _, _ ->
-                    result.complete(WebExtensionController.PromptDelegate.AllowOrDeny.ALLOW)
-                }
-                .setNegativeButton("Batal") { _, _ ->
-                    result.complete(WebExtensionController.PromptDelegate.AllowOrDeny.DENY)
-                }
-                .setOnCancelListener {
-                    result.complete(WebExtensionController.PromptDelegate.AllowOrDeny.DENY)
-                }
+                .setPositiveButton("Pasang") { _, _ -> onAllow() }
+                .setNegativeButton("Batal") { _, _ -> onDeny() }
+                .setOnCancelListener { onDeny() }
                 .show()
         }
-        return result
     }
 
     private fun promptInstallFromUrl() {
@@ -499,7 +537,7 @@ class GeckoAccountActivity : AppCompatActivity() {
                     for (i in 0 until clip.itemCount) uris.add(clip.getItemAt(i).uri)
                 }
                 if (uris.isEmpty()) data.data?.let { uris.add(it) }
-                result.complete(prompt.confirm(this, *uris.toTypedArray()))
+                result.complete(prompt.confirm(this, uris.toTypedArray()))
             }
             REQ_PICK_EXTENSION -> {
                 if (resultCode != RESULT_OK) return
@@ -569,6 +607,7 @@ class GeckoAccountActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         GeckoSpike.permissionPrompt = null
+        GeckoSpike.optionalPrompt = null
         popupSession?.close()
         session?.let {
             GeckoSpike.runtimeIfCreated()?.webExtensionController?.setTabActive(it, false)
