@@ -242,7 +242,7 @@ jobs:
           for key in ("app_name", "main_activity_title"):
               txt = re.sub(
                   rf'(<string name="{key}">)[^<]*(</string>)',
-                  r'\1Diehao\2',
+                  r'\1Muse Multi App\2',
                   txt,
               )
           en_strings.write_text(txt, encoding="utf-8")
@@ -252,7 +252,7 @@ jobs:
           for key in ("app_name", "main_activity_title"):
               zh_txt = re.sub(
                   rf'(<string name="{key}">)[^<]*(</string>)',
-                  r'\1叠号\2',
+                  r'\1Muse Multi App\2',
                   zh_txt,
               )
           (zh_dir / "strings.xml").write_text(zh_txt, encoding="utf-8")
@@ -329,11 +329,19 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           umask 077
-          : "${ANDROID_KEYSTORE_BASE64:?Missing release keystore}"
           keystore="$RUNNER_TEMP/android-release.keystore"
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "No keystore secret configured; generating a community signing key for this build."
+            export ANDROID_KEY_ALIAS="muse-multi-app"
+            export ANDROID_KEYSTORE_PASSWORD="$(openssl rand -hex 16)"
+            export ANDROID_KEY_PASSWORD="$ANDROID_KEYSTORE_PASSWORD"
+            keytool -genkeypair -keystore "$keystore" -alias "$ANDROID_KEY_ALIAS" -keyalg RSA -keysize 2048 -validity 10000 -storepass "$ANDROID_KEYSTORE_PASSWORD" -keypass "$ANDROID_KEY_PASSWORD" -dname "CN=Muse Multi App, O=Community, C=CA"
+          fi
           aligned="$RUNNER_TEMP/account-manager-aligned.apk"
           trap 'rm -f "$keystore" "$aligned"' EXIT
-          printf %s "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            printf %s "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          fi
           unsigned=$(find src-tauri/gen/android/app/build/outputs/apk -path '*/release/*-unsigned.apk' | head -n 1)
           : "${unsigned:?Missing unsigned APK}"
           "$ANDROID_HOME/build-tools/$BUILD_TOOLS/zipalign" -P 16 -f 4 "$unsigned" "$aligned"
