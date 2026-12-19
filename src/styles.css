@@ -15460,3 +15460,22 @@ body.wx-split-dragging {
 .browser-ext-url-row .btn {
   flex: none;
 }
+
+.fake-location-open {
+  background: transparent;
+  border: none;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  padding: 0;
+  font: inherit;
+}
+.fake-location-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 6px 0 12px;
+  max-height: 180px;
+  overflow-y: auto;
+  padding-right: 4px;
+}

@@ -336,12 +336,22 @@ export interface LocalGatewayPoolTestResult {
   error?: string | null;
 }
 
+export interface FakeLocationSettings {
+  enabled: boolean;
+  label: string;
+  latitudeE6: number;
+  longitudeE6: number;
+  accuracyM: number;
+  timezone?: string;
+}
+
 export interface AppSettings {
   minimizeToTray: boolean;
   preventSleep?: boolean;
   telemetryEnabled?: boolean;
   globalShortcut: string;
   autoApprove: boolean;
+  fakeLocation?: FakeLocationSettings;
   isolateSameProxyKeepAlive: boolean;
   maxWarmDesktopViews?: number;
   idleReclaimMins?: number;

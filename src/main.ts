@@ -79,6 +79,7 @@ import type {
   BrowserBridgeStatus,
   BrowserBridgeUpdateResponse,
   BrowserExtensionMeta,
+  FakeLocationSettings,
   CachedMediaPayload,
   CommunityQrInfo,
   ComputerUseApprovalMode,
@@ -547,6 +548,19 @@ type ModalMode =
       kind: "browser-extensions";
       items: BrowserExtensionMeta[] | null;
       urlDraft: string;
+      busy?: boolean;
+      error?: string;
+      notice?: string;
+    }
+  | {
+      kind: "fake-location";
+      enabled: boolean;
+      label: string;
+      timezoneDraft: string;
+      searchDraft?: string;
+      latitudeDraft: string;
+      longitudeDraft: string;
+      accuracyDraft: string;
       busy?: boolean;
       error?: string;
       notice?: string;
@@ -1969,6 +1983,104 @@ const ICON_HISTORY = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none
 const ICON_BRAIN = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/><path d="M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4"/><path d="M17.599 6.5a3 3 0 0 0 .399-1.375"/><path d="M6.003 5.125A3 3 0 0 0 6.401 6.5"/><path d="M3.477 10.896a4 4 0 0 1 .585-.396"/><path d="M19.938 10.5a4 4 0 0 1 .585.396"/><path d="M6 18a4 4 0 0 1-1.967-.516"/><path d="M19.967 17.484A4 4 0 0 1 18 18"/></svg>`;
 const ICON_AUTO_APPROVE = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-3.6 8-10V5l-8-3-8 3v7c0 6.4 8 10 8 10z"/><polyline points="9 11.5 11 13.5 15 9.5"/></svg>`;
 const ICON_PUZZLE = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3v3.5a2.5 2.5 0 1 0 2.5 2.5H20v5h-3.5a2.5 2.5 0 1 0-2.5 2.5V20h-5v-3.5a2.5 2.5 0 1 0-2.5-2.5H3v-5h3.5A2.5 2.5 0 1 0 9 6.5V3z"/></svg>`;
+const ICON_LOCATION = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21s-7-5.5-7-11a7 7 0 0 1 14 0c0 5.5-7 11-7 11z"/><circle cx="12" cy="10" r="3"/></svg>`;
+const FAKE_LOCATION_PRESETS: { label: string; latitude: number; longitude: number; timezone: string; proxyKeywords: string[] }[] = [
+  { label: "Toronto", latitude: 43.6532, longitude: -79.3832, timezone: "America/Toronto", proxyKeywords: ["toronto", "canada", "加拿大", "多伦多"] },
+  { label: "Vancouver", latitude: 49.2827, longitude: -123.1207, timezone: "America/Vancouver", proxyKeywords: ["vancouver", "canada", "加拿大", "温哥华"] },
+  { label: "Montreal", latitude: 45.5019, longitude: -73.5674, timezone: "America/Toronto", proxyKeywords: ["montreal", "canada", "加拿大", "蒙特利尔"] },
+  { label: "New York", latitude: 40.7128, longitude: -74.006, timezone: "America/New_York", proxyKeywords: ["new york", "united states", "usa", "america", "美国", "纽约"] },
+  { label: "Los Angeles", latitude: 34.0522, longitude: -118.2437, timezone: "America/Los_Angeles", proxyKeywords: ["los angeles", "united states", "usa", "america", "美国", "洛杉矶"] },
+  { label: "Chicago", latitude: 41.8781, longitude: -87.6298, timezone: "America/Chicago", proxyKeywords: ["chicago", "united states", "usa", "america", "美国", "芝加哥"] },
+  { label: "Houston", latitude: 29.7604, longitude: -95.3698, timezone: "America/Chicago", proxyKeywords: ["houston", "united states", "usa", "america", "美国", "休斯敦"] },
+  { label: "Miami", latitude: 25.7617, longitude: -80.1918, timezone: "America/New_York", proxyKeywords: ["miami", "united states", "usa", "america", "美国", "迈阿密"] },
+  { label: "Seattle", latitude: 47.6062, longitude: -122.3321, timezone: "America/Los_Angeles", proxyKeywords: ["seattle", "united states", "usa", "america", "美国", "西雅图"] },
+  { label: "San Francisco", latitude: 37.7749, longitude: -122.4194, timezone: "America/Los_Angeles", proxyKeywords: ["san francisco", "united states", "usa", "america", "美国", "旧金山"] },
+  { label: "Denver", latitude: 39.7392, longitude: -104.9903, timezone: "America/Denver", proxyKeywords: ["denver", "united states", "usa", "america", "美国", "丹佛"] },
+  { label: "Phoenix", latitude: 33.4484, longitude: -112.074, timezone: "America/Phoenix", proxyKeywords: ["phoenix", "united states", "usa", "america", "美国", "凤凰城"] },
+  { label: "Honolulu", latitude: 21.3099, longitude: -157.8581, timezone: "Pacific/Honolulu", proxyKeywords: ["honolulu", "united states", "usa", "hawaii", "美国", "檀香山"] },
+  { label: "Mexico City", latitude: 19.4326, longitude: -99.1332, timezone: "America/Mexico_City", proxyKeywords: ["mexico city", "mexico", "墨西哥"] },
+  { label: "Sao Paulo", latitude: -23.5505, longitude: -46.6333, timezone: "America/Sao_Paulo", proxyKeywords: ["sao paulo", "brazil", "brasil", "巴西", "圣保罗"] },
+  { label: "Buenos Aires", latitude: -34.6037, longitude: -58.3816, timezone: "America/Argentina/Buenos_Aires", proxyKeywords: ["buenos aires", "argentina", "阿根廷"] },
+  { label: "Santiago", latitude: -33.4489, longitude: -70.6693, timezone: "America/Santiago", proxyKeywords: ["santiago", "chile", "智利", "圣地亚哥"] },
+  { label: "Bogota", latitude: 4.711, longitude: -74.0721, timezone: "America/Bogota", proxyKeywords: ["bogota", "colombia", "哥伦比亚", "波哥大"] },
+  { label: "Lima", latitude: -12.0464, longitude: -77.0428, timezone: "America/Lima", proxyKeywords: ["lima", "peru", "秘鲁", "利马"] },
+  { label: "London", latitude: 51.5074, longitude: -0.1278, timezone: "Europe/London", proxyKeywords: ["london", "united kingdom", "britain", "inggris", "英国", "伦敦"] },
+  { label: "Paris", latitude: 48.8566, longitude: 2.3522, timezone: "Europe/Paris", proxyKeywords: ["paris", "france", "prancis", "法国", "巴黎"] },
+  { label: "Berlin", latitude: 52.52, longitude: 13.405, timezone: "Europe/Berlin", proxyKeywords: ["berlin", "germany", "jerman", "德国", "柏林"] },
+  { label: "Amsterdam", latitude: 52.3676, longitude: 4.9041, timezone: "Europe/Amsterdam", proxyKeywords: ["amsterdam", "netherlands", "belanda", "荷兰", "阿姆斯特丹"] },
+  { label: "Madrid", latitude: 40.4168, longitude: -3.7038, timezone: "Europe/Madrid", proxyKeywords: ["madrid", "spain", "spanyol", "西班牙", "马德里"] },
+  { label: "Rome", latitude: 41.9028, longitude: 12.4964, timezone: "Europe/Rome", proxyKeywords: ["rome", "italy", "italia", "意大利", "罗马"] },
+  { label: "Zurich", latitude: 47.3769, longitude: 8.5417, timezone: "Europe/Zurich", proxyKeywords: ["zurich", "switzerland", "swiss", "瑞士", "苏黎世"] },
+  { label: "Stockholm", latitude: 59.3293, longitude: 18.0686, timezone: "Europe/Stockholm", proxyKeywords: ["stockholm", "sweden", "swedia", "瑞典", "斯德哥尔摩"] },
+  { label: "Warsaw", latitude: 52.2297, longitude: 21.0122, timezone: "Europe/Warsaw", proxyKeywords: ["warsaw", "poland", "polandia", "波兰", "华沙"] },
+  { label: "Istanbul", latitude: 41.0082, longitude: 28.9784, timezone: "Europe/Istanbul", proxyKeywords: ["istanbul", "turkey", "turki", "土耳其", "伊斯坦布尔"] },
+  { label: "Moscow", latitude: 55.7558, longitude: 37.6173, timezone: "Europe/Moscow", proxyKeywords: ["moscow", "russia", "rusia", "俄罗斯", "莫斯科"] },
+  { label: "Dubai", latitude: 25.2048, longitude: 55.2708, timezone: "Asia/Dubai", proxyKeywords: ["dubai", "uae", "emirates", "迪拜", "阿联酋"] },
+  { label: "Riyadh", latitude: 24.7136, longitude: 46.6753, timezone: "Asia/Riyadh", proxyKeywords: ["riyadh", "saudi", "arab", "沙特", "利雅得"] },
+  { label: "Tel Aviv", latitude: 32.0853, longitude: 34.7818, timezone: "Asia/Jerusalem", proxyKeywords: ["tel aviv", "israel", "特拉维夫", "以色列"] },
+  { label: "Mumbai", latitude: 19.076, longitude: 72.8777, timezone: "Asia/Kolkata", proxyKeywords: ["mumbai", "india", "孟买"] },
+  { label: "Delhi", latitude: 28.6139, longitude: 77.209, timezone: "Asia/Kolkata", proxyKeywords: ["delhi", "india", "德里"] },
+  { label: "Karachi", latitude: 24.8608, longitude: 67.0011, timezone: "Asia/Karachi", proxyKeywords: ["karachi", "pakistan", "巴基斯坦", "卡拉奇"] },
+  { label: "Dhaka", latitude: 23.8103, longitude: 90.4125, timezone: "Asia/Dhaka", proxyKeywords: ["dhaka", "bangladesh", "孟加拉", "达卡"] },
+  { label: "Bangkok", latitude: 13.7563, longitude: 100.5018, timezone: "Asia/Bangkok", proxyKeywords: ["bangkok", "thailand", "泰国", "曼谷"] },
+  { label: "Jakarta", latitude: -6.2088, longitude: 106.8456, timezone: "Asia/Jakarta", proxyKeywords: ["jakarta", "indonesia", "印尼", "雅加达"] },
+  { label: "Kuala Lumpur", latitude: 3.139, longitude: 101.6869, timezone: "Asia/Kuala_Lumpur", proxyKeywords: ["kuala lumpur", "malaysia", "马来西亚", "吉隆坡"] },
+  { label: "Singapura", latitude: 1.3521, longitude: 103.8198, timezone: "Asia/Singapore", proxyKeywords: ["singapura", "singapore", "新加坡"] },
+  { label: "Ho Chi Minh", latitude: 10.8231, longitude: 106.6297, timezone: "Asia/Ho_Chi_Minh", proxyKeywords: ["ho chi minh", "vietnam", "越南", "胡志明"] },
+  { label: "Manila", latitude: 14.5995, longitude: 120.9842, timezone: "Asia/Manila", proxyKeywords: ["manila", "philippines", "filipina", "菲律宾", "马尼拉"] },
+  { label: "Hong Kong", latitude: 22.3193, longitude: 114.1694, timezone: "Asia/Hong_Kong", proxyKeywords: ["hong kong", "香港"] },
+  { label: "Taipei", latitude: 25.033, longitude: 121.5654, timezone: "Asia/Taipei", proxyKeywords: ["taipei", "taiwan", "台湾", "台北"] },
+  { label: "Shanghai", latitude: 31.2304, longitude: 121.4737, timezone: "Asia/Shanghai", proxyKeywords: ["shanghai", "china", "中国", "上海"] },
+  { label: "Beijing", latitude: 39.9042, longitude: 116.4074, timezone: "Asia/Shanghai", proxyKeywords: ["beijing", "china", "中国", "北京"] },
+  { label: "Seoul", latitude: 37.5665, longitude: 126.978, timezone: "Asia/Seoul", proxyKeywords: ["seoul", "korea", "韩国", "首尔"] },
+  { label: "Tokyo", latitude: 35.6762, longitude: 139.6503, timezone: "Asia/Tokyo", proxyKeywords: ["tokyo", "japan", "jepang", "日本", "东京"] },
+  { label: "Cairo", latitude: 30.0444, longitude: 31.2357, timezone: "Africa/Cairo", proxyKeywords: ["cairo", "egypt", "mesir", "埃及", "开罗"] },
+  { label: "Lagos", latitude: 6.5244, longitude: 3.3792, timezone: "Africa/Lagos", proxyKeywords: ["lagos", "nigeria", "尼日利亚", "拉各斯"] },
+  { label: "Accra", latitude: 5.6037, longitude: -0.187, timezone: "Africa/Accra", proxyKeywords: ["accra", "ghana", "加纳", "阿克拉"] },
+  { label: "Casablanca", latitude: 33.5731, longitude: -7.5898, timezone: "Africa/Casablanca", proxyKeywords: ["casablanca", "morocco", "maroko", "摩洛哥", "卡萨布兰卡"] },
+  { label: "Nairobi", latitude: -1.2921, longitude: 36.8219, timezone: "Africa/Nairobi", proxyKeywords: ["nairobi", "kenya", "肯尼亚", "内罗毕"] },
+  { label: "Johannesburg", latitude: -26.2041, longitude: 28.0473, timezone: "Africa/Johannesburg", proxyKeywords: ["johannesburg", "south africa", "afrika selatan", "南非", "约翰内斯堡"] },
+  { label: "Cape Town", latitude: -33.9249, longitude: 18.4241, timezone: "Africa/Johannesburg", proxyKeywords: ["cape town", "south africa", "afrika selatan", "南非", "开普敦"] },
+  { label: "Sydney", latitude: -33.8688, longitude: 151.2093, timezone: "Australia/Sydney", proxyKeywords: ["sydney", "australia", "澳大利亚", "悉尼"] },
+  { label: "Melbourne", latitude: -37.8136, longitude: 144.9631, timezone: "Australia/Melbourne", proxyKeywords: ["melbourne", "australia", "澳大利亚", "墨尔本"] },
+  { label: "Perth", latitude: -31.9505, longitude: 115.8605, timezone: "Australia/Perth", proxyKeywords: ["perth", "australia", "澳大利亚", "珀斯"] },
+  { label: "Auckland", latitude: -36.8485, longitude: 174.7633, timezone: "Pacific/Auckland", proxyKeywords: ["auckland", "new zealand", "selandia baru", "新西兰", "奥克兰"] },
+];
+function fakeLocationTimezone(fl: FakeLocationSettings): string {
+  if (fl.timezone) return fl.timezone;
+  return FAKE_LOCATION_PRESETS.find((x) => x.label === fl.label)?.timezone ?? "America/Toronto";
+}
+function currentFakeLocation(): FakeLocationSettings {
+  const fl = snapshot?.settings.fakeLocation ?? { enabled: false, label: "Toronto", latitudeE6: 43653200, longitudeE6: -79383200, accuracyM: 25, timezone: "America/Toronto" };
+  return { ...fl, timezone: fakeLocationTimezone(fl) };
+}
+function suggestedProxyNodesForFakeLocation(label: string, timezone: string): string[] {
+  const preset = FAKE_LOCATION_PRESETS.find((x) => x.label === label);
+  const keywords = preset?.proxyKeywords ?? [];
+  const city = timezone.split("/").pop()?.replace(/_/g, " ").toLowerCase() ?? "";
+  const matches = (name: string) => {
+    const lower = name.toLowerCase();
+    return keywords.some((k) => lower.includes(k)) || (city.length > 2 && lower.includes(city));
+  };
+  const out: string[] = [];
+  for (const pool of snapshot?.proxyPools ?? []) {
+    if (pool.timezone === timezone) out.push(`${pool.name} (${timezone})`);
+    for (const node of pool.subscriptionNodes ?? []) {
+      if (node.enabled && matches(node.name)) out.push(`${pool.name} · ${node.name}`);
+    }
+    for (const proxy of pool.proxies ?? []) {
+      const namePart = proxy.split("#").pop() ?? "";
+      if (namePart && namePart !== proxy && matches(decodeURIComponent(namePart))) {
+        out.push(`${pool.name} · ${decodeURIComponent(namePart)}`);
+      }
+    }
+  }
+  return [...new Set(out)].slice(0, 5);
+}
+function fakeLocationSummary(): string {
+  const fl = currentFakeLocation();
+  return `${fl.label} (${(fl.latitudeE6 / 1e6).toFixed(4)}, ${(fl.longitudeE6 / 1e6).toFixed(4)})`;
+}
 const ICON_AUTO_DETECT = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.5" y2="16.5"/><path d="M11 8v3l2 2"/></svg>`;
 const ICON_NOTEBOOK_SM = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><line x1="8" y1="7" x2="15" y2="7"/></svg>`;
 
@@ -11355,6 +11467,50 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       </div>
     `;
   }
+  if (modal.kind === "fake-location") {
+    const fl = modal;
+    const busy = Boolean(fl.busy);
+    return `
+      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
+        <div class="modal-card group-knowledge-modal-card">
+          <div class="ext-form-head">
+            <div class="modal-title">${tHtml("虚拟定位")}</div>
+          </div>
+          <div class="modal-hint">${tHtml("虚拟定位说明")}</div>
+          ${fl.error ? `<div class="modal-hint error-hint">${escapeHtml(fl.error)}</div>` : ""}
+          ${fl.notice ? `<div class="modal-hint">${escapeHtml(fl.notice)}</div>` : ""}
+          <label class="ai-note-toggle-row ${fl.enabled ? "is-on" : ""}">
+            <span class="ai-note-toggle-text">
+              <strong>${tHtml("启用虚拟定位")}</strong>
+              <small>${escapeHtml(t("当前位置"))}: ${escapeHtml(fl.label)} (${escapeHtml(fl.latitudeDraft)}, ${escapeHtml(fl.longitudeDraft)})</small>
+            </span>
+            <input id="fake-location-enabled" type="checkbox" class="setting-checkbox" ${fl.enabled ? "checked" : ""} ${busy ? "disabled" : ""} />
+          </label>
+          <div class="modal-hint">${tHtml("选择城市")}</div>
+          <input id="fake-location-search" class="modal-input" placeholder="${tHtml("搜索城市")}" value="${escapeHtml(fl.searchDraft ?? "")}" autocomplete="off" ${busy ? "disabled" : ""} />
+          <div class="fake-location-presets">
+            ${FAKE_LOCATION_PRESETS.filter((preset) => { const q = (fl.searchDraft ?? "").trim().toLowerCase(); return !q || preset.label.toLowerCase().includes(q) || preset.timezone.toLowerCase().includes(q) || preset.proxyKeywords.some((k) => k.includes(q)); }).map((preset) => `<button class="mini-btn ${fl.label === preset.label ? "primary" : ""}" type="button" data-fake-location-preset="${escapeHtml(preset.label)}" ${busy ? "disabled" : ""}>${escapeHtml(preset.label)}</button>`).join("")}
+          </div>
+          <div class="modal-hint">${tHtml("自定义坐标")}</div>
+          <label class="modal-field"><span>${tHtml("纬度")}</span><input id="fake-location-lat" class="modal-input" inputmode="decimal" value="${escapeHtml(fl.latitudeDraft)}" ${busy ? "disabled" : ""} /></label>
+          <label class="modal-field"><span>${tHtml("经度")}</span><input id="fake-location-lng" class="modal-input" inputmode="decimal" value="${escapeHtml(fl.longitudeDraft)}" ${busy ? "disabled" : ""} /></label>
+          <label class="modal-field"><span>${tHtml("精度（米）")}</span><input id="fake-location-accuracy" class="modal-input" inputmode="numeric" value="${escapeHtml(fl.accuracyDraft)}" ${busy ? "disabled" : ""} /></label>
+          <label class="modal-field"><span>${tHtml("时区")}</span>
+            <select id="fake-location-timezone" class="modal-input" ${busy ? "disabled" : ""}>
+              ${[...new Map(FAKE_LOCATION_PRESETS.map((preset) => [preset.timezone, preset])).values()].map((preset) => `<option value="${escapeHtml(preset.timezone)}" ${fl.timezoneDraft === preset.timezone ? "selected" : ""}>${escapeHtml(preset.timezone)}</option>`).join("")}
+            </select>
+          </label>
+          <div class="modal-hint">${escapeHtml(t("定位一致性摘要", fl.label, fl.latitudeDraft, fl.longitudeDraft, fl.timezoneDraft))}</div>
+          ${(() => { const suggested = suggestedProxyNodesForFakeLocation(fl.label, fl.timezoneDraft); return suggested.length > 0 ? `<div class="modal-hint">${escapeHtml(t("推荐代理节点"))}: ${escapeHtml(suggested.join("；"))}</div>` : `<div class="modal-hint">${tHtml("代理 IP 提醒")}</div>`; })()}
+          <button id="fake-location-apply-tz-btn" class="btn" type="button" ${busy ? "disabled" : ""}>${tHtml("同步时区到所有账号")}</button>
+          <div class="modal-footer">
+            <button id="modal-cancel-btn" class="btn" type="button" ${busy ? "disabled" : ""}>${tHtml("关闭")}</button>
+            <button id="fake-location-save-btn" class="btn primary" type="button" ${busy ? "disabled" : ""}>${busy ? tHtml("正在处理…") : tHtml("保存修改")}</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
   if (modal.kind === "notes-mobile") {
     const nm = modal;
     const notes = state.notes ?? [];
@@ -13049,6 +13205,14 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
             </span>
             <span class="me-cell-arrow">›</span>
           </button>
+          <div class="me-cell">
+            <span class="me-cell-icon">${ICON_LOCATION}</span>
+            <button id="open-fake-location-btn" class="me-cell-main fake-location-open" type="button">
+              <span class="me-cell-label">${tHtml("虚拟定位")}</span>
+              <span class="me-cell-sub">${currentFakeLocation().enabled ? escapeHtml(t("虚拟定位已开启：{0}", fakeLocationSummary())) : tHtml("为应用内浏览器设置虚拟 GPS 位置")}</span>
+            </button>
+            <input id="me-fake-location-checkbox" class="setting-checkbox" type="checkbox" ${currentFakeLocation().enabled ? "checked" : ""} aria-label="${tHtml("启用虚拟定位")}" />
+          </div>
         </div>
 
         <div class="me-section-title">${tHtml("偏好与系统")}</div>
@@ -17267,7 +17431,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       proxyViaRelayDraft: false,
       proxyPoolIdDraft: "",
       proxyPoolNodeIdDraft: "",
-      timezoneDraft: "",
+      timezoneDraft: currentFakeLocation().enabled ? fakeLocationTimezone(currentFakeLocation()) : "",
       cookieDraft: "",
     });
   };
@@ -22291,7 +22455,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   });
 
   const openAddModal = async () => {
-    await setModal({ kind: "add", providerId: provider.id, draft: "", proxyDraft: "", proxyViaRelayDraft: false, proxyPoolIdDraft: "", proxyPoolNodeIdDraft: "", timezoneDraft: "", cookieDraft: "" });
+    await setModal({ kind: "add", providerId: provider.id, draft: "", proxyDraft: "", proxyViaRelayDraft: false, proxyPoolIdDraft: "", proxyPoolNodeIdDraft: "", timezoneDraft: currentFakeLocation().enabled ? fakeLocationTimezone(currentFakeLocation()) : "", cookieDraft: "" });
   };
   document.querySelector("#add-account-btn")?.addEventListener("click", openAddModal);
   document.querySelector("#stage-add-btn")?.addEventListener("click", openAddModal);
@@ -26652,6 +26816,147 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelector("#open-browser-extensions-btn")?.addEventListener("click", () => {
     void openBrowserExtensionsModal();
   });
+  document.querySelector("#open-fake-location-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "none") return;
+    const fl = currentFakeLocation();
+    void setModal({
+      kind: "fake-location",
+      enabled: fl.enabled,
+      label: fl.label,
+      timezoneDraft: fakeLocationTimezone(fl),
+      latitudeDraft: String(fl.latitudeE6 / 1e6),
+      longitudeDraft: String(fl.longitudeE6 / 1e6),
+      accuracyDraft: String(fl.accuracyM),
+    });
+  });
+  document.querySelector<HTMLInputElement>("#me-fake-location-checkbox")?.addEventListener("change", (ev) => {
+    const input = ev.currentTarget as HTMLInputElement;
+    const fl = { ...currentFakeLocation(), enabled: input.checked };
+    void (async () => {
+      const ok = await callCommand("update_app_settings", {
+        minimizeToTray: snapshot?.settings.minimizeToTray ?? false,
+        globalShortcut: snapshot?.settings.globalShortcut ?? "",
+        fakeLocation: fl,
+      });
+      if (!ok) {
+        input.checked = !input.checked;
+        render();
+      }
+    })();
+  });
+  if (modal.kind === "fake-location") {
+    document.querySelector<HTMLInputElement>("#fake-location-enabled")?.addEventListener("change", (ev) => {
+      if (modal.kind === "fake-location") {
+        modal.enabled = (ev.currentTarget as HTMLInputElement).checked;
+        render();
+      }
+    });
+    document.querySelector<HTMLInputElement>("#fake-location-search")?.addEventListener("input", (ev) => {
+      if (modal.kind !== "fake-location") return;
+      modal.searchDraft = (ev.currentTarget as HTMLInputElement).value;
+      render();
+      const input = document.querySelector<HTMLInputElement>("#fake-location-search");
+      if (input) { input.focus(); input.setSelectionRange(input.value.length, input.value.length); }
+    });
+    document.querySelectorAll<HTMLButtonElement>("[data-fake-location-preset]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (modal.kind !== "fake-location" || modal.busy) return;
+        const preset = FAKE_LOCATION_PRESETS.find((x) => x.label === btn.dataset.fakeLocationPreset);
+        if (!preset) return;
+        modal.label = preset.label;
+        modal.timezoneDraft = preset.timezone;
+        modal.latitudeDraft = String(preset.latitude);
+        modal.longitudeDraft = String(preset.longitude);
+        modal.error = undefined;
+        render();
+      });
+    });
+    const bindDraft = (selector: string, apply: (value: string) => void) => {
+      document.querySelector<HTMLInputElement>(selector)?.addEventListener("input", (ev) => {
+        if (modal.kind === "fake-location") apply((ev.currentTarget as HTMLInputElement).value);
+      });
+    };
+    bindDraft("#fake-location-lat", (v) => { if (modal.kind === "fake-location") { modal.latitudeDraft = v; modal.label = t("自定义坐标"); } });
+    bindDraft("#fake-location-lng", (v) => { if (modal.kind === "fake-location") { modal.longitudeDraft = v; modal.label = t("自定义坐标"); } });
+    bindDraft("#fake-location-accuracy", (v) => { if (modal.kind === "fake-location") modal.accuracyDraft = v; });
+    document.querySelector<HTMLSelectElement>("#fake-location-timezone")?.addEventListener("change", (ev) => {
+      if (modal.kind === "fake-location") {
+        modal.timezoneDraft = (ev.currentTarget as HTMLSelectElement).value;
+        render();
+      }
+    });
+    document.querySelector("#fake-location-apply-tz-btn")?.addEventListener("click", async () => {
+      if (modal.kind !== "fake-location" || modal.busy) return;
+      modal.busy = true;
+      modal.error = undefined;
+      modal.notice = undefined;
+      render();
+      const timezone = modal.timezoneDraft;
+      let done = 0;
+      let failed = 0;
+      for (const acc of [...state.accounts]) {
+        if (acc.timezone === timezone) { done += 1; continue; }
+        const ok = await callCommand("rename_account", {
+          providerId: acc.providerId,
+          uuid: acc.uuid,
+          alias: acc.autoAlias ? "" : acc.alias,
+          proxyUrl: supportsAccountProxy(state.platform) ? acc.proxyUrl ?? "" : undefined,
+          timezone,
+          proxyPoolId: supportsAccountProxy(state.platform) ? acc.proxyPoolId ?? "" : undefined,
+          proxyPoolNodeId: supportsAccountProxy(state.platform) ? acc.proxyPoolNodeId ?? "" : undefined,
+          proxyViaRelay: supportsAccountProxy(state.platform) ? Boolean(acc.proxyViaRelay) : undefined,
+        });
+        if (ok) done += 1; else failed += 1;
+      }
+      if (modal.kind === "fake-location") {
+        modal.busy = false;
+        modal.notice = t("时区已同步", String(done), timezone) + (failed > 0 ? ` (${failed} ${t("失败")})` : "");
+        render();
+      }
+    });
+    document.querySelector("#fake-location-save-btn")?.addEventListener("click", async () => {
+      if (modal.kind !== "fake-location" || modal.busy) return;
+      const latitude = Number(modal.latitudeDraft.replace(",", "."));
+      const longitude = Number(modal.longitudeDraft.replace(",", "."));
+      const accuracy = Number(modal.accuracyDraft);
+      if (!Number.isFinite(latitude) || latitude < -90 || latitude > 90) {
+        modal.error = t("纬度必须在 -90 到 90 之间");
+        render();
+        return;
+      }
+      if (!Number.isFinite(longitude) || longitude < -180 || longitude > 180) {
+        modal.error = t("经度必须在 -180 到 180 之间");
+        render();
+        return;
+      }
+      if (!Number.isFinite(accuracy) || accuracy < 1 || accuracy > 100000) {
+        modal.error = t("精度必须在 1 到 100000 米之间");
+        render();
+        return;
+      }
+      modal.busy = true;
+      modal.error = undefined;
+      modal.notice = undefined;
+      render();
+      const ok = await callCommand("update_app_settings", {
+        minimizeToTray: snapshot?.settings.minimizeToTray ?? false,
+        globalShortcut: snapshot?.settings.globalShortcut ?? "",
+        fakeLocation: {
+          enabled: modal.enabled,
+          label: modal.label,
+          latitudeE6: Math.round(latitude * 1e6),
+          longitudeE6: Math.round(longitude * 1e6),
+          accuracyM: Math.round(accuracy),
+          timezone: modal.timezoneDraft,
+        },
+      });
+      if (modal.kind === "fake-location") {
+        modal.busy = false;
+        if (ok) modal.notice = t("虚拟定位已保存");
+        render();
+      }
+    });
+  }
   document.querySelector<HTMLInputElement>("#browser-ext-url-input")?.addEventListener("input", (ev) => {
     if (modal.kind === "browser-extensions") {
       modal.urlDraft = (ev.currentTarget as HTMLInputElement).value;
