@@ -390,7 +390,7 @@ jobs:
               sys.exit("applicationId is not com.hendra.musemultiapp; side-by-side install would clash")
           print("Launcher name Multi Muse, applicationId com.hendra.musemultiapp verified")
           PY
-      - name: Pin Android compileSdk 37.2, targetSdk 36
+      - name: Pin Android compileSdk 37.2, minSdk 26, targetSdk 36
         run: |
           python3 - <<'PY'
           import pathlib, re, sys
@@ -419,6 +419,13 @@ jobs:
           txt, n = re.subn(r"\btargetSdk\s*=\s*\d+", "targetSdk = 36", txt, count=1)
           if n != 1:
               sys.exit("targetSdk not found in generated app/build.gradle.kts; cannot pin 36")
+          # GeckoView 162 AAR declares minSdk 26; the generated app at
+          # minSdk 24 fails manifest merger. Pin 26 (Pixel 6 is API 31+)
+          # and fail explicitly if the generated file has no minSdk to pin,
+          # instead of silently shipping a merger failure 20 minutes later.
+          txt, n = re.subn(r"\bminSdk(?:Version)?\s*=\s*\d+", "minSdk = 26", txt, count=1)
+          if n != 1:
+              sys.exit("minSdk not found in generated app/build.gradle.kts; cannot pin 26 for GeckoView 162")
           if "isMinifyEnabled = true" not in txt:
               txt = txt.replace(
                   'getByName("release") {',
@@ -441,10 +448,10 @@ jobs:
                   "    packaging {\n        jniLibs {\n            useLegacyPackaging = true\n        }\n    }\n    compileOptions {",
                   1,
               )
-          if "minorApiLevel = 2" not in txt or "targetSdk = 36" not in txt:
-              sys.exit("compileSdk 37.2 / targetSdk 36 pin did not apply")
+          if "minorApiLevel = 2" not in txt or "targetSdk = 36" not in txt or "minSdk = 26" not in txt:
+              sys.exit("compileSdk 37.2 / minSdk 26 / targetSdk 36 pin did not apply")
           p.write_text(txt, encoding="utf-8")
-          print("compileSdk 37.2 (minorApiLevel 2), targetSdk 36 verified")
+          print("compileSdk 37.2 (minorApiLevel 2), minSdk 26, targetSdk 36 verified")
           PY
       - name: Build test APK
         if: env.APK_VARIANT == 'debug'
