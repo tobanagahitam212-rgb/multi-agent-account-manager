@@ -105,6 +105,21 @@ pub enum MobileSessionEvent {
     #[serde(default)]
     url: Option<String>,
   },
+  /// User returned from an external connect/OAuth tab (Custom Tab or
+  /// native app) to the account activity. The manager refreshes the
+  /// account status; connector Connected itself is only ever proven by
+  /// the Android-side server verification, never assumed from return.
+  #[serde(rename_all = "camelCase")]
+  ExternalAuthReturned {
+    provider_id: String,
+    uuid: String,
+    switch_seq: u64,
+    view_instance_id: u64,
+    #[serde(default)]
+    auth_host: Option<String>,
+    #[serde(default)]
+    connector_slug: Option<String>,
+  },
   #[serde(rename_all = "camelCase")]
   OAuthCallback {
     url: String,
