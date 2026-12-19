@@ -2316,8 +2316,29 @@ impl SessionManager {
       .map_err(|_| "请输入合法的 HTTPS 站点地址（例如 https://chatgpt.com/）".to_string())?;
     if parsed_url.scheme() != "https"
       || parsed_url.host_str().is_none_or(|h| h.trim().is_empty())
+      || !parsed_url.username().is_empty()
+      || parsed_url.password().is_some()
     {
       return Err("自定义站点仅支持 HTTPS 协议与有效域名".to_string());
+    }
+    // Auto-detect / custom sites must be public HTTPS sites: reject local and
+    // private-network hosts so a pasted URL cannot point the isolated
+    // browser at LAN or loopback services.
+    {
+      let host = parsed_url.host_str().unwrap_or_default().to_ascii_lowercase();
+      let host = host.trim_start_matches('[').trim_end_matches(']');
+      let private = host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host == "::1"
+        || host.starts_with("fe80:")
+        || host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| {
+          ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified()
+        });
+      if private || !host.contains('.') {
+        return Err("自定义站点仅支持 HTTPS 协议与有效域名".to_string());
+      }
     }
     let short_name = raw_short_name
       .map(str::trim)
