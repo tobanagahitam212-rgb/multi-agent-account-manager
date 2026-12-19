@@ -1,4 +1,4 @@
-# Multi-Agent Account Manager (Diehao)
+# Multi Muse (Multi-Agent Account Manager)
 
 [简体中文](README.md) | **English**
 
@@ -36,7 +36,7 @@ If Diehao saves you time, feel free to sponsor a few AI tokens ☕ (free & open 
 
 ---
 
-A cross-platform (macOS / Windows / Android / iOS) multi-account isolation, multi-agent group orchestration, and local/remote computer-use workbench built with Tauri 2. Installed app name: **叠号** (English UI supported).
+A cross-platform (macOS / Windows / Android / iOS) multi-account isolation, multi-agent group orchestration, and local/remote computer-use workbench built with Tauri 2. Installed app name: **Multi Muse** (English UI supported).
 
 ## Supported Services & Key Features
 

@@ -1,4 +1,4 @@
-# 叠号（Multi-Agent Account Manager）
+# Multi Muse（Multi-Agent Account Manager）
 
 **简体中文** | [English](README.en.md)
 
@@ -36,7 +36,7 @@
 
 ---
 
-基于 Tauri 2 构建的跨平台（macOS / Windows / Android / iOS）AI 助手多账号隔离、多智能体群聊编排与本地/远程桌面操控工作台，安装后应用名称为 **叠号**。
+基于 Tauri 2 构建的跨平台（macOS / Windows / Android / iOS）AI 助手多账号隔离、多智能体群聊编排与本地/远程桌面操控工作台，安装后应用名称为 **Multi Muse**。
 
 ## 支持服务与核心特性
 
