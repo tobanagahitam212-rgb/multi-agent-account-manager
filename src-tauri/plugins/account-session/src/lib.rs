@@ -37,6 +37,17 @@ pub struct OpenMobileAccountPayload {
   /// script (Android `addDocumentStartJavaScript`, iOS atDocumentStart).
   #[serde(default)]
   pub extension_script: Option<String>,
+  /// JSON array for the Android account toolbar puzzle panel (installed
+  /// browser extensions: name/icon/enabled/popup/options/messages),
+  /// built by `chrome_extensions::build_extension_panel_json` from the
+  /// same storage the manager UI uses.
+  #[serde(default)]
+  pub extension_panel_json: Option<String>,
+  /// Absolute path of `<app_data_dir>/browser-extensions`, so the native
+  /// panel/popup serves installed extension files from the real storage
+  /// instead of guessing Tauri's Android data dir.
+  #[serde(default)]
+  pub extensions_root: Option<String>,
 }
 
 #[cfg(mobile)]
@@ -129,6 +140,17 @@ pub enum MobileSessionEvent {
     raw_json: String,
     approved_by_user: bool,
   },
+  /// Puzzle-panel toggle in the Android account toolbar. Rust persists
+  /// the enabled flag (same `meta.json` as the manager UI), rebuilds the
+  /// content-script runtime and pushes it back via `update_extensions`,
+  /// which re-registers the document-start script and reloads the page.
+  #[serde(rename_all = "camelCase")]
+  ExtensionToggleRequested {
+    switch_seq: u64,
+    view_instance_id: u64,
+    extension_id: String,
+    enabled: bool,
+  },
 }
 
 #[cfg(mobile)]
@@ -180,13 +202,20 @@ pub async fn subscribe_events(
 }
 
 #[cfg(mobile)]
-pub async fn set_ui_language(app: &AppHandle, english: bool) -> Result<(), String> {
+pub async fn set_ui_language(
+  app: &AppHandle,
+  english: bool,
+  language: &str,
+) -> Result<(), String> {
   let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
   bridge
     .0
     .run_mobile_plugin_async::<serde_json::Value>(
       "setUiLanguage",
-      serde_json::json!({ "english": english }),
+      // `english` is the legacy boolean (true for both id/en so native
+      // strings never fall back to Mandarin); `language` carries the real
+      // id/en choice for newer native UI. iOS ignores the extra field.
+      serde_json::json!({ "english": english, "language": language }),
     )
     .await
     .map(|_| ())
@@ -651,5 +680,33 @@ pub async fn set_mock_location(
       }),
     )
     .await
+    .map_err(|e| e.to_string())
+}
+
+/// Push a rebuilt extension runtime + panel list to the open Android
+/// account activity after a puzzle-panel toggle. The activity replaces
+/// its document-start script handler and reloads the account page, so
+/// enabling injects and disabling actually removes content scripts/CSS.
+/// Android only: iOS has no puzzle panel and never emits the toggle event.
+#[cfg(target_os = "android")]
+pub async fn update_extensions(
+  app: &AppHandle,
+  switch_seq: u64,
+  extension_script: Option<String>,
+  extension_panel_json: String,
+) -> Result<(), String> {
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  bridge
+    .0
+    .run_mobile_plugin_async::<serde_json::Value>(
+      "updateExtensions",
+      serde_json::json!({
+        "switchSeq": switch_seq,
+        "extensionScript": extension_script,
+        "extensionPanelJson": extension_panel_json,
+      }),
+    )
+    .await
+    .map(|_| ())
     .map_err(|e| e.to_string())
 }
