@@ -1555,6 +1555,7 @@ impl SessionManager {
     alive_flag: Arc<AtomicBool>,
     load_gen: Arc<AtomicU64>,
     desktop_bridge_js: &str,
+    extension_runtime_js: &str,
   ) -> tauri::webview::WebviewBuilder<tauri::Wry> {
     let alive_nav = Arc::clone(&alive_flag);
     let mgr_for_nav = Arc::clone(self);
@@ -1568,6 +1569,7 @@ impl SessionManager {
     let active_vid_popup = Arc::clone(&self.active_view_id);
     let visible_extra_popup = Arc::clone(&self.visible_extra_view_ids);
     let mgr_for_popup = Arc::clone(self);
+    let extension_js_for_popup = extension_runtime_js.to_string();
     let app_for_popup = app.clone();
     let spec_for_popup = provider_spec.clone();
     let key_for_popup = key.clone();
@@ -1655,6 +1657,7 @@ impl SessionManager {
     .initialization_script(crate::site_adapters::NET_HOOK_INIT_JS)
     .initialization_script(PROTOCOL_CAPTURE_INIT_JS)
     .initialization_script(desktop_bridge_js.to_string())
+    .initialization_script(extension_runtime_js.to_string())
     .initialization_script(external_links_script);
 
     if key_for_load.provider_id.is_hark() {
@@ -1859,7 +1862,8 @@ impl SessionManager {
       .initialization_script(LOGIN_CAPTURE_INIT_JS.replace(
         "__MAAM_AUTO_APPROVE_WATCHER__",
         WEBVIEW_AUTO_APPROVE_WATCHER_JS,
-      ));
+      ))
+      .initialization_script(extension_js_for_popup.clone());
       let popup_builder = if let Some(ref tz_script) = popup_tz_js {
         popup_builder.initialization_script(tz_script)
       } else {
@@ -2120,7 +2124,7 @@ impl SessionManager {
   ) -> Result<(), String> {
     let main_win = app.get_window("main").ok_or_else(|| "主窗口不存在".to_string())?;
     let (init_pos, init_size) = Self::initial_hidden_child_rect(&main_win);
-    let (proxy_url, timezone, provider_spec, desktop_bridge_js) = {
+    let (proxy_url, timezone, provider_spec, desktop_bridge_js, app_data_dir) = {
         let locked = self.inner.lock().await;
         if !Self::is_view_instance_valid(&locked, key, view_instance_id) {
           return Ok(());
@@ -2156,8 +2160,11 @@ impl SessionManager {
           account.timezone.clone(),
           spec,
           bridge_js,
+          locked.app_data_dir.clone(),
         )
     };
+    let extension_runtime_js =
+      crate::chrome_extensions::build_extension_runtime_js(&app_data_dir);
     let build = || self.build_desktop_account_webview(
         app,
         key.clone(),
@@ -2172,6 +2179,7 @@ impl SessionManager {
         Arc::clone(alive_flag),
         Arc::clone(load_gen),
         &desktop_bridge_js,
+        &extension_runtime_js,
     );
     #[cfg(windows)]
     let webview = platform::create_windows_account_webview(
@@ -3324,6 +3332,15 @@ impl SessionManager {
       };
       (spec, target_entry_url, resolved_mobile_proxy, desktop_bridge_script)
     };
+
+    // Browser-extension content scripts ride the same channel so they are
+    // delivered even when no remote-control host is online. The Kotlin
+    // plugin evaluates this onPageFinished, so document_start is
+    // best-effort on mobile (it runs right after load finishes).
+    let desktop_bridge_script = crate::chrome_extensions::merge_into_bridge_script(
+      desktop_bridge_script,
+      &self.app_data_dir().await,
+    );
 
     let timezone_init_script = Self::build_mobile_session_init_script(
       account.timezone.as_deref(),

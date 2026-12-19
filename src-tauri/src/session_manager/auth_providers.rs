@@ -2522,6 +2522,11 @@ impl SessionManager {
           Some(crate::desktop_tools::build_mobile_webview_desktop_bridge_js(&remote_hosts))
         }
       };
+      // Same extension-runtime merge as the main mobile account flow.
+      let desktop_bridge_script = crate::chrome_extensions::merge_into_bridge_script(
+        desktop_bridge_script,
+        &self.app_data_dir().await,
+      );
       let timezone_init_script = Self::build_mobile_session_init_script(
         timezone.as_deref(),
         self.auto_approve.load(Ordering::SeqCst),
