@@ -562,7 +562,7 @@ object ExtensionRuntimeManager {
         }
         if (activity != null) attachBackgrounds(activity)
         val timeout = Runnable {
-            val failure: String?
+            val failure: String
             synchronized(lock) {
                 if (backgrounds[ext.id] !== state || state.ready) {
                     return@Runnable
