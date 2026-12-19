@@ -1059,4 +1059,12 @@ export const indonesian = {
   "验证并更新": "Verifikasi dan perbarui",
   "（含 {0} 个 MCP）": "(termasuk {0} server MCP)",
   "，已恢复全量配置{0}": ", konfigurasi penuh dipulihkan{0}",
+  "Deteksi Agent AI": "Deteksi Agent AI",
+  "Tempel URL situs AI, kami deteksi & siapkan akunnya": "Tempel URL situs AI, kami deteksi & siapkan akunnya",
+  "Terdeteksi": "Terdeteksi",
+  "Masukkan URL HTTPS situs AI apa pun, misalnya https://chatgpt.com/": "Masukkan URL HTTPS situs AI apa pun, misalnya https://chatgpt.com/",
+  "Deteksi & buat akun": "Deteksi & buat akun",
+  "URL tidak valid. Gunakan alamat HTTPS publik, misalnya https://chatgpt.com/": "URL tidak valid. Gunakan alamat HTTPS publik, misalnya https://chatgpt.com/",
+  "Gagal menyiapkan akun untuk situs ini.": "Gagal menyiapkan akun untuk situs ini.",
+  "自动审批": "Persetujuan Otomatis",
 } as const;

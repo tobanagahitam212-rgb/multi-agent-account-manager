@@ -1861,4 +1861,11 @@ export const english = {
   "验证并更新": "Verify and update",
   "（含 {0} 个 MCP）": "(incl. {0} MCP servers)",
   "，已恢复全量配置{0}": ", full config restored{0}",
+  "Deteksi Agent AI": "AI Agent Detect",
+  "Tempel URL situs AI, kami deteksi & siapkan akunnya": "Paste an AI site URL, we detect it & set up the account",
+  "Terdeteksi": "Detected",
+  "Masukkan URL HTTPS situs AI apa pun, misalnya https://chatgpt.com/": "Enter any AI site HTTPS URL, e.g. https://chatgpt.com/",
+  "Deteksi & buat akun": "Detect & create account",
+  "URL tidak valid. Gunakan alamat HTTPS publik, misalnya https://chatgpt.com/": "Invalid URL. Use a public HTTPS address, e.g. https://chatgpt.com/",
+  "Gagal menyiapkan akun untuk situs ini.": "Failed to set up an account for this site.",
 } as const;
