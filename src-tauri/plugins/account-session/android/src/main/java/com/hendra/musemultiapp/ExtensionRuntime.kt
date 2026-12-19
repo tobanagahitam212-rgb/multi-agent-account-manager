@@ -558,7 +558,7 @@ object ExtensionRuntimeManager {
             webView.setRendererPriorityPolicy(
                 WebView.RENDERER_PRIORITY_IMPORTANT, false)
         } catch (_: Throwable) {
-            // API 26+; minSdk is 24.
+            // API 26+; minSdk is 26 (GeckoView 162 floor).
         }
         if (activity != null) attachBackgrounds(activity)
         val timeout = Runnable {
