@@ -69,6 +69,34 @@ fn approval_waiters() -> &'static Mutex<HashMap<String, oneshot::Sender<String>>
   DESKTOP_APPROVAL_WAITERS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Commands that must never be auto-approved, even with global Auto Approval on.
+pub fn is_catastrophic_desktop_command(tool: &str, args: &serde_json::Value) -> bool {
+  let tool_low = tool.trim().to_ascii_lowercase();
+  if tool_low != "desktop_shell" && tool_low != "shell" && tool_low != "exec" && tool_low != "run_command" {
+    return false;
+  }
+  let cmd = args
+    .get("command")
+    .or_else(|| args.get("cmd"))
+    .and_then(|v| v.as_str())
+    .unwrap_or("")
+    .to_ascii_lowercase();
+  if cmd.trim().is_empty() {
+    return false;
+  }
+  let normalized = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
+  normalized.contains("rm -rf /")
+    || normalized.contains("rm -fr /")
+    || normalized.contains("mkfs.")
+    || normalized.contains("diskutil erasedisk")
+    || normalized.contains("format-volume")
+    || normalized.contains("shutdown ")
+    || normalized == "shutdown"
+    || normalized == "reboot"
+    || normalized.starts_with("reboot ")
+    || normalized.contains(":(){ :|:& };:")
+}
+
 pub fn reset_emergency_stop() {
   DESKTOP_STOP_FLAG.store(false, Ordering::SeqCst);
 }

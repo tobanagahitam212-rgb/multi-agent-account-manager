@@ -641,6 +641,7 @@ pub async fn execute_openai_computer_use_loop<FP, FA>(
   user_prompt: &str,
   attachments: &[crate::protocol_client::DirectUploadAttachment],
   settings: &ComputerUseSettings,
+  global_auto_approve: bool,
   mcp_servers: &[crate::storage::McpServerConfig],
   include_desktop_tools: bool,
   mut on_progress: FP,
@@ -964,7 +965,12 @@ where
       } else {
         summarize_tool_call(&tool_name, &args_val)
       };
-      let need_approval = match (settings.approval_mode, risk) {
+      let need_approval = if global_auto_approve
+        && !crate::desktop_tools::is_catastrophic_desktop_command(&tool_name, &args_val)
+      {
+        false
+      } else {
+        match (settings.approval_mode, risk) {
         (_, DesktopToolRisk::ReadOnly) => false,
         (ComputerUseApprovalMode::AutoAll, _) => false,
         (ComputerUseApprovalMode::AutoGuiAskShell, DesktopToolRisk::Gui) => false,
@@ -974,6 +980,7 @@ where
         (ComputerUseApprovalMode::AlwaysAsk, DesktopToolRisk::Gui) => !session_allow_gui,
         (ComputerUseApprovalMode::AlwaysAsk, DesktopToolRisk::HighRisk) => {
           !session_allow_high_risk
+        }
         }
       };
 
@@ -1205,7 +1212,11 @@ where
           },
         ],
       };
-      let decision = on_request_approval(checkpoint_req).await?;
+      let decision = if global_auto_approve {
+        "continue_unlimited".to_string()
+      } else {
+        on_request_approval(checkpoint_req).await?
+      };
       match decision.as_str() {
         "continue_more" => {
           current_limit = step + u32::from(batch);
