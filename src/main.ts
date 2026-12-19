@@ -696,6 +696,7 @@ type ModalMode =
   | { kind: "cue-auth"; providerId?: ProviderId; uuid: string }
   | {
       kind: "custom-provider";
+      autoDetect?: boolean;
       nameDraft: string;
       shortNameDraft: string;
       entryUrlDraft: string;
@@ -1730,7 +1731,9 @@ const PROVIDER_LOGOS: Record<string, ProviderLogoSpec> = {
   gemini: { src: "/logos/gemini.svg", fullBleed: true },
 };
 
-const UNSUPPORTED_BUILTIN_PROVIDER_IDS = new Set(["grok", "instinct", "gemini"]);
+// Instinct, Grok Bot, and Gemini run as isolated WebView providers like the
+// other built-ins; nothing is greyed out in the add-account menu anymore.
+const UNSUPPORTED_BUILTIN_PROVIDER_IDS = new Set<string>([]);
 
 function isUnsupportedProvider(provider?: ProviderInfo | null): boolean {
   if (!provider) return false;
@@ -1956,6 +1959,7 @@ const ICON_TEMPLATE = `<svg width="13" height="13" viewBox="0 0 24 24" fill="non
 const ICON_HISTORY = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>`;
 const ICON_BRAIN = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/><path d="M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4"/><path d="M17.599 6.5a3 3 0 0 0 .399-1.375"/><path d="M6.003 5.125A3 3 0 0 0 6.401 6.5"/><path d="M3.477 10.896a4 4 0 0 1 .585-.396"/><path d="M19.938 10.5a4 4 0 0 1 .585.396"/><path d="M6 18a4 4 0 0 1-1.967-.516"/><path d="M19.967 17.484A4 4 0 0 1 18 18"/></svg>`;
 const ICON_AUTO_APPROVE = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-3.6 8-10V5l-8-3-8 3v7c0 6.4 8 10 8 10z"/><polyline points="9 11.5 11 13.5 15 9.5"/></svg>`;
+const ICON_AUTO_DETECT = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.5" y2="16.5"/><path d="M11 8v3l2 2"/></svg>`;
 const ICON_NOTEBOOK_SM = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><line x1="8" y1="7" x2="15" y2="7"/></svg>`;
 
 const CUSTOM_SITE_PRESETS: Array<{ name: string; shortName: string; entryUrl: string; allowedHosts: string }> = [
@@ -1966,6 +1970,121 @@ const CUSTOM_SITE_PRESETS: Array<{ name: string; shortName: string; entryUrl: st
   { name: "Kimi", shortName: "Kimi", entryUrl: "https://kimi.moonshot.cn/", allowedHosts: "kimi.com" },
   { name: "Grok", shortName: "Grok", entryUrl: "https://grok.com/", allowedHosts: "x.ai, accounts.x.ai" },
 ];
+
+
+// ---- AI Agent Detect (Deteksi Agent AI) ----
+// Paste any AI site URL; we detect the provider from its domain and set up an
+// isolated account that logs in on the provider's official site inside the
+// app browser. Unknown domains still become a custom isolated site named
+// after the hostname. No native protocol is faked: this is the same isolated
+// WebView path custom sites already use, so the Auto Approval watcher applies.
+type AutoDetectCatalogEntry = {
+  name: string;
+  shortName: string;
+  entryUrl: string;
+  allowedHosts: string;
+  domains: string[];
+  builtinProviderId?: string;
+};
+
+const AUTO_DETECT_CATALOG: AutoDetectCatalogEntry[] = [
+  { name: "Muse", shortName: "Muse", entryUrl: "https://muse.ai/", allowedHosts: "", domains: ["muse.ai"], builtinProviderId: "muse" },
+  { name: "Hark", shortName: "Hark", entryUrl: "https://app.hark.com/", allowedHosts: "", domains: ["hark.com", "hark.ai"], builtinProviderId: "hark" },
+  { name: "Cue", shortName: "Cue", entryUrl: "https://cue.im/", allowedHosts: "", domains: ["cue.im"], builtinProviderId: "cue" },
+  { name: "Xiaodou", shortName: "Xiaodou", entryUrl: "https://www.doubao.com/", allowedHosts: "", domains: ["doubao.com"], builtinProviderId: "xiaodou" },
+  { name: "ChatGPT", shortName: "GPT", entryUrl: "https://chatgpt.com/", allowedHosts: "auth.openai.com, openai.com", domains: ["chatgpt.com", "chat.openai.com", "openai.com"] },
+  { name: "Claude", shortName: "Claude", entryUrl: "https://claude.ai/", allowedHosts: "accounts.google.com", domains: ["claude.ai", "anthropic.com"] },
+  { name: "Gemini", shortName: "Gemini", entryUrl: "https://gemini.google.com/", allowedHosts: "accounts.google.com", domains: ["gemini.google.com", "aistudio.google.com"], builtinProviderId: "gemini" },
+  { name: "Grok", shortName: "Grok", entryUrl: "https://grok.com/", allowedHosts: "x.ai, accounts.x.ai, x.com", domains: ["grok.com", "x.ai", "x.com", "twitter.com"], builtinProviderId: "grok" },
+  { name: "Instinct", shortName: "Instinct", entryUrl: "https://app.instinct.com/", allowedHosts: "", domains: ["instinct.com"], builtinProviderId: "instinct" },
+  { name: "DeepSeek", shortName: "DS", entryUrl: "https://chat.deepseek.com/", allowedHosts: "", domains: ["deepseek.com"] },
+  { name: "Kimi", shortName: "Kimi", entryUrl: "https://kimi.moonshot.cn/", allowedHosts: "kimi.com", domains: ["kimi.moonshot.cn", "kimi.com", "moonshot.cn"] },
+  { name: "Perplexity", shortName: "PPLX", entryUrl: "https://www.perplexity.ai/", allowedHosts: "accounts.google.com", domains: ["perplexity.ai"] },
+  { name: "Poe", shortName: "Poe", entryUrl: "https://poe.com/", allowedHosts: "accounts.google.com", domains: ["poe.com"] },
+  { name: "Manus", shortName: "Manus", entryUrl: "https://manus.im/", allowedHosts: "accounts.google.com", domains: ["manus.im", "manus.ai"] },
+  { name: "Qwen", shortName: "Qwen", entryUrl: "https://chat.qwen.ai/", allowedHosts: "", domains: ["qwen.ai", "tongyi.aliyun.com"] },
+  { name: "Copilot", shortName: "Copilot", entryUrl: "https://copilot.microsoft.com/", allowedHosts: "login.microsoftonline.com, login.live.com", domains: ["copilot.microsoft.com"] },
+  { name: "Meta AI", shortName: "Meta AI", entryUrl: "https://www.meta.ai/", allowedHosts: "facebook.com, instagram.com", domains: ["meta.ai"] },
+  { name: "Mistral", shortName: "Mistral", entryUrl: "https://chat.mistral.ai/", allowedHosts: "", domains: ["mistral.ai"] },
+  { name: "HuggingChat", shortName: "HF Chat", entryUrl: "https://huggingface.co/chat/", allowedHosts: "huggingface.co", domains: ["huggingface.co"] },
+  { name: "Character.AI", shortName: "C.AI", entryUrl: "https://character.ai/", allowedHosts: "accounts.google.com", domains: ["character.ai"] },
+  { name: "NotebookLM", shortName: "NotebookLM", entryUrl: "https://notebooklm.google.com/", allowedHosts: "accounts.google.com", domains: ["notebooklm.google.com"] },
+  { name: "Genspark", shortName: "Genspark", entryUrl: "https://www.genspark.ai/", allowedHosts: "accounts.google.com", domains: ["genspark.ai"] },
+  { name: "MiniMax", shortName: "MiniMax", entryUrl: "https://agent.minimaxi.com/", allowedHosts: "", domains: ["minimaxi.com", "minimax.io"] },
+  { name: "GLM", shortName: "GLM", entryUrl: "https://chatglm.cn/", allowedHosts: "", domains: ["chatglm.cn", "zhipuai.cn"] },
+];
+
+type AutoDetectResult = {
+  name: string;
+  shortName: string;
+  entryUrl: string;
+  allowedHosts: string;
+  hostname: string;
+  builtinProviderId?: string;
+  known: boolean;
+};
+
+function isPrivateOrLocalHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) return true;
+  if (host === "::1" || host.startsWith("fe80:") || host.startsWith("fc") && host.includes(":") || host.startsWith("fd") && host.includes(":")) return true;
+  const m = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (m) {
+    const [a, b] = [Number(m[1]), Number(m[2])];
+    if (a === 10 || a === 127 || a === 0) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+  }
+  return false;
+}
+
+function parseAutoDetectUrl(raw: string): URL | null {
+  let text = raw.trim();
+  if (!text) return null;
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(text)) text = `https://${text}`;
+  let url: URL;
+  try {
+    url = new URL(text);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "https:") return null;
+  if (url.username || url.password) return null;
+  if (!url.hostname || !url.hostname.includes(".")) return null;
+  if (isPrivateOrLocalHost(url.hostname)) return null;
+  return url;
+}
+
+function detectAgentFromUrl(raw: string): AutoDetectResult | null {
+  const url = parseAutoDetectUrl(raw);
+  if (!url) return null;
+  const hostname = url.hostname.toLowerCase();
+  for (const entry of AUTO_DETECT_CATALOG) {
+    if (entry.domains.some((d) => hostname === d || hostname.endsWith(`.${d}`))) {
+      return {
+        name: entry.name,
+        shortName: entry.shortName,
+        entryUrl: url.toString(),
+        allowedHosts: entry.allowedHosts,
+        hostname,
+        builtinProviderId: entry.builtinProviderId,
+        known: true,
+      };
+    }
+  }
+  const label = hostname.replace(/^www\./, "").split(".")[0] || hostname;
+  const name = label.charAt(0).toUpperCase() + label.slice(1);
+  return {
+    name,
+    shortName: name.slice(0, 12),
+    entryUrl: url.toString(),
+    allowedHosts: "",
+    hostname,
+    known: false,
+  };
+}
 
 function customProviderBadgeColor(providerId: string): string {
   const palette = ["#2563eb", "#7c3aed", "#059669", "#d97706", "#db2777", "#0891b2"];
@@ -4584,6 +4703,10 @@ function renderDesktopQuickMenu(state: ManagerSnapshot): string {
         })
         .join("")}
       <div class="wx-plus-divider"></div>
+      <button class="wx-plus-item" data-desktop-quick-action="auto-detect" type="button">
+        <span class="wx-plus-icon">${ICON_AUTO_DETECT}</span>
+        <span>${tHtml("Deteksi Agent AI")}</span>
+      </button>
       <button class="wx-plus-item" data-desktop-quick-action="custom-provider" type="button">
         <span class="wx-plus-icon">${ICON_PLUS}</span>
         <span>${tHtml("添加自定义 AI 站点")}</span>
@@ -10985,16 +11108,18 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const cpModal = modal;
     const saving = Boolean(cpModal.saving);
     const customList: CustomProviderRecord[] = state.customProviders ?? [];
+    const autoDetect = Boolean(cpModal.autoDetect);
+    const detected = autoDetect ? detectAgentFromUrl(cpModal.entryUrlDraft) : null;
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
         <div class="modal-card group-knowledge-modal-card">
-          <div class="modal-title">${tHtml("自定义隔离网页站点")}</div>
-          <div class="modal-desc">${tHtml("添加任意 AI 网站（需 HTTPS），享受多号 Cookie 隔离与独立代理路由。")}</div>
+          <div class="modal-title">${autoDetect ? tHtml("Deteksi Agent AI") : tHtml("自定义隔离网页站点")}</div>
+          <div class="modal-desc">${autoDetect ? tHtml("Tempel URL situs AI, kami deteksi & siapkan akunnya") : tHtml("添加任意 AI 网站（需 HTTPS），享受多号 Cookie 隔离与独立代理路由。")}</div>
           <div class="skill-presets-row custom-site-presets">
             <span class="skill-presets-label">${tHtml("常用站点预设：")}</span>
-            ${CUSTOM_SITE_PRESETS.map(
+            ${(autoDetect ? AUTO_DETECT_CATALOG : CUSTOM_SITE_PRESETS).map(
               (preset, idx) =>
-                `<button class="preset-chip" data-custom-site-preset="${idx}" type="button" ${saving ? "disabled" : ""}>${escapeHtml(preset.name)}</button>`
+                `<button class="preset-chip" ${autoDetect ? `data-auto-detect-preset="${idx}"` : `data-custom-site-preset="${idx}"`} type="button" ${saving ? "disabled" : ""}>${escapeHtml(preset.name)}</button>`
             ).join("")}
           </div>
           <div class="skill-editor-box">
@@ -11004,8 +11129,9 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             </div>
             <input id="custom-site-url" class="modal-input" maxlength="256" placeholder="${tHtml("入口网址（如 https://chatgpt.com/）")}" value="${escapeHtml(cpModal.entryUrlDraft)}" ${saving ? "disabled" : ""} />
             <input id="custom-site-hosts" class="modal-input" maxlength="256" placeholder="${tHtml("附加 OAuth 登录域名（逗号分隔，如 accounts.google.com，可选）")}" value="${escapeHtml(cpModal.allowedHostsDraft)}" ${saving ? "disabled" : ""} />
+            ${autoDetect ? `<div id="auto-detect-preview" class="modal-hint">${detected ? `${tHtml("Terdeteksi")}: <strong>${escapeHtml(detected.name)}</strong> · ${escapeHtml(detected.hostname)}` : tHtml("Masukkan URL HTTPS situs AI apa pun, misalnya https://chatgpt.com/")}</div>` : ""}
             <div class="skill-editor-actions">
-              <button id="custom-site-save-btn" class="btn primary" type="button" ${saving ? "disabled" : ""}>${saving ? t("添加中...") : t("+ 添加自定义站点")}</button>
+              <button id="custom-site-save-btn" class="btn primary" type="button" ${saving ? "disabled" : ""}>${saving ? t("添加中...") : autoDetect ? tHtml("Deteksi & buat akun") : t("+ 添加自定义站点")}</button>
             </div>
           </div>
           ${
@@ -12062,6 +12188,7 @@ function renderMobileQuickMenu(state: ManagerSnapshot): string {
           return `<button class="mobile-quick-item ${unsupported ? "is-unsupported" : ""}" data-quick-add-provider="${escapeHtml(p.id)}" ${unsupported ? `title="${tHtml("暂未支持")}" disabled aria-disabled="true"` : ""} type="button">${renderProviderLogo(p, "mobile-quick-logo")}<span>${tHtml("新增 {0} 账号", escapeHtml(localizeProviderShortName(p)))}</span></button>`;
         })
         .join("")}
+      <button class="mobile-quick-item" data-quick-action="auto-detect" type="button">${ICON_AUTO_DETECT}<span>${tHtml("Deteksi Agent AI")}</span></button>
       <button class="mobile-quick-item" data-quick-action="external" type="button">${ICON_USER_PLUS}<span>${tHtml("API / CLI 成员")}</span></button>
       <button class="mobile-quick-item" data-quick-action="sync" type="button">${ICON_SYNC}<span>${tHtml("多端加密同步")}</span></button>
     </div>
@@ -17114,6 +17241,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       mobileQuickMenuOpen = false;
       if (action === "create-group") {
         await openCreateGroupModal(state);
+      } else if (action === "auto-detect") {
+        await openCustomProviderModal(true);
       } else if (action === "external") {
         await openExternalAgentsModal();
       } else if (action === "sync") {
@@ -17631,6 +17760,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           sourceLabelDraft: null,
           previewMode: false,
         });
+      } else if (action === "auto-detect") {
+        await openCustomProviderModal(true);
       } else if (action === "custom-provider") {
         await setModal({
           kind: "custom-provider",
@@ -26293,10 +26424,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   };
 
-  const openCustomProviderModal = async () => {
+  const openCustomProviderModal = async (autoDetect = false) => {
     if (modal.kind !== "none") return;
     await setModal({
       kind: "custom-provider",
+      autoDetect,
       nameDraft: "",
       shortNameDraft: "",
       entryUrlDraft: "",
@@ -26669,6 +26801,20 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       render();
     });
   });
+  document.querySelectorAll<HTMLButtonElement>("[data-auto-detect-preset]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "custom-provider" || modal.saving) return;
+      const idx = Number(btn.dataset.autoDetectPreset ?? "-1");
+      const preset = AUTO_DETECT_CATALOG[idx];
+      if (!preset) return;
+      modal.nameDraft = preset.name;
+      modal.shortNameDraft = preset.shortName;
+      modal.entryUrlDraft = preset.entryUrl;
+      modal.allowedHostsDraft = preset.allowedHosts;
+      modal.error = undefined;
+      render();
+    });
+  });
   document.querySelector<HTMLInputElement>("#custom-site-name")?.addEventListener("input", (ev) => {
     if (modal.kind === "custom-provider") modal.nameDraft = (ev.currentTarget as HTMLInputElement).value;
   });
@@ -26676,7 +26822,27 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     if (modal.kind === "custom-provider") modal.shortNameDraft = (ev.currentTarget as HTMLInputElement).value;
   });
   document.querySelector<HTMLInputElement>("#custom-site-url")?.addEventListener("input", (ev) => {
-    if (modal.kind === "custom-provider") modal.entryUrlDraft = (ev.currentTarget as HTMLInputElement).value;
+    if (modal.kind !== "custom-provider") return;
+    modal.entryUrlDraft = (ev.currentTarget as HTMLInputElement).value;
+    if (!modal.autoDetect) return;
+    const detected = detectAgentFromUrl(modal.entryUrlDraft);
+    if (detected) {
+      modal.nameDraft = detected.name;
+      modal.shortNameDraft = detected.shortName;
+      modal.allowedHostsDraft = detected.allowedHosts;
+      const nameInput = document.querySelector<HTMLInputElement>("#custom-site-name");
+      const shortInput = document.querySelector<HTMLInputElement>("#custom-site-short");
+      const hostsInput = document.querySelector<HTMLInputElement>("#custom-site-hosts");
+      if (nameInput) nameInput.value = detected.name;
+      if (shortInput) shortInput.value = detected.shortName;
+      if (hostsInput) hostsInput.value = detected.allowedHosts;
+    }
+    const preview = document.querySelector("#auto-detect-preview");
+    if (preview) {
+      preview.innerHTML = detected
+        ? `${escapeHtml(t("Terdeteksi"))}: <strong>${escapeHtml(detected.name)}</strong> · ${escapeHtml(detected.hostname)}`
+        : escapeHtml(t("Masukkan URL HTTPS situs AI apa pun, misalnya https://chatgpt.com/"));
+    }
   });
   document.querySelector<HTMLInputElement>("#custom-site-hosts")?.addEventListener("input", (ev) => {
     if (modal.kind === "custom-provider") modal.allowedHostsDraft = (ev.currentTarget as HTMLInputElement).value;
@@ -26688,6 +26854,51 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     cur.error = undefined;
     render();
     try {
+      if (cur.autoDetect) {
+        const detected = detectAgentFromUrl(cur.entryUrlDraft);
+        if (!detected) {
+          throw new Error(t("URL tidak valid. Gunakan alamat HTTPS publik, misalnya https://chatgpt.com/"));
+        }
+        if (detected.builtinProviderId) {
+          // Known built-in agent: use its normal add-account flow directly.
+          cur.saving = false;
+          await setModal({ kind: "none" });
+          await openAddModalForProvider(detected.builtinProviderId as ProviderId);
+          return;
+        }
+        const hosts = (cur.allowedHostsDraft || detected.allowedHosts)
+          .split(/[\s,，]+/)
+          .map((x) => x.trim())
+          .filter(Boolean);
+        const name = cur.nameDraft.trim() || detected.name;
+        const shortName = cur.shortNameDraft.trim() || detected.shortName;
+        const existing = (snapshot?.customProviders ?? []).find(
+          (cp) => cp.entryUrl === detected.entryUrl
+        );
+        let providerId = existing?.id;
+        if (!providerId) {
+          snapshot = await invoke<ManagerSnapshot>("add_custom_provider", {
+            name,
+            shortName,
+            entryUrl: detected.entryUrl,
+            allowedHosts: hosts,
+          });
+          syncViewModeFromSnapshot(snapshot);
+          providerId = (snapshot.customProviders ?? []).find(
+            (cp) => cp.entryUrl === detected.entryUrl
+          )?.id;
+        }
+        if (!providerId) throw new Error(t("Gagal menyiapkan akun untuk situs ini."));
+        snapshot = await invoke<ManagerSnapshot>("add_account", {
+          providerId,
+          alias: name,
+          proxyUrl: "",
+          timezone: "",
+        });
+        syncViewModeFromSnapshot(snapshot);
+        if (modal === cur) await setModal({ kind: "none" });
+        return;
+      }
       const hosts = cur.allowedHostsDraft
         .split(/[\s,，]+/)
         .map((s) => s.trim())
