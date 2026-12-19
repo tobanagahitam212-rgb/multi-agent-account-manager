@@ -34,7 +34,7 @@ abstract class BuildSingBox @Inject constructor(
 }
 
 android {
-    namespace = "com.ldjx.accountmanager.session"
+    namespace = "com.hendra.musemultiapp.session"
     compileSdk = 36
 
     defaultConfig {
