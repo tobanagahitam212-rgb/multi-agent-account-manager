@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Same stroke puzzle glyph as the manager UI's ICON_PUZZLE (src/main.ts),
+     so the native account toolbar/panel match the source icon language
+     instead of an emoji. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="20dp"
+    android:height="20dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:pathData="M14,3v3.5a2.5,2.5 0 1,0 2.5,2.5H20v5h-3.5a2.5,2.5 0 1,0 -2.5,2.5V20h-5v-3.5a2.5,2.5 0 1,0 -2.5,-2.5H3v-5h3.5A2.5,2.5 0 1,0 9,6.5V3z"
+        android:strokeColor="#334155"
+        android:strokeWidth="1.9"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:fillColor="#00000000" />
+</vector>
