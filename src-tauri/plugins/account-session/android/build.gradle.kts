@@ -47,7 +47,13 @@ val geckoVersion = "162.0.20261214154921"
 
 android {
     namespace = "com.hendra.musemultiapp.session"
-    compileSdk = 36
+    // GeckoView 162 / androidx.core 1.19.1 require compileSdk 37.2+.
+    // Minor API level DSL (AGP 8.13+/9); plain `compileSdk = 37` is 37.0.
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 2
+        }
+    }
 
     buildFeatures {
         buildConfig = true
