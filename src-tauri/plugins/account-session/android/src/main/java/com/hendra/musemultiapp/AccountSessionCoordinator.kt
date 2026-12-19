@@ -1,6 +1,7 @@
 package com.hendra.musemultiapp
 
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import app.tauri.plugin.Channel
 import app.tauri.plugin.JSObject
@@ -23,6 +24,8 @@ data class AndroidAccountSessionSpec(
     val isColdStart: Boolean,
     val desktopBridgeScript: String? = null,
     val extensionScript: String? = null,
+    val extensionPanelJson: String? = null,
+    val extensionsRoot: String? = null,
 )
 
 object AccountSessionCoordinator {
@@ -220,10 +223,18 @@ object AccountSessionCoordinator {
 
     // Connector "Connect" flows (Google Drive, GitHub, Microsoft, Notion, ...)
     // leave the provider's allowedHosts and land on the third party's OAuth
-    // host, then redirect back to the provider callback. Those hosts must be
-    // navigable inside the per-account WebView profile, otherwise the callback
-    // completes in a different cookie jar (system browser) and the account
-    // never sees the connection. Suffix-matched, https only.
+    // host, then redirect back to the provider callback.
+    //
+    // User-triggered connect/OAuth navigations are now handed to the phone's
+    // system browser / Custom Tab (see AccountWebActivity.decideMainFrameOverride),
+    // where the user's saved Google/GitHub accounts live. The connection
+    // itself is recorded server-side against the Muse account (the OAuth
+    // `state`/connect token binds it), so the system-browser cookie jar does
+    // not need to enter the WebView: when the user returns, the account page
+    // is refreshed once and reads the Connected status from the server.
+    // These hosts stay *navigable* in-app only as the safe fallback for
+    // gesture-less OAuth popups, whose opener/postMessage and cookie jar
+    // must not be broken. Suffix-matched, https only.
     val OAUTH_HOSTS: List<String> = listOf(
         // Google (Drive/Gmail/Calendar connect + sign-in)
         "accounts.google.com", "myaccount.google.com", "accounts.youtube.com",
@@ -331,6 +342,359 @@ object AccountSessionCoordinator {
     fun isAccountNavigable(uri: Uri?, allowedHosts: List<String>): Boolean =
         hostMatchesAllowed(uri, allowedHosts) || isOAuthHost(uri) ||
             isEmbeddedWidgetHost(uri)
+
+    // Hosts whose whole purpose is sign-in/consent; any https path on them
+    // is an auth flow, never ordinary browsing content.
+    private val DEDICATED_AUTH_HOSTS: List<String> = listOf(
+        "accounts.google.com", "accounts.youtube.com",
+        "login.microsoftonline.com", "login.live.com", "login.microsoft.com",
+        "appleid.apple.com", "idmsa.apple.com",
+        "id.atlassian.com", "auth.atlassian.com",
+        "accounts.spotify.com", "login.salesforce.com",
+        "auth0.com", "okta.com", "onelogin.com", "pingidentity.com",
+    )
+
+    private val AUTH_PATH_MARKERS: List<String> = listOf(
+        "/oauth", "/authorize", "/authorization", "/openid", "/saml",
+        "/login", "/signin", "/sign-in", "/auth", "/connect", "/consent",
+        "/sso", "/accountchooser", "/o/oauth2",
+    )
+
+    /**
+     * The connector "Connect" entry point itself, e.g.
+     * https://agent.meta.ai/connectors/connect/google-drive?... . This is
+     * unambiguous connect intent even when it arrives without a user
+     * gesture (async fetch + window.open, or a server redirect), so it is
+     * always opened in the system browser / Custom Tab.
+     */
+    fun isConnectorConnectUrl(uri: Uri?): Boolean {
+        if (uri == null || !uri.scheme.equals("https", ignoreCase = true)) {
+            return false
+        }
+        val host = uri.host?.lowercase() ?: return false
+        val metaHost = host == "meta.ai" || host.endsWith(".meta.ai") ||
+            host == "muse.ai" || host.endsWith(".muse.ai")
+        if (!metaHost) return false
+        val path = uri.path?.lowercase().orEmpty()
+        return path.startsWith("/connectors/connect/") ||
+            path == "/connectors/connect" ||
+            path.startsWith("/vault/connect/") ||
+            path.contains("/connectors/connect/")
+    }
+
+    /**
+     * Strong OAuth shape, narrower than [isOAuthFlowUrl]: a plain link to
+     * github.com/<repo> or notion.so/<page> is an OAuth *host* but not an
+     * auth flow and must not be treated as one. True for dedicated auth
+     * hosts, OAuth hosts on an auth-looking path, and any host carrying
+     * strong OAuth query markers (client_id+redirect_uri, response_type,
+     * code_challenge, SAML...).
+     */
+    fun isStrongOAuthUrl(uri: Uri?): Boolean {
+        if (uri == null || !uri.scheme.equals("https", ignoreCase = true)) {
+            return false
+        }
+        if (hostMatchesAny(uri, DEDICATED_AUTH_HOSTS)) return true
+        val path = uri.path?.lowercase().orEmpty()
+        val params = runCatching { uri.queryParameterNames }.getOrDefault(emptySet())
+            .map { it.lowercase() }.toSet()
+        if ("response_type" in params || "code_challenge" in params ||
+            "samlrequest" in params || "samlresponse" in params
+        ) {
+            return true
+        }
+        if ("client_id" in params && ("redirect_uri" in params || "scope" in params)) {
+            return true
+        }
+        // Segment-boundary match so /authors or /connectivity do not count.
+        val authPath = AUTH_PATH_MARKERS.any { marker ->
+            path == marker || path.startsWith("$marker/") ||
+                path.contains("$marker/")
+        }
+        if (isOAuthHost(uri) && authPath) {
+            return true
+        }
+        // Unknown SaaS IdP: auth-looking subdomain + auth-looking path.
+        val host = uri.host?.lowercase() ?: return false
+        val authSubdomain = host.startsWith("auth.") || host.startsWith("accounts.") ||
+            host.startsWith("login.") || host.startsWith("sso.") ||
+            host.startsWith("oauth.")
+        return authSubdomain && authPath
+    }
+
+    /** URL that should open in the phone browser when user-triggered. */
+    fun isExternalAuthUrl(uri: Uri?): Boolean =
+        isConnectorConnectUrl(uri) || isStrongOAuthUrl(uri)
+
+    // ---- Native app first for connect/OAuth -------------------------------
+    // When a connect/OAuth URL targets a provider whose official app is
+    // installed on the phone (X, GitHub, Facebook, ...), open that app
+    // first via its verified Android App Link so authorization happens
+    // where the user's account already lives. This is only attempted when
+    // Android itself resolves the exact URL to that package (resolveActivity
+    // with the package pinned): a connector entry URL on agent.meta.ai will
+    // not resolve into the X app, so it correctly falls through to the
+    // Custom Tab, whose redirect chain then reaches the provider. Opening
+    // the native app never fabricates a connection — Connected status is
+    // still decided server-side and read back by refresh-on-return.
+    // Package visibility is declared in the manifest <queries> block;
+    // without it Android 11+ hides these packages from us.
+    data class NativeAuthApp(val label: String, val packages: List<String>)
+
+    private val NATIVE_AUTH_APPS_BY_HOST: List<Pair<List<String>, NativeAuthApp>> = listOf(
+        listOf("x.com", "twitter.com") to
+            NativeAuthApp("X", listOf("com.twitter.android")),
+        listOf("github.com") to
+            NativeAuthApp("GitHub", listOf("com.github.android")),
+        listOf("facebook.com") to
+            NativeAuthApp("Facebook", listOf("com.facebook.katana")),
+        listOf("instagram.com") to
+            NativeAuthApp("Instagram", listOf("com.instagram.android")),
+        listOf("accounts.spotify.com", "spotify.com") to
+            NativeAuthApp("Spotify", listOf("com.spotify.music")),
+        listOf("drive.google.com", "docs.google.com") to
+            NativeAuthApp("Google Drive", listOf("com.google.android.apps.docs")),
+        listOf("accounts.google.com", "myaccount.google.com") to
+            NativeAuthApp(
+                "Google",
+                listOf("com.google.android.googlequicksearchbox", "com.google.android.gm"),
+            ),
+        listOf("login.microsoftonline.com", "login.live.com", "login.microsoft.com") to
+            NativeAuthApp(
+                "Microsoft",
+                listOf("com.azure.authenticator", "com.microsoft.office.outlook"),
+            ),
+        listOf("notion.so", "notion.com") to
+            NativeAuthApp("Notion", listOf("notion.id")),
+        listOf("slack.com") to
+            NativeAuthApp("Slack", listOf("com.Slack")),
+        listOf("discord.com") to
+            NativeAuthApp("Discord", listOf("com.discord")),
+        listOf("linkedin.com") to
+            NativeAuthApp("LinkedIn", listOf("com.linkedin.android")),
+        listOf("dropbox.com") to
+            NativeAuthApp("Dropbox", listOf("com.dropbox.android")),
+        listOf("zoom.us") to
+            NativeAuthApp("Zoom", listOf("us.zoom.videomeetings")),
+        listOf("figma.com") to
+            NativeAuthApp("Figma", listOf("com.figma.mirror")),
+        listOf("canva.com") to
+            NativeAuthApp("Canva", listOf("com.canva.editor")),
+        listOf("airtable.com") to
+            NativeAuthApp("Airtable", listOf("com.formagrid.airtable")),
+        listOf("asana.com", "app.asana.com") to
+            NativeAuthApp("Asana", listOf("com.asana.app")),
+        listOf("todoist.com") to
+            NativeAuthApp("Todoist", listOf("com.todoist")),
+        listOf("trello.com") to
+            NativeAuthApp("Trello", listOf("com.trello")),
+        listOf("evernote.com") to
+            NativeAuthApp("Evernote", listOf("com.evernote")),
+        listOf("box.com", "account.box.com") to
+            NativeAuthApp("Box", listOf("com.box.android")),
+        listOf("clickup.com", "app.clickup.com") to
+            NativeAuthApp("ClickUp", listOf("co.mangotechnologies.clickup")),
+        listOf("monday.com", "auth.monday.com") to
+            NativeAuthApp("monday.com", listOf("com.monday.monday")),
+        listOf("linear.app") to
+            NativeAuthApp("Linear", listOf("app.linear")),
+        listOf("miro.com") to
+            NativeAuthApp("Miro", listOf("com.realtimeboard")),
+    )
+
+    // Connector entry slugs (agent.meta.ai/connectors/connect/<slug>) mapped
+    // to the same apps, so a known connector can at least be recognised;
+    // the pinned-package resolve check below still decides whether the
+    // entry URL itself can open in that app (usually it cannot, and the
+    // Custom Tab redirect chain handles it, reaching the provider OAuth
+    // page where the native attempt applies on the next hop we see).
+    private val NATIVE_AUTH_APP_SLUGS: List<Pair<List<String>, String>> = listOf(
+        listOf("x", "twitter") to "x.com",
+        listOf("github") to "github.com",
+        listOf("facebook") to "facebook.com",
+        listOf("instagram") to "instagram.com",
+        listOf("spotify") to "accounts.spotify.com",
+        listOf("google-drive", "drive", "google-docs", "docs") to "drive.google.com",
+        listOf("google", "gmail", "google-calendar", "calendar") to "accounts.google.com",
+        listOf("microsoft", "outlook", "onedrive", "teams") to "login.microsoftonline.com",
+        listOf("notion") to "notion.so",
+        listOf("slack") to "slack.com",
+        listOf("discord") to "discord.com",
+        listOf("linkedin") to "linkedin.com",
+        listOf("dropbox") to "dropbox.com",
+        listOf("zoom") to "zoom.us",
+        listOf("figma") to "figma.com",
+        listOf("canva") to "canva.com",
+        listOf("airtable") to "airtable.com",
+        listOf("asana") to "asana.com",
+        listOf("todoist") to "todoist.com",
+        listOf("trello") to "trello.com",
+        listOf("evernote") to "evernote.com",
+        listOf("box") to "box.com",
+        listOf("clickup") to "clickup.com",
+        listOf("monday") to "monday.com",
+        listOf("linear") to "linear.app",
+        listOf("miro") to "miro.com",
+    )
+
+    /** Native app candidate for a connect/OAuth URL, or null. */
+    fun nativeAuthAppFor(uri: Uri?): NativeAuthApp? {
+        if (uri == null || !uri.scheme.equals("https", ignoreCase = true)) return null
+        val host = uri.host?.lowercase() ?: return null
+        for ((hosts, app) in NATIVE_AUTH_APPS_BY_HOST) {
+            if (hosts.any { host == it || host.endsWith(".$it") }) return app
+        }
+        if (isConnectorConnectUrl(uri)) {
+            val slug = uri.pathSegments.lastOrNull()?.lowercase().orEmpty()
+            val mappedHost = NATIVE_AUTH_APP_SLUGS
+                .firstOrNull { (slugs, _) -> slugs.any { slug == it || slug.startsWith("$it-") } }
+                ?.second ?: return null
+            return NATIVE_AUTH_APPS_BY_HOST
+                .firstOrNull { (hosts, _) -> mappedHost in hosts }?.second
+        }
+        return null
+    }
+
+    /**
+     * Try to open [uri] in its provider's installed native app. Returns the
+     * app label when launched, null when no candidate app is installed, the
+     * app does not claim this exact URL as an App Link, or launching fails —
+     * the caller then falls back to the Custom Tab / phone browser.
+     */
+    fun tryOpenNativeAuthApp(context: Context, uri: Uri): String? {
+        val app = nativeAuthAppFor(uri) ?: return null
+        val pm = context.packageManager
+        for (pkg in app.packages) {
+            val installed = runCatching { pm.getPackageInfo(pkg, 0) }.isSuccess
+            if (!installed) continue
+            val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                addCategory(Intent.CATEGORY_BROWSABLE)
+                `package` = pkg
+            }
+            // Only hand the URL to the app when Android resolves this exact
+            // URL into it; otherwise the app would open at its home screen
+            // and the OAuth parameters would be lost.
+            val resolves = runCatching {
+                pm.resolveActivity(intent, 0)?.activityInfo?.packageName == pkg
+            }.getOrDefault(false)
+            if (!resolves) continue
+            val launched = runCatching { context.startActivity(intent) }.isSuccess
+            if (launched) return app.label
+        }
+        return null
+    }
+
+    /**
+     * True when a page URL looks like the connectors/vault/settings surface
+     * a Connect tap comes from. Used to recognise async connect popups
+     * whose user-gesture token already expired.
+     */
+    fun pageHintsConnectFlow(rawUrl: String?): Boolean {
+        val path = rawUrl?.let { runCatching { Uri.parse(it).path }.getOrNull() }
+            ?.lowercase().orEmpty()
+        return path.contains("/connector") || path.contains("/vault") ||
+            path.contains("/settings") || path.contains("/connect")
+    }
+
+    // ---- Pending external-auth return -------------------------------------
+    // Recorded before launching the Custom Tab / system browser so that
+    // returning to the app (onResume, deep-link callback, or even after the
+    // process was killed while the browser was in front) refreshes the
+    // originating account page exactly once and the server-side Connected
+    // status becomes visible. The account session/cookies are untouched.
+
+    data class PendingExternalAuth(
+        val uuid: String,
+        val returnUrl: String,
+        val authHost: String,
+        val launchedAtMs: Long,
+    )
+
+    private const val EXT_AUTH_UUID_KEY = "pending_ext_auth_uuid"
+    private const val EXT_AUTH_RETURN_URL_KEY = "pending_ext_auth_return_url"
+    private const val EXT_AUTH_HOST_KEY = "pending_ext_auth_host"
+    private const val EXT_AUTH_TS_KEY = "pending_ext_auth_ts"
+    private const val EXT_AUTH_TTL_MS = 30 * 60 * 1000L
+
+    fun savePendingExternalAuth(context: Context, pending: PendingExternalAuth) {
+        context.applicationContext
+            .getSharedPreferences(OAUTH_PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(EXT_AUTH_UUID_KEY, pending.uuid)
+            .putString(EXT_AUTH_RETURN_URL_KEY, pending.returnUrl)
+            .putString(EXT_AUTH_HOST_KEY, pending.authHost)
+            .putLong(EXT_AUTH_TS_KEY, pending.launchedAtMs)
+            .apply()
+    }
+
+    fun loadPendingExternalAuth(context: Context): PendingExternalAuth? {
+        val prefs = context.applicationContext
+            .getSharedPreferences(OAUTH_PREFS_NAME, Context.MODE_PRIVATE)
+        val uuid = prefs.getString(EXT_AUTH_UUID_KEY, null)?.trim().orEmpty()
+        val ts = prefs.getLong(EXT_AUTH_TS_KEY, 0L)
+        if (uuid.isEmpty() || ts <= 0L ||
+            System.currentTimeMillis() - ts > EXT_AUTH_TTL_MS
+        ) {
+            if (uuid.isNotEmpty()) clearPendingExternalAuth(context)
+            return null
+        }
+        return PendingExternalAuth(
+            uuid = uuid,
+            returnUrl = prefs.getString(EXT_AUTH_RETURN_URL_KEY, null).orEmpty(),
+            authHost = prefs.getString(EXT_AUTH_HOST_KEY, null).orEmpty(),
+            launchedAtMs = ts,
+        )
+    }
+
+    fun clearPendingExternalAuth(context: Context) {
+        context.applicationContext
+            .getSharedPreferences(OAUTH_PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .remove(EXT_AUTH_UUID_KEY)
+            .remove(EXT_AUTH_RETURN_URL_KEY)
+            .remove(EXT_AUTH_HOST_KEY)
+            .remove(EXT_AUTH_TS_KEY)
+            .apply()
+    }
+
+    /**
+     * Deep-link OAuth callback landed: bring the originating account page
+     * back to the front (instead of the account list, which would clear it
+     * off the stack) and arm its refresh-on-return. Returns false when no
+     * account page is alive, so the caller falls back to the launcher.
+     */
+    fun bringAccountActivityToFrontForOAuthReturn(context: Context): Boolean {
+        val activity = synchronized(lock) { activityRef?.get() } ?: return false
+        if (activity.isFinishing || activity.isDestroyed) return false
+        activity.markExternalAuthReturned()
+        return runCatching {
+            context.startActivity(
+                Intent(context, AccountWebActivity::class.java).apply {
+                    addFlags(
+                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                            Intent.FLAG_ACTIVITY_SINGLE_TOP,
+                    )
+                },
+            )
+            true
+        }.getOrDefault(false)
+    }
+
+    fun emitExternalAuthReturned(spec: AndroidAccountSessionSpec, authHost: String) {
+        val ch = synchronized(lock) {
+            if (!isCurrent(spec.switchSeq, spec.viewInstanceId)) return
+            eventChannel
+        } ?: return
+        val obj = JSObject().apply {
+            put("kind", "externalAuthReturned")
+            put("providerId", spec.providerId)
+            put("uuid", spec.uuid)
+            put("switchSeq", spec.switchSeq)
+            put("viewInstanceId", spec.viewInstanceId)
+            if (authHost.isNotEmpty()) put("authHost", authHost)
+        }
+        runCatching { ch.send(obj) }
+    }
 
     /** Returns the wrapped destination for known link shims, else null. */
     fun unwrapLinkShim(uri: Uri?): Uri? {
@@ -510,6 +874,53 @@ object AccountSessionCoordinator {
             put("viewInstanceId", spec.viewInstanceId)
         }
         ch.send(obj)
+    }
+
+    /** Puzzle-panel toggle -> Rust persists + rebuilds + pushes back. */
+    fun emitExtensionToggleRequested(
+        spec: AndroidAccountSessionSpec,
+        extensionId: String,
+        enabled: Boolean,
+    ) {
+        val ch = synchronized(lock) {
+            if (!isCurrent(spec.switchSeq, spec.viewInstanceId)) return
+            eventChannel
+        } ?: return
+        val obj = JSObject().apply {
+            put("kind", "extensionToggleRequested")
+            put("switchSeq", spec.switchSeq)
+            put("viewInstanceId", spec.viewInstanceId)
+            put("extensionId", extensionId)
+            put("enabled", enabled)
+        }
+        runCatching { ch.send(obj) }
+    }
+
+    /**
+     * Rust pushed a rebuilt extension runtime/panel after a toggle: keep
+     * the stored spec copies in sync (activity recreate must not resurrect
+     * the stale script) and return the live activity to apply it.
+     */
+    fun updateExtensionState(
+        switchSeq: Long,
+        extensionScript: String?,
+        extensionPanelJson: String,
+    ): AccountWebActivity? {
+        synchronized(lock) {
+            val cur = activeSpec ?: return null
+            if (latestSwitchSeq != switchSeq || cur.switchSeq != switchSeq) return null
+            activeSpec = cur.copy(
+                extensionScript = extensionScript,
+                extensionPanelJson = extensionPanelJson,
+            )
+            committedSpec?.takeIf { it.switchSeq == switchSeq }?.let { committed ->
+                committedSpec = committed.copy(
+                    extensionScript = extensionScript,
+                    extensionPanelJson = extensionPanelJson,
+                )
+            }
+            return activityRef?.get()
+        }
     }
 
     fun emitDesktopActionRequested(

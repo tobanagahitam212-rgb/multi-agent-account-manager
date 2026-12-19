@@ -41,11 +41,14 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
+import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.browser.customtabs.CustomTabsClient
+import androidx.browser.customtabs.CustomTabsIntent
 import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
@@ -77,6 +80,7 @@ class AccountWebActivity : AppCompatActivity() {
 
     private lateinit var headerTitleView: TextView
     private lateinit var backBtn: Button
+    private lateinit var extensionsBtn: Button
     private lateinit var refreshBtn: Button
     private lateinit var closePopupBtn: Button
     private lateinit var mainWebContainer: FrameLayout
@@ -106,6 +110,19 @@ class AccountWebActivity : AppCompatActivity() {
     // no gesture and are allowed for auth URLs, but a gesture-less popup to
     // a plain external site is dropped instead of auto-opening the browser.
     private var popupUserGesture: Boolean = false
+    // External connect/OAuth handed to the phone browser / Custom Tab.
+    // While set, returning to this activity (onResume after onPause, or a
+    // deep-link callback) refreshes the originating account page once so
+    // the server-side Connected status is read back. Persisted via
+    // AccountSessionCoordinator so process death in the browser still
+    // refreshes on the next open of the same account.
+    private var pendingExternalAuth: AccountSessionCoordinator.PendingExternalAuth? = null
+    private var externalAuthLeftApp: Boolean = false
+    // Last user-gesture navigation in the main frame, to recognise a
+    // server redirect chain that leaves for an OAuth host right after a
+    // Connect tap whose first leg was not itself recognisable.
+    private var lastMainGestureAtMs: Long = 0L
+    private var lastMainGestureOnAllowedHost: Boolean = false
     private var mainInputEnabled: Boolean = false
     private var popupInputEnabled: Boolean = false
     private var closingFromManager: Boolean = false
@@ -124,6 +141,55 @@ class AccountWebActivity : AppCompatActivity() {
     private val activeBlobSessions = HashMap<String, BlobTransferSession>()
     private val blobBridge = AndroidBlobDownloadBridge()
     private val desktopBridge = AndroidDesktopBridge()
+    // Puzzle panel (extension list + popup/options) for the account
+    // toolbar. Data comes from Rust in the session spec (same storage as
+    // the manager UI); toggles round-trip through Rust, which rebuilds
+    // the content-script runtime and pushes it back via applyExtensionUpdate.
+    private val extensionPanel: ExtensionPanelController by lazy {
+        ExtensionPanelController(this, object : ExtensionPanelController.Host {
+            override fun currentSpec(): AndroidAccountSessionSpec? = this@AccountWebActivity.currentSpec
+
+            override fun accountTabInfoJson(): String {
+                val main = mainWebView
+                return JSONObject().apply {
+                    put("id", 1)
+                    put("windowId", 1)
+                    put("index", 0)
+                    put("active", true)
+                    put("highlighted", true)
+                    put("currentWindow", true)
+                    put("url", main?.url ?: currentSpec?.entryUrl ?: "")
+                    put("title", main?.title ?: headerTitleView.text?.toString() ?: "")
+                    put("status", "complete")
+                    put("incognito", false)
+                }.toString()
+            }
+
+            override fun evalInAccountPage(script: String, callback: (String?) -> Unit) {
+                uiHandler.post {
+                    val main = mainWebView
+                    if (main == null) {
+                        callback(null)
+                    } else {
+                        main.evaluateJavascript(script) { result -> callback(result) }
+                    }
+                }
+            }
+
+            override fun openExternalUrl(url: String) {
+                openExternalBrowser(Uri.parse(url))
+            }
+
+            override fun onExtensionToggle(ext: PanelExtension, enabled: Boolean) {
+                handleExtensionToggle(ext, enabled)
+            }
+        })
+    }
+    // Current content-script runtime for the main account page. Kept
+    // separate from the immutable spec (whose identity other callbacks
+    // compare against) so a panel toggle can replace it in place.
+    private var currentExtensionScript: String? = null
+    private var extensionToggleTimeout: Runnable? = null
     private var downloadBannerHideRunnable: Runnable? = null
     private var lastDownloadedUri: Uri? = null
     private var lastDownloadedMime: String = "*/*"
@@ -1226,9 +1292,17 @@ class AccountWebActivity : AppCompatActivity() {
         mainWebView?.onResume()
         popupWebView?.onResume()
         if (mainInputEnabled) spec?.let(::startIdentityProbeLoop)
+        // Returned from the phone browser / Custom Tab (or reopened the
+        // account after the process died there): refresh connector status.
+        checkExternalAuthReturn()
     }
 
     override fun onPause() {
+        if (pendingExternalAuth != null) {
+            // Actually leaving for the browser; the next onResume is the
+            // return, not the launch itself.
+            externalAuthLeftApp = true
+        }
         snapshotLegacyVaultIfNeeded(currentSpec, mainWebView?.url)
         stopIdentityProbeLoop()
         mainWebView?.onPause()
@@ -1291,6 +1365,8 @@ class AccountWebActivity : AppCompatActivity() {
         backBtn = Button(this).apply {
             textSize = 13f
             isAllCaps = false
+            minHeight = dp(44)
+            minimumHeight = dp(44)
             setOnClickListener {
                 if (popupWebView != null) {
                     destroyPopupWebView()
@@ -1313,9 +1389,38 @@ class AccountWebActivity : AppCompatActivity() {
             )
         }
 
+        extensionsBtn = Button(this).apply {
+            // Source-style stroke puzzle icon (same glyph as the manager
+            // UI), not an emoji; the active count rides as button text.
+            text = ""
+            textSize = 13f
+            isAllCaps = false
+            minWidth = dp(44)
+            minimumWidth = dp(44)
+            minHeight = dp(44)
+            minimumHeight = dp(44)
+            gravity = Gravity.CENTER
+            compoundDrawablePadding = dp(4)
+            setCompoundDrawablesWithIntrinsicBounds(
+                ContextCompat.getDrawable(
+                    this@AccountWebActivity,
+                    com.hendra.musemultiapp.session.R.drawable.ic_puzzle,
+                ),
+                null, null, null,
+            )
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            contentDescription = AccountSessionLanguage.textIdEn(
+                "Ekstensi browser",
+                "Browser extensions",
+            )
+            setOnClickListener { extensionPanel.showPanel() }
+        }
+
         refreshBtn = Button(this).apply {
             textSize = 13f
             isAllCaps = false
+            minHeight = dp(44)
+            minimumHeight = dp(44)
             setOnClickListener {
                 val target = popupWebView ?: mainWebView
                 if (target != null) {
@@ -1330,6 +1435,7 @@ class AccountWebActivity : AppCompatActivity() {
 
         topBar.addView(backBtn)
         topBar.addView(headerTitleView)
+        topBar.addView(extensionsBtn)
         topBar.addView(refreshBtn)
 
         val contentFrame = FrameLayout(this).apply {
@@ -1474,8 +1580,10 @@ class AccountWebActivity : AppCompatActivity() {
             text = "✕"
             textSize = 12f
             isAllCaps = false
-            minWidth = 0
-            minimumWidth = 0
+            minWidth = dp(44)
+            minimumWidth = dp(44)
+            minHeight = dp(44)
+            minimumHeight = dp(44)
             setPadding(dp(6), dp(4), dp(6), dp(4))
             setOnClickListener { hideDownloadBanner() }
         }
@@ -1574,6 +1682,9 @@ class AccountWebActivity : AppCompatActivity() {
         if (!spec.proxyUrl.isNullOrBlank()) RecentAccountPages.discardAll()
 
         currentSpec = spec
+        currentExtensionScript = spec.extensionScript
+        extensionPanel.updateData(spec.extensionPanelJson)
+        updateExtensionsButton()
         activeSessionGeneration.incrementAndGet()
         mainInputEnabled = false
         backBtn.text = AccountSessionLanguage.text("← 账号", "← Accounts")
@@ -1708,7 +1819,7 @@ class AccountWebActivity : AppCompatActivity() {
                     // support this is a no-op re-check (the runtime guard
                     // dedupes by content hash + URL); without it, this is
                     // what makes content scripts run at all.
-                    spec.extensionScript?.takeIf { it.isNotBlank() }?.let { extJs ->
+                    currentExtensionScript?.takeIf { it.isNotBlank() }?.let { extJs ->
                         view.evaluateJavascript(extJs, null)
                     }
                     val runnable = identityProbeRunnable
@@ -2375,6 +2486,9 @@ class AccountWebActivity : AppCompatActivity() {
         hideFullscreenCustomView()
         capturedIdentityHint = null
         mainInputEnabled = false
+        extensionPanel.dismissAll()
+        extensionToggleTimeout?.let { uiHandler.removeCallbacks(it) }
+        extensionToggleTimeout = null
         destroyPopupWebView()
         mainWebContainer.removeAllViews()
         if (view == null) return
@@ -2389,6 +2503,104 @@ class AccountWebActivity : AppCompatActivity() {
             RecentAccountPages.park(view, spec)
         } else {
             view.destroy()
+        }
+    }
+
+    /** Replace the document-start extension runtime handler for a WebView. */
+    private fun installExtensionScriptHandler(wv: WebView, script: String?) {
+        synchronized(extensionScriptHandlers) {
+            extensionScriptHandlers.remove(wv)?.let { handler ->
+                runCatching { handler.remove() }
+            }
+            val extScript = script?.takeIf { it.isNotBlank() }
+            if (extScript != null &&
+                WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
+            ) {
+                runCatching {
+                    extensionScriptHandlers[wv] =
+                        WebViewCompat.addDocumentStartJavaScript(wv, extScript, setOf("*"))
+                }
+            }
+        }
+    }
+
+    private fun updateExtensionsButton() {
+        if (!::extensionsBtn.isInitialized) return
+        val active = extensionPanel.enabledCount()
+        extensionsBtn.text = if (active > 0) "$active" else ""
+        extensionsBtn.contentDescription = AccountSessionLanguage.textIdEn(
+            "Ekstensi browser, $active aktif",
+            "Browser extensions, $active active",
+        )
+    }
+
+    /**
+     * Puzzle-panel toggle: write the enabled flag into the same meta.json
+     * the manager UI uses (so it survives even if the Rust round-trip is
+     * lost), then ask Rust to rebuild the runtime and push it back.
+     * applyExtensionUpdate re-registers the document-start script and
+     * reloads the account page, so enabling injects the content script
+     * and disabling actually removes its JS/CSS from the page.
+     */
+    private fun handleExtensionToggle(ext: PanelExtension, enabled: Boolean) {
+        val spec = currentSpec ?: return
+        updateExtensionsButton()
+        val root = spec.extensionsRoot
+        if (!root.isNullOrEmpty()) {
+            try {
+                val metaFile = java.io.File(
+                    java.io.File(root, ext.id),
+                    "meta.json",
+                )
+                if (metaFile.isFile) {
+                    val meta = JSONObject(metaFile.readText(Charsets.UTF_8))
+                    meta.put("enabled", enabled)
+                    metaFile.writeText(meta.toString(2), Charsets.UTF_8)
+                }
+            } catch (_: Exception) {
+                // Rust writes the same flag when it handles the event.
+            }
+        }
+        AccountSessionCoordinator.emitExtensionToggleRequested(spec, ext.id, enabled)
+        extensionToggleTimeout?.let { uiHandler.removeCallbacks(it) }
+        val timeout = Runnable {
+            extensionToggleTimeout = null
+            Toast.makeText(
+                this,
+                AccountSessionLanguage.textIdEn(
+                    "Pengaturan ekstensi tersimpan; tutup dan buka lagi akun agar berlaku di halaman ini.",
+                    "Extension setting saved; close and reopen this account for it to apply on this page.",
+                ),
+                Toast.LENGTH_LONG,
+            ).show()
+        }
+        extensionToggleTimeout = timeout
+        uiHandler.postDelayed(timeout, 6000L)
+    }
+
+    /**
+     * Rust pushed the rebuilt runtime + panel list after a toggle.
+     * Called from the plugin's updateExtensions command on the UI thread.
+     */
+    fun applyExtensionUpdate(extensionScript: String?, extensionPanelJson: String) {
+        if (isFinishing || isDestroyed) return
+        extensionToggleTimeout?.let { uiHandler.removeCallbacks(it) }
+        extensionToggleTimeout = null
+        currentExtensionScript = extensionScript
+        extensionPanel.updateData(extensionPanelJson)
+        updateExtensionsButton()
+        val main = mainWebView ?: return
+        installExtensionScriptHandler(main, extensionScript)
+        Toast.makeText(
+            this,
+            AccountSessionLanguage.textIdEn(
+                "Ekstensi diperbarui, halaman akun dimuat ulang",
+                "Extensions updated, account page reloading",
+            ),
+            Toast.LENGTH_SHORT,
+        ).show()
+        if (!main.url.isNullOrBlank()) {
+            main.reload()
         }
     }
 
@@ -2478,20 +2690,10 @@ class AccountWebActivity : AppCompatActivity() {
         // Re-registered on every bind (cached/parked views included) after
         // removing the previous handler. Origin rules "*" because match
         // patterns are enforced inside the runtime itself.
-        synchronized(extensionScriptHandlers) {
-            extensionScriptHandlers.remove(wv)?.let { handler ->
-                runCatching { handler.remove() }
-            }
-            val extScript = spec.extensionScript?.takeIf { it.isNotBlank() }
-            if (extScript != null &&
-                WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
-            ) {
-                runCatching {
-                    extensionScriptHandlers[wv] =
-                        WebViewCompat.addDocumentStartJavaScript(wv, extScript, setOf("*"))
-                }
-            }
-        }
+        installExtensionScriptHandler(
+            wv,
+            if (isPopup) spec.extensionScript else currentExtensionScript ?: spec.extensionScript,
+        )
         wv.addJavascriptInterface(blobBridge, ANDROID_DOWNLOAD_BRIDGE_NAME)
         if (!isPopup) {
             wv.addJavascriptInterface(desktopBridge, "__diehaoDesktop")
@@ -2559,8 +2761,8 @@ class AccountWebActivity : AppCompatActivity() {
             if (raw == "true") {
                 showDownloadStatus(
                     AccountSessionLanguage.text(
-                        "Google menolak login di WebView aplikasi. Tutup popup ini, lalu hubungkan lewat browser sistem / impor cookie di Pengaturan Akun.",
-                        "Google refused sign-in inside the app WebView. Close this popup and connect via the system browser / cookie import in Account Settings.",
+                        "Google menolak login di WebView aplikasi. Tutup popup ini, lalu ketuk tombol Connect lagi — halaman connect akan terbuka di browser HP.",
+                        "Google refused sign-in inside the app WebView. Close this popup and tap Connect again — the connect page will open in your phone browser.",
                     ),
                     canOpen = false, showDir = false, isError = true, autoHide = false,
                 )
@@ -2589,15 +2791,267 @@ class AccountWebActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * Whether this navigation is a user-triggered connect/OAuth flow that
+     * belongs in the phone browser (where the saved Google/GitHub accounts
+     * are), not in the account WebView.
+     *
+     * - The connector-connect entry URL always qualifies, even without a
+     *   gesture: connect buttons commonly fetch it async, then window.open.
+     * - A strong OAuth URL qualifies on a real user gesture (tap in the
+     *   main frame, or a gesture popup), from a connectors/vault/settings
+     *   page (async connect, gesture token expired), or as a redirect hop
+     *   immediately after a Connect tap on an allowed host.
+     * - A gesture-less OAuth popup from anywhere else stays in-app: it may
+     *   rely on window.opener/postMessage and this profile's cookie jar,
+     *   and auto-opening the browser for popunders would be unsafe.
+     */
+    private fun isUserTriggeredExternalAuth(
+        view: WebView,
+        spec: AndroidAccountSessionSpec,
+        uri: Uri,
+        request: WebResourceRequest?,
+        isPopup: Boolean,
+    ): Boolean {
+        if (!AccountSessionCoordinator.isExternalAuthUrl(uri)) return false
+        if (AccountSessionCoordinator.isConnectorConnectUrl(uri)) return true
+        // Primary sign-in to the provider itself must stay in-app: its
+        // session cookie has to land in this account's WebView profile,
+        // unlike a connector connection which is stored server-side.
+        val originPath = (if (isPopup) mainWebView?.url else view.url)
+            ?.let { runCatching { Uri.parse(it).path }.getOrNull() }
+            ?.lowercase().orEmpty()
+        val originIsProviderLogin = originPath.contains("/login") ||
+            originPath.contains("/signin") || originPath.contains("/sign-in") ||
+            originPath.contains("/auth/")
+        if (originIsProviderLogin &&
+            !AccountSessionCoordinator.pageHintsConnectFlow(
+                if (isPopup) mainWebView?.url else view.url,
+            )
+        ) {
+            return false
+        }
+        if (request != null && request.hasGesture() && !request.isRedirect) {
+            return true
+        }
+        if (isPopup && popupUserGesture) return true
+        val originPage = if (isPopup) mainWebView?.url else view.url
+        if (AccountSessionCoordinator.pageHintsConnectFlow(originPage)) {
+            return true
+        }
+        if (!isPopup && request != null && request.isRedirect &&
+            lastMainGestureOnAllowedHost &&
+            System.currentTimeMillis() - lastMainGestureAtMs in 1..15_000L
+        ) {
+            return true
+        }
+        return false
+    }
+
+    /**
+     * Open a connect/OAuth URL in a Custom Tab (system browser, with the
+     * phone's saved accounts) and arm refresh-on-return for this account.
+     * Falls back to a plain ACTION_VIEW browser intent. Returns false when
+     * no browser could take it, so the caller lets the WebView load the
+     * flow in-app instead of swallowing it. The account session, cookies
+     * and page are left exactly as they are.
+     */
+    private fun openExternalAuthTab(
+        spec: AndroidAccountSessionSpec,
+        uri: Uri,
+        isPopup: Boolean,
+    ): Boolean {
+        val mainUrl = mainWebView?.url
+        val returnUrl = if (!mainUrl.isNullOrBlank() &&
+            AccountSessionCoordinator.hostMatchesAllowed(
+                Uri.parse(mainUrl),
+                spec.allowedHosts,
+            )
+        ) {
+            mainUrl
+        } else {
+            spec.entryUrl
+        }
+        val pending = AccountSessionCoordinator.PendingExternalAuth(
+            uuid = spec.uuid,
+            returnUrl = returnUrl,
+            authHost = uri.host.orEmpty(),
+            launchedAtMs = System.currentTimeMillis(),
+        )
+        pendingExternalAuth = pending
+        externalAuthLeftApp = false
+        AccountSessionCoordinator.savePendingExternalAuth(applicationContext, pending)
+
+        // Native app first: if the provider's official app is installed
+        // and claims this exact OAuth URL as an App Link (e.g. X for
+        // x.com/i/oauth2/authorize), authorize there where the account
+        // already lives. Refresh-on-return below is armed either way, so
+        // coming back re-reads the server-side Connected status. When no
+        // app claims the URL, fall through to the Custom Tab / browser.
+        val nativeAppLabel = AccountSessionCoordinator.tryOpenNativeAuthApp(this, uri)
+        if (nativeAppLabel != null) {
+            showDownloadStatus(
+                AccountSessionLanguage.text(
+                    "Dibuka di aplikasi $nativeAppLabel — selesaikan otorisasi di sana, lalu kembali ke aplikasi; status konektor diperbarui otomatis",
+                    "Opened in the $nativeAppLabel app — finish authorizing there, then return; connector status refreshes automatically",
+                ),
+                canOpen = false, showDir = false, isError = false, autoHide = true,
+            )
+            return true
+        }
+        val customTabPkg = runCatching {
+            CustomTabsClient.getPackageName(this, null)
+        }.getOrNull()
+        var launched = false
+        if (!customTabPkg.isNullOrBlank()) {
+            launched = runCatching {
+                val tab = CustomTabsIntent.Builder()
+                    .setShowTitle(true)
+                    .setShareState(CustomTabsIntent.SHARE_STATE_OFF)
+                    .setInstantAppsEnabled(false)
+                    .build()
+                tab.intent.`package` = customTabPkg
+                tab.launchUrl(this, uri)
+            }.isSuccess
+        }
+        if (!launched) {
+            launched = runCatching {
+                startActivity(
+                    Intent(Intent.ACTION_VIEW, uri).apply {
+                        addCategory(Intent.CATEGORY_BROWSABLE)
+                    },
+                )
+            }.isSuccess
+        }
+        if (!launched) {
+            pendingExternalAuth = null
+            AccountSessionCoordinator.clearPendingExternalAuth(applicationContext)
+            showDownloadStatus(
+                AccountSessionLanguage.text(
+                    "Tidak ada browser HP untuk membuka halaman connect, dilanjutkan di aplikasi",
+                    "No phone browser available for the connect page, continuing in-app",
+                ),
+                canOpen = false, showDir = false, isError = true, autoHide = true,
+            )
+            return false
+        }
+        // Deliberately keep the (hidden) popup alive while the browser is
+        // in front: destroying it now makes window.opener see
+        // popup.closed == true and treat the connect as cancelled. It is
+        // destroyed on return in checkExternalAuthReturn, which is also
+        // the opener's cue to re-check connector status.
+        showDownloadStatus(
+            AccountSessionLanguage.text(
+                "Dibuka di browser HP — pilih akun, selesaikan connect, lalu kembali ke aplikasi",
+                "Opened in your phone browser — pick the account, finish connecting, then return to the app",
+            ),
+            canOpen = false, showDir = false, isError = false, autoHide = true,
+        )
+        return true
+    }
+
+    /** Deep-link callback: the next onResume is a return from auth. */
+    fun markExternalAuthReturned() {
+        if (pendingExternalAuth == null) {
+            val spec = currentSpec ?: return
+            val restored =
+                AccountSessionCoordinator.loadPendingExternalAuth(applicationContext)
+            pendingExternalAuth = if (restored != null && restored.uuid == spec.uuid) {
+                restored
+            } else {
+                AccountSessionCoordinator.PendingExternalAuth(
+                    uuid = spec.uuid,
+                    returnUrl = mainWebView?.url?.takeIf { it.isNotBlank() }
+                        ?: spec.entryUrl,
+                    authHost = "",
+                    launchedAtMs = System.currentTimeMillis() - 2_000L,
+                )
+            }
+        }
+        externalAuthLeftApp = true
+        if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            checkExternalAuthReturn()
+        }
+    }
+
+    /**
+     * Refresh-on-return, exactly once per external auth launch.
+     *
+     * The provider callback (https://agent.meta.ai/... or muse.ai) cannot
+     * deep-link back into this app, and the system browser's cookies never
+     * enter the WebView — nor need to: the connection is stored server-side
+     * against the Muse account. So on return we nudge the opener page
+     * (focus/visibility/online, for status pollers) and reload the
+     * originating account page once, which re-reads Connected status with
+     * this account's own session. If the main frame was left stranded on
+     * an auth host, it is sent back to the recorded return URL instead.
+     */
+    private fun checkExternalAuthReturn() {
+        val spec = currentSpec ?: return
+        val pending = pendingExternalAuth
+            ?: AccountSessionCoordinator.loadPendingExternalAuth(applicationContext)
+                ?.also { pendingExternalAuth = it }
+            ?: return
+        if (pending.uuid != spec.uuid) {
+            // Another account's pending return; leave it for that account
+            // (it expires via TTL) and never refresh the wrong session.
+            if (pendingExternalAuth?.uuid != spec.uuid) pendingExternalAuth = null
+            return
+        }
+        val ageMs = System.currentTimeMillis() - pending.launchedAtMs
+        if (!externalAuthLeftApp && ageMs < 5_000L) {
+            // Just launched (or a stale record from this same open): we
+            // have not been to the browser and back yet.
+            return
+        }
+        pendingExternalAuth = null
+        externalAuthLeftApp = false
+        AccountSessionCoordinator.clearPendingExternalAuth(applicationContext)
+        if (popupWebView != null) destroyPopupWebView()
+        AccountSessionCoordinator.emitExternalAuthReturned(spec, pending.authHost)
+        showDownloadStatus(
+            AccountSessionLanguage.text(
+                "Kembali — memperbarui status konektor akun ini…",
+                "Back — refreshing this account's connector status…",
+            ),
+            canOpen = false, showDir = false, isError = false, autoHide = true,
+        )
+        val main = mainWebView ?: return
+        main.evaluateJavascript(
+            "try{window.dispatchEvent(new Event('focus'));" +
+                "document.dispatchEvent(new Event('visibilitychange'));" +
+                "window.dispatchEvent(new Event('online'));}catch(_){}",
+            null,
+        )
+        uiHandler.postDelayed({
+            if (isFinishing || isDestroyed || currentSpec !== spec) return@postDelayed
+            val view = mainWebView ?: return@postDelayed
+            val current = view.url
+            when {
+                current.isNullOrBlank() || current == "about:blank" ->
+                    view.loadUrl(pending.returnUrl.ifBlank { spec.entryUrl })
+                AccountSessionCoordinator.hostMatchesAllowed(
+                    Uri.parse(current),
+                    spec.allowedHosts,
+                ) -> view.reload()
+                else -> view.loadUrl(pending.returnUrl.ifBlank { spec.entryUrl })
+            }
+        }, 600L)
+    }
+
     // Non-http(s) main-frame navigations: OAuth deep-link callbacks return to
     // the app, mailto/tel/etc. go to their handler app, intent:// is parsed
     // with its component stripped. Everything else is swallowed.
     private fun handleExternalScheme(uri: Uri, isPopup: Boolean): Boolean {
         val scheme = uri.scheme?.lowercase().orEmpty()
         when (scheme) {
-            "cue", "cuedev", "hark-desktop" -> {
+            "cue", "cuedev", "hark-desktop", "musemultiapp" -> {
                 AccountSessionCoordinator.emitOAuthCallback(applicationContext, uri.toString())
                 if (isPopup) destroyPopupWebView()
+                // Only refresh when this callback completes an external
+                // browser flow we launched; an in-WebView login callback
+                // is handled by the page/JS event as before.
+                if (pendingExternalAuth != null) markExternalAuthReturned()
             }
             "mailto", "tel", "sms", "smsto", "geo", "market" -> {
                 runCatching {
@@ -2665,6 +3119,16 @@ class AccountWebActivity : AppCompatActivity() {
                 when {
                     scheme != "http" && scheme != "https" ->
                         handleExternalScheme(uri, isPopup = false)
+                    // Extra window for a connect/OAuth flow (e.g. Connect
+                    // tapped again, or a child window from the popup):
+                    // same phone-browser routing as the first popup.
+                    (AccountSessionCoordinator.isConnectorConnectUrl(uri) ||
+                        (AccountSessionCoordinator.isStrongOAuthUrl(uri) &&
+                            (popupUserGesture ||
+                                AccountSessionCoordinator.pageHintsConnectFlow(
+                                    mainWebView?.url,
+                                )))) &&
+                        openExternalAuthTab(spec, uri, isPopup = true) -> Unit
                     AccountSessionCoordinator.isAccountNavigable(uri, spec.allowedHosts) ||
                         AccountSessionCoordinator.isOAuthFlowUrl(uri) -> {
                         val popup = popupWebView
@@ -2699,13 +3163,18 @@ class AccountWebActivity : AppCompatActivity() {
     /**
      * Navigation policy for the account WebView (main frame and auth popup).
      *
-     * - Provider hosts, known OAuth hosts (accounts.google.com,
-     *   github.com/login/oauth, login.microsoftonline.com, ...) and
-     *   OAuth-looking URLs load in-app, inside this account's profile, so a
-     *   connector Connect flow can redirect out and back to the provider
-     *   callback with the right cookies.
-     * - Once a popup is in an auth flow, its whole https redirect chain
-     *   stays in-app (unknown intermediate IdP hosts included).
+     * - User-triggered connect/OAuth (connector-connect URL, strong OAuth
+     *   URL on a gesture / from a connectors-vault page / redirect hop
+     *   right after a Connect tap) opens in the phone browser / Custom
+     *   Tab, where the user's saved accounts are. The connection is
+     *   recorded server-side per Muse account; on return the account page
+     *   is refreshed once (see checkExternalAuthReturn).
+     * - Provider hosts load in-app. Known OAuth hosts and OAuth-looking
+     *   URLs also still load in-app when they are NOT user-triggered
+     *   (gesture-less popup), preserving opener/postMessage and this
+     *   profile's cookie jar for flows that depend on them.
+     * - Once a popup is in an in-app auth flow, its whole https redirect
+     *   chain stays in-app (unknown intermediate IdP hosts included).
      * - A plain external link (chat link click, target=_blank, window.open)
      *   opens in the system browser; the chat page stays put.
      * - Server redirects and JS-driven navigations in the main frame are
@@ -2748,9 +3217,20 @@ class AccountWebActivity : AppCompatActivity() {
             return handleExternalScheme(uri, isPopup)
         }
 
+        if (!isPopup && request.hasGesture() && !request.isRedirect) {
+            lastMainGestureAtMs = System.currentTimeMillis()
+            lastMainGestureOnAllowedHost =
+                AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts)
+        }
+
         // Judge link-shim URLs by their wrapped destination.
         val unwrapped = AccountSessionCoordinator.unwrapLinkShim(uri)
         if (unwrapped != null) {
+            if (isUserTriggeredExternalAuth(view, spec, unwrapped, request, isPopup) &&
+                openExternalAuthTab(spec, unwrapped, isPopup)
+            ) {
+                return true
+            }
             return if (AccountSessionCoordinator.isAccountNavigable(unwrapped, spec.allowedHosts) ||
                 AccountSessionCoordinator.isOAuthFlowUrl(unwrapped)
             ) {
@@ -2782,6 +3262,19 @@ class AccountWebActivity : AppCompatActivity() {
                 mimeType = null,
                 isPopup = isPopup,
             )
+            return true
+        }
+
+        // User-triggered connect/OAuth goes to the phone browser / Custom
+        // Tab, where the saved Google/GitHub accounts are — not the
+        // WebView (no saved accounts there, and Google may refuse WebView
+        // OAuth outright). This check must precede the in-app navigable
+        // check: the connector-connect URL is on an allowed meta.ai host
+        // and OAuth hosts are navigable for the gesture-less fallback.
+        // If no browser can take it, fall through and load in-app.
+        if (isUserTriggeredExternalAuth(view, spec, uri, request, isPopup) &&
+            openExternalAuthTab(spec, uri, isPopup)
+        ) {
             return true
         }
 

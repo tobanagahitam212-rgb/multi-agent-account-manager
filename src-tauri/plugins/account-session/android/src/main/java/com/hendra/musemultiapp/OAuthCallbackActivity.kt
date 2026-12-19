@@ -4,6 +4,13 @@ import android.app.Activity
 import android.content.Intent
 import android.os.Bundle
 
+/**
+ * Deep-link landing for OAuth callbacks that use a custom scheme
+ * (cue://, cuedev://, hark-desktop://, musemultiapp://). Most connector
+ * callbacks land on an https provider URL (agent.meta.ai / muse.ai)
+ * that cannot deep-link into this app; those complete server-side and
+ * are picked up by AccountWebActivity's refresh-on-return instead.
+ */
 class OAuthCallbackActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -21,13 +28,21 @@ class OAuthCallbackActivity : Activity() {
             if (callbackUrl.isNotEmpty()) {
                 AccountSessionCoordinator.emitOAuthCallback(applicationContext, callbackUrl)
             }
-            packageManager.getLaunchIntentForPackage(packageName)?.apply {
-                addFlags(
-                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
-                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                        Intent.FLAG_ACTIVITY_NEW_TASK,
-                )
-                startActivity(this)
+            // Prefer returning to the originating account page (arming its
+            // connector-status refresh) over the account list, whose
+            // CLEAR_TOP launch would pop the account page off the stack
+            // and lose the session view the user was connecting from.
+            val returnedToAccount =
+                AccountSessionCoordinator.bringAccountActivityToFrontForOAuthReturn(this)
+            if (!returnedToAccount) {
+                packageManager.getLaunchIntentForPackage(packageName)?.apply {
+                    addFlags(
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                            Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                            Intent.FLAG_ACTIVITY_NEW_TASK,
+                    )
+                    startActivity(this)
+                }
             }
         }
         finish()

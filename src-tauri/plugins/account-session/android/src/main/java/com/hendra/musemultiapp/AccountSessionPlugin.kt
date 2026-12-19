@@ -46,29 +46,45 @@ import kotlin.concurrent.thread
 internal object AccountSessionLanguage {
     private const val PREFS_NAME = "maam_ui_prefs"
     private const val PREF_ENGLISH_KEY = "ui_english"
+    private const val PREF_LANGUAGE_KEY = "ui_language"
+
+    // Legacy boolean: true for both Indonesian and English so older native
+    // strings (text(zh, en)) never fall back to Mandarin. The real id/en
+    // choice lives in [language]; new UI must use [textIdEn].
+    @Volatile
+    var english = true
 
     @Volatile
-    var english = Locale.getDefault().language != "zh"
+    var language: String = "id"
 
     fun init(context: Context) {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        english = if (prefs.contains(PREF_ENGLISH_KEY)) {
-            prefs.getBoolean(PREF_ENGLISH_KEY, english)
-        } else {
-            Locale.getDefault().language != "zh"
-        }
+        // App languages are Indonesian/English only; never fall back to
+        // the legacy Mandarin strings, even with a stale preference.
+        english = true
+        language = prefs.getString(PREF_LANGUAGE_KEY, null)
+            ?.takeIf { it == "id" || it == "en" }
+            ?: if (Locale.getDefault().language == "en") "en" else "id"
     }
 
-    fun setEnglish(context: Context, value: Boolean) {
+    fun setEnglish(context: Context, value: Boolean, lang: String? = null) {
         english = value
+        if (lang == "id" || lang == "en") {
+            language = lang
+        }
         context.applicationContext
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(PREF_ENGLISH_KEY, value)
+            .putString(PREF_LANGUAGE_KEY, language)
             .apply()
     }
 
     fun text(chinese: String, english: String): String = if (this.english) english else chinese
+
+    /** Indonesian/English strings for new native UI (no Mandarin). */
+    fun textIdEn(indonesian: String, english: String): String =
+        if (language == "en") english else indonesian
 
     fun localizeTitle(raw: String): String {
         if (!this.english) return raw
@@ -82,6 +98,7 @@ internal object AccountSessionLanguage {
 @InvokeArg
 class UiLanguageArgs {
     var english: Boolean = false
+    var language: String? = null
 }
 
 @InvokeArg
@@ -106,6 +123,15 @@ class OpenSessionArgs {
     var isColdStart: Boolean = false
     var desktopBridgeScript: String? = null
     var extensionScript: String? = null
+    var extensionPanelJson: String? = null
+    var extensionsRoot: String? = null
+}
+
+@InvokeArg
+class UpdateExtensionsArgs {
+    var switchSeq: Long = 0L
+    var extensionScript: String? = null
+    var extensionPanelJson: String = "[]"
 }
 
 @InvokeArg
@@ -314,8 +340,22 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
 
     @Command
     fun setUiLanguage(invoke: Invoke) {
-        AccountSessionLanguage.setEnglish(activity, invoke.parseArgs(UiLanguageArgs::class.java).english)
+        val args = invoke.parseArgs(UiLanguageArgs::class.java)
+        AccountSessionLanguage.setEnglish(activity, args.english, args.language)
         invoke.resolve(JSObject())
+    }
+
+    @Command
+    fun updateExtensions(invoke: Invoke) {
+        val args = invoke.parseArgs(UpdateExtensionsArgs::class.java)
+        activity.runOnUiThread {
+            AccountSessionCoordinator.updateExtensionState(
+                args.switchSeq,
+                args.extensionScript,
+                args.extensionPanelJson,
+            )?.applyExtensionUpdate(args.extensionScript, args.extensionPanelJson)
+            invoke.resolve(JSObject())
+        }
     }
 
     @Command
@@ -390,6 +430,8 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                         isColdStart = args.isColdStart,
                         desktopBridgeScript = args.desktopBridgeScript,
                         extensionScript = args.extensionScript,
+                        extensionPanelJson = args.extensionPanelJson,
+                        extensionsRoot = args.extensionsRoot,
                     )
 
                     val existing = AccountSessionCoordinator.beginSession(spec)
@@ -737,6 +779,12 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                 val scheme = uri.scheme?.lowercase() ?: ""
                 if (scheme != "http" && scheme != "https") {
                     invoke.reject(AccountSessionLanguage.text("仅允许打开 http/https 授权链接", "Only http/https authorization URLs are allowed"))
+                    return@runOnUiThread
+                }
+                // Native provider app first when installed and it claims
+                // this exact OAuth URL; otherwise Custom Tab below.
+                if (AccountSessionCoordinator.tryOpenNativeAuthApp(activity, uri) != null) {
+                    invoke.resolve(JSObject())
                     return@runOnUiThread
                 }
                 val customTabPkg = runCatching {
