@@ -270,27 +270,28 @@ jobs:
       - name: Set localized Android launcher name
         run: |
           python3 - <<'PY'
-          import pathlib, re
+          import pathlib, re, sys
           res_dir = pathlib.Path("src-tauri/gen/android/app/src/main/res")
-          en_strings = res_dir / "values" / "strings.xml"
-          txt = en_strings.read_text(encoding="utf-8")
-          for key in ("app_name", "main_activity_title"):
-              txt = re.sub(
-                  rf'(<string name="{key}">)[^<]*(</string>)',
-                  r'\1Muse Multi App\2',
-                  txt,
-              )
-          en_strings.write_text(txt, encoding="utf-8")
+          # Every locale variant (values, values-zh, ...) gets the same launcher name;
+          # a leftover Diehao/叠号 in any strings.xml fails the build instead of shipping.
+          for strings in sorted(res_dir.glob("values*/strings.xml")):
+              txt = strings.read_text(encoding="utf-8")
+              for key in ("app_name", "main_activity_title"):
+                  txt = re.sub(rf'(<string name="{key}">)[^<]*(</string>)', r'\1Muse Multi App\2', txt)
+              txt = txt.replace("Diehao", "Muse Multi App").replace("叠号", "Muse Multi App")
+              strings.write_text(txt, encoding="utf-8")
           zh_dir = res_dir / "values-zh"
           zh_dir.mkdir(parents=True, exist_ok=True)
-          zh_txt = txt
-          for key in ("app_name", "main_activity_title"):
-              zh_txt = re.sub(
-                  rf'(<string name="{key}">)[^<]*(</string>)',
-                  r'\1Muse Multi App\2',
-                  zh_txt,
-              )
-          (zh_dir / "strings.xml").write_text(zh_txt, encoding="utf-8")
+          base = (res_dir / "values" / "strings.xml").read_text(encoding="utf-8")
+          (zh_dir / "strings.xml").write_text(base, encoding="utf-8")
+          bad = [str(s) for s in res_dir.glob("values*/strings.xml")
+                 if "Diehao" in s.read_text(encoding="utf-8") or "叠号" in s.read_text(encoding="utf-8")]
+          if bad:
+              sys.exit(f"Launcher name still branded Diehao in: {bad}")
+          gradle = pathlib.Path("src-tauri/gen/android/app/build.gradle.kts").read_text(encoding="utf-8")
+          if "com.hendra.musemultiapp" not in gradle:
+              sys.exit("applicationId is not com.hendra.musemultiapp; side-by-side install would clash")
+          print("Launcher name Muse Multi App, applicationId com.hendra.musemultiapp verified")
           PY
       - name: Pin Android compileSdk/targetSdk to 36
         run: |
