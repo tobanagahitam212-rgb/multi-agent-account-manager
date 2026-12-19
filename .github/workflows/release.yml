@@ -274,11 +274,10 @@ jobs:
         run: |
           python3 - <<'PY'
           import pathlib, re, sys
-          # The generated settings.gradle declares dependency repositories
-          # centrally (project repositories are ignored), and GeckoView is
-          # only published to Mozilla's Maven repo. Register it there, in
-          # the place Gradle actually resolves from, or fail immediately
-          # instead of after a long build that cannot find the artifact.
+          # GeckoView is only published to Mozilla's Maven repo. Register
+          # it in dependencyResolutionManagement, adding that block when
+          # Tauri's generated settings omit it, or fail immediately if
+          # the settings file itself is missing.
           candidates = [pathlib.Path("src-tauri/gen/android/settings.gradle"),
                         pathlib.Path("src-tauri/gen/android/settings.gradle.kts")]
           settings = next((p for p in candidates if p.exists()), None)
@@ -287,7 +286,39 @@ jobs:
           txt = settings.read_text(encoding="utf-8")
           drm = txt.find("dependencyResolutionManagement")
           if drm < 0:
-              sys.exit(f"dependencyResolutionManagement not found in {settings}; cannot register Mozilla Maven repo")
+              # Tauri's generated settings may omit the block entirely.
+              # Append it at EOF so pluginManagement (which must stay
+              # first) and include statements are left untouched.
+              if settings.suffix == ".kts":
+                  block = (
+                      "\ndependencyResolutionManagement {\n"
+                      "    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)\n"
+                      "    repositories {\n"
+                      "        google()\n"
+                      "        mavenCentral()\n"
+                      '        maven { url = uri("https://maven.mozilla.org/maven2/") }\n'
+                      "    }\n"
+                      "}\n"
+                  )
+              else:
+                  block = (
+                      "\ndependencyResolutionManagement {\n"
+                      "    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)\n"
+                      "    repositories {\n"
+                      "        google()\n"
+                      "        mavenCentral()\n"
+                      "        maven { url 'https://maven.mozilla.org/maven2/' }\n"
+                      "    }\n"
+                      "}\n"
+                  )
+              if not txt.endswith("\n"):
+                  txt += "\n"
+              txt += block
+              if "maven.mozilla.org" not in txt:
+                  sys.exit("Mozilla Maven repo patch did not apply")
+              settings.write_text(txt, encoding="utf-8")
+              print(f"dependencyResolutionManagement added with Mozilla Maven repo in {settings}")
+              sys.exit(0)
           if "maven.mozilla.org" in txt[drm:]:
               print(f"Mozilla Maven repo already registered in {settings}")
               sys.exit(0)
