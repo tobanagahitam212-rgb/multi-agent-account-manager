@@ -632,6 +632,16 @@ pub struct MockLocationStatus {
   pub mock_active: bool,
   pub providers: Vec<String>,
   pub error: Option<String>,
+  #[serde(default)]
+  pub latitude: f64,
+  #[serde(default)]
+  pub longitude: f64,
+  #[serde(default)]
+  pub speed_mps: f64,
+  #[serde(default)]
+  pub bearing_deg: f64,
+  #[serde(default)]
+  pub moving: bool,
 }
 
 #[cfg(target_os = "android")]
@@ -678,6 +688,40 @@ pub async fn set_mock_location(
         "longitude": longitude,
         "accuracyM": accuracy_m,
       }),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "android")]
+pub async fn set_mock_movement(
+  app: &AppHandle,
+  speed_mps: f64,
+  bearing_deg: f64,
+) -> Result<MockLocationStatus, String> {
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  bridge
+    .0
+    .run_mobile_plugin_async(
+      "setMockMovement",
+      serde_json::json!({ "speedMps": speed_mps, "bearingDeg": bearing_deg }),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "android")]
+pub async fn move_mock_step(
+  app: &AppHandle,
+  bearing_deg: f64,
+  meters: f64,
+) -> Result<MockLocationStatus, String> {
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  bridge
+    .0
+    .run_mobile_plugin_async(
+      "moveMockStep",
+      serde_json::json!({ "bearingDeg": bearing_deg, "meters": meters }),
     )
     .await
     .map_err(|e| e.to_string())
