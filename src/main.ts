@@ -1955,6 +1955,7 @@ const ICON_DASHBOARD = `<svg width="20" height="20" viewBox="0 0 24 24" fill="no
 const ICON_TEMPLATE = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg>`;
 const ICON_HISTORY = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>`;
 const ICON_BRAIN = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/><path d="M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4"/><path d="M17.599 6.5a3 3 0 0 0 .399-1.375"/><path d="M6.003 5.125A3 3 0 0 0 6.401 6.5"/><path d="M3.477 10.896a4 4 0 0 1 .585-.396"/><path d="M19.938 10.5a4 4 0 0 1 .585.396"/><path d="M6 18a4 4 0 0 1-1.967-.516"/><path d="M19.967 17.484A4 4 0 0 1 18 18"/></svg>`;
+const ICON_AUTO_APPROVE = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-3.6 8-10V5l-8-3-8 3v7c0 6.4 8 10 8 10z"/><polyline points="9 11.5 11 13.5 15 9.5"/></svg>`;
 const ICON_NOTEBOOK_SM = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><line x1="8" y1="7" x2="15" y2="7"/></svg>`;
 
 const CUSTOM_SITE_PRESETS: Array<{ name: string; shortName: string; entryUrl: string; allowedHosts: string }> = [
@@ -12770,6 +12771,14 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
               `
               : ""
           }
+          <div class="me-cell">
+            <span class="me-cell-icon">${ICON_AUTO_APPROVE}</span>
+            <span class="me-cell-main">
+              <span class="me-cell-label">${tHtml("自动审批")}</span>
+              <span class="me-cell-sub">${tHtml("AI 助手请求批准时自动批准")}</span>
+            </span>
+            <input id="me-auto-approve-checkbox" class="setting-checkbox" type="checkbox" ${state.settings.autoApprove ? "checked" : ""} aria-label="${tHtml("自动审批")}" />
+          </div>
         </div>
 
         <div class="me-section-title">${tHtml("偏好与系统")}</div>
@@ -21444,6 +21453,21 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document.querySelector("#proxy-pool-btn")?.addEventListener("click", () => {
     void openProxyPoolModal();
+  });
+  document.querySelector<HTMLInputElement>("#me-auto-approve-checkbox")?.addEventListener("change", (ev) => {
+    const input = ev.currentTarget as HTMLInputElement;
+    const enabled = input.checked;
+    void (async () => {
+      const ok = await callCommand("update_app_settings", {
+        minimizeToTray: snapshot?.settings.minimizeToTray ?? false,
+        globalShortcut: snapshot?.settings.globalShortcut ?? "",
+        autoApprove: enabled,
+      });
+      if (!ok) {
+        input.checked = !enabled;
+        render();
+      }
+    })();
   });
   document.querySelector("#settings-open-proxy-pool-btn")?.addEventListener("click", () => {
     void openProxyPoolModal();
