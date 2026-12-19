@@ -78,7 +78,6 @@ import java.util.concurrent.atomic.AtomicLong
 
 class AccountWebActivity : AppCompatActivity() {
 
-    private lateinit var headerTitleView: TextView
     private lateinit var backBtn: Button
     private lateinit var extensionsBtn: Button
     private lateinit var refreshBtn: Button
@@ -92,6 +91,7 @@ class AccountWebActivity : AppCompatActivity() {
     private lateinit var downloadBannerText: TextView
     private lateinit var downloadOpenBtn: Button
     private lateinit var downloadDirBtn: Button
+    private lateinit var connectorRetryBtn: Button
     private lateinit var fullscreenContainer: FrameLayout
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
@@ -112,12 +112,28 @@ class AccountWebActivity : AppCompatActivity() {
     private var popupUserGesture: Boolean = false
     // External connect/OAuth handed to the phone browser / Custom Tab.
     // While set, returning to this activity (onResume after onPause, or a
-    // deep-link callback) refreshes the originating account page once so
-    // the server-side Connected status is read back. Persisted via
-    // AccountSessionCoordinator so process death in the browser still
-    // refreshes on the next open of the same account.
+    // deep-link callback) verifies the connector's real status on this
+    // account (scheduled refresh+probe, see checkExternalAuthReturn).
+    // Persisted via AccountSessionCoordinator so process death in the
+    // browser still verifies on the next open of the same account.
     private var pendingExternalAuth: AccountSessionCoordinator.PendingExternalAuth? = null
     private var externalAuthLeftApp: Boolean = false
+    // Same-account confirmation shown before a connector connect flow is
+    // handed to the phone browser / native app (see openExternalAuthTab).
+    private var externalAuthDialog: AlertDialog? = null
+    // Email of the Muse account signed in inside this WebView, learned
+    // from the identity probe; named in the confirmation dialog and in
+    // the honest not-connected banner so the user can match it in the
+    // phone browser. Never read from the phone browser itself.
+    private var lastKnownAccountEmail: String? = null
+    // Scheduled post-return connector-status verification (0/3/8/15s).
+    private val connectorVerifyRunnables = mutableListOf<Runnable>()
+    private var connectorVerifySeq: Long = 0L
+    private var lastConnectorSlug: String = ""
+    private var lastConnectorLabel: String = ""
+    private var lastConnectorReturnUrl: String = ""
+    private var lastConnectorVerifyState: String = ""
+    private var lastConnectorSpecUuid: String = ""
     // Last user-gesture navigation in the main frame, to recognise a
     // server redirect chain that leaves for an OAuth host right after a
     // Connect tap whose first leg was not itself recognisable.
@@ -159,7 +175,7 @@ class AccountWebActivity : AppCompatActivity() {
                     put("highlighted", true)
                     put("currentWindow", true)
                     put("url", main?.url ?: currentSpec?.entryUrl ?: "")
-                    put("title", main?.title ?: headerTitleView.text?.toString() ?: "")
+                    put("title", main?.title ?: "")
                     put("status", "complete")
                     put("incognito", false)
                 }.toString()
@@ -1215,6 +1231,276 @@ class AccountWebActivity : AppCompatActivity() {
               }
             })()
         """
+
+        // Connector-status probe; __SLUG_JSON__/__LABEL_JSON__/__TERMS_JSON__
+        // are substituted per connector. See buildConnectorProbeScript.
+        private const val CONNECTOR_PROBE_SCRIPT = """
+            /*MAAM_CONN_PROBE_START*/
+            (function () {
+              try {
+                var slug = __SLUG_JSON__;
+                var label = __LABEL_JSON__;
+                var terms = __TERMS_JSON__;
+                function norm(s) {
+                  return String(s == null ? '' : s).toLowerCase()
+                    .replace(/[^a-z0-9]+/g, ' ').trim();
+                }
+                var slugNorm = norm(slug);
+                var labelNorm = norm(label);
+                var connRe = /\b(connected|terhubung|disconnect|putuskan|linked)\b/i;
+
+                // ---- Tier 1: strict same-origin JSON parsing ----
+                // Counts only when one object names this exact connector
+                // AND carries an explicit connected/status field.
+                function idMatches(v) {
+                  if (typeof v !== 'string') return false;
+                  var n = norm(v);
+                  if (!n) return false;
+                  return n === slugNorm || n === labelNorm ||
+                    n.replace(/ /g, '') === slugNorm.replace(/ /g, '');
+                }
+                function statusOf(o) {
+                  var boolKeys = ['connected', 'is_connected', 'isconnected',
+                    'linked', 'is_linked', 'authorized', 'is_authorized'];
+                  var strKeys = ['status', 'state', 'connection_status',
+                    'connectionstatus', 'connection_state'];
+                  for (var k in o) {
+                    if (!Object.prototype.hasOwnProperty.call(o, k)) continue;
+                    var lk = k.toLowerCase();
+                    if (boolKeys.indexOf(lk) >= 0 && typeof o[k] === 'boolean') {
+                      return o[k] ? 'connected' : 'not_connected';
+                    }
+                    if (strKeys.indexOf(lk) >= 0 && typeof o[k] === 'string') {
+                      var v = norm(o[k]);
+                      if (v === 'connected' || v === 'active' ||
+                          v === 'linked' || v === 'authorized' ||
+                          v === 'ready') return 'connected';
+                      if (v === 'disconnected' || v === 'not connected' ||
+                          v === 'inactive' || v === 'unlinked' ||
+                          v === 'unauthorized') return 'not_connected';
+                    }
+                  }
+                  return null;
+                }
+                function parseJsonStatus(text) {
+                  var root;
+                  try { root = JSON.parse(text); } catch (_) { return null; }
+                  var budget = 4000;
+                  var idKeys = ['slug', 'id', 'name', 'provider', 'service',
+                    'type', 'connector', 'connector_slug', 'connectorslug',
+                    'key'];
+                  function walk(node, depth) {
+                    if (!node || typeof node !== 'object' || depth > 6 ||
+                        budget-- <= 0) return null;
+                    if (Array.isArray(node)) {
+                      for (var i = 0; i < node.length; i++) {
+                        var r = walk(node[i], depth + 1);
+                        if (r) return r;
+                      }
+                      return null;
+                    }
+                    var named = false;
+                    for (var j = 0; j < idKeys.length; j++) {
+                      if (idMatches(node[idKeys[j]])) { named = true; break; }
+                    }
+                    if (named) {
+                      var st = statusOf(node);
+                      if (st) return st;
+                      var subs = ['connection', 'account', 'status_detail'];
+                      for (var m = 0; m < subs.length; m++) {
+                        var sub = node[subs[m]];
+                        if (sub && typeof sub === 'object') {
+                          var sst = statusOf(sub);
+                          if (sst) return sst;
+                        }
+                      }
+                    }
+                    for (var k in node) {
+                      if (!Object.prototype.hasOwnProperty.call(node, k)) continue;
+                      var v = node[k];
+                      if (v && typeof v === 'object') {
+                        var rr = walk(v, depth + 1);
+                        if (rr) return rr;
+                      }
+                    }
+                    return null;
+                  }
+                  return walk(root, 0);
+                }
+
+                // ---- Tier 2: rendered DOM of this account's page ----
+                function termIn(textLower) {
+                  for (var i = 0; i < terms.length; i++) {
+                    if (terms[i] && textLower.indexOf(terms[i]) >= 0) return true;
+                  }
+                  return false;
+                }
+                function isConnectButtonText(t) {
+                  var n = norm(t);
+                  return n === 'connect' || n === 'hubungkan' ||
+                    n === 'connect ' + labelNorm ||
+                    n === 'hubungkan ' + labelNorm;
+                }
+                function domStatus() {
+                  if (typeof document === 'undefined' || !document.querySelectorAll) {
+                    return { state: 'unknown', source: 'none', evidence: '' };
+                  }
+                  var els = document.querySelectorAll(
+                    'a,button,[role="button"],h1,h2,h3,h4,li,p,span,div');
+                  var sawConnectBtn = false;
+                  for (var i = 0; i < els.length && i < 6000; i++) {
+                    var el = els[i];
+                    var t = (el.innerText || el.textContent || '').trim();
+                    if (!t || t.length > 300) continue;
+                    if (!termIn(t.toLowerCase())) continue;
+                    if (isConnectButtonText(t)) sawConnectBtn = true;
+                    var node = el;
+                    for (var d = 0; d <= 5 && node; d++) {
+                      var ct = (node.innerText || node.textContent || '').trim();
+                      if (ct.length > 900) break;
+                      if (ct && termIn(ct.toLowerCase()) && connRe.test(ct)) {
+                        return { state: 'connected', source: 'dom',
+                          evidence: ct.slice(0, 120) };
+                      }
+                      if (d <= 3 && node.querySelectorAll) {
+                        var btns = node.querySelectorAll(
+                          'button,a,[role="button"]');
+                        for (var b = 0; b < btns.length; b++) {
+                          var bt = (btns[b].innerText ||
+                            btns[b].textContent || '').trim();
+                          if (isConnectButtonText(bt)) sawConnectBtn = true;
+                        }
+                      }
+                      node = node.parentElement;
+                    }
+                  }
+                  if (sawConnectBtn) {
+                    return { state: 'not_connected', source: 'dom',
+                      evidence: 'connect-button' };
+                  }
+                  return { state: 'unknown', source: 'none', evidence: '' };
+                }
+
+                // ---- Tier 3: /connectors HTML text (async, stored) ----
+                function pageTextStatus(html) {
+                  var text = String(html || '')
+                    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+                    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+                    .replace(/<[^>]+>/g, ' ')
+                    .replace(/\s+/g, ' ');
+                  var lower = text.toLowerCase();
+                  var sawConnect = false;
+                  for (var i = 0; i < terms.length; i++) {
+                    var term = terms[i];
+                    if (!term) continue;
+                    var idx = lower.indexOf(term);
+                    var guard = 0;
+                    while (idx >= 0 && guard++ < 20) {
+                      var win = text.slice(Math.max(0, idx - 200), idx + 350);
+                      if (connRe.test(win)) return 'connected';
+                      if (/\b(connect|hubungkan)\b/i.test(win)) sawConnect = true;
+                      idx = lower.indexOf(term, idx + term.length);
+                    }
+                  }
+                  return sawConnect ? 'not_connected' : null;
+                }
+
+                function kickAsync() {
+                  if (typeof fetch !== 'function') return;
+                  if (window.__maamConnVerifyBusy === slug) return;
+                  window.__maamConnVerifyBusy = slug;
+                  var urls = [];
+                  try {
+                    var entries = performance.getEntriesByType('resource');
+                    for (var i = 0; i < entries.length; i++) {
+                      var u = entries[i].name || '';
+                      if (u.indexOf(location.origin + '/') !== 0) continue;
+                      var path = u.slice(location.origin.length)
+                        .split('?')[0].toLowerCase();
+                      if (!/connector|vault/.test(path)) continue;
+                      if (/(connect\/|oauth|authorize|callback|disconnect|logout|delete)/.test(path)) continue;
+                      if (urls.indexOf(u) < 0) urls.push(u);
+                    }
+                  } catch (_) {}
+                  var apiUrl = location.origin + '/api/connectors';
+                  if (urls.indexOf(apiUrl) < 0) urls.push(apiUrl);
+                  urls = urls.slice(0, 6);
+                  var done = function () {
+                    if (window.__maamConnVerifyBusy === slug) {
+                      window.__maamConnVerifyBusy = null;
+                    }
+                  };
+                  var store = function (state, source, evidence) {
+                    window.__maamConnVerify = {
+                      slug: slug, state: state, source: source,
+                      evidence: evidence, ts: Date.now()
+                    };
+                  };
+                  var tryPage = function () {
+                    fetch(location.origin + '/connectors', {
+                      method: 'GET', credentials: 'include',
+                      cache: 'no-store', headers: { Accept: 'text/html' }
+                    }).then(function (r) {
+                      return r && r.ok ? r.text() : null;
+                    }).then(function (html) {
+                      if (html) {
+                        var st = pageTextStatus(html);
+                        if (st) store(st, 'page', '/connectors');
+                      }
+                      done();
+                    }).catch(done);
+                  };
+                  var tryNext = function (idx) {
+                    if (idx >= urls.length) { tryPage(); return; }
+                    var url = urls[idx];
+                    fetch(url, {
+                      method: 'GET', credentials: 'include',
+                      cache: 'no-store',
+                      headers: { Accept: 'application/json' }
+                    }).then(function (r) {
+                      return r && r.ok ? r.text() : null;
+                    }).then(function (text) {
+                      var st = text ? parseJsonStatus(text) : null;
+                      if (st) {
+                        store(st, 'api',
+                          url.slice(location.origin.length).split('?')[0]);
+                        done();
+                      } else {
+                        tryNext(idx + 1);
+                      }
+                    }).catch(function () { tryNext(idx + 1); });
+                  };
+                  tryNext(0);
+                }
+
+                var prev = window.__maamConnVerify;
+                var result = { state: 'unknown', source: 'none', evidence: '' };
+                if (prev && prev.slug === slug && prev.source === 'api' &&
+                    (prev.state === 'connected' ||
+                     prev.state === 'not_connected')) {
+                  result = { state: prev.state, source: 'api',
+                    evidence: prev.evidence || '' };
+                } else {
+                  var dom = domStatus();
+                  if (dom.state !== 'unknown') {
+                    result = dom;
+                  } else if (prev && prev.slug === slug &&
+                      prev.source === 'page' &&
+                      (prev.state === 'connected' ||
+                       prev.state === 'not_connected')) {
+                    result = { state: prev.state, source: 'page',
+                      evidence: prev.evidence || '' };
+                  }
+                }
+                kickAsync();
+                return JSON.stringify(result);
+              } catch (e) {
+                return JSON.stringify({ state: 'unknown', source: 'none',
+                  evidence: String((e && e.message) || e).slice(0, 80) });
+              }
+            })()
+            /*MAAM_CONN_PROBE_END*/
+        """
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -1362,11 +1648,24 @@ class AccountWebActivity : AppCompatActivity() {
             )
         }
 
+        // Icon-only back button (arrow), same 44dp touch target and
+        // alignment as the puzzle/Refresh buttons on the right. The
+        // account name title that used to sit in the middle is gone;
+        // a flexible spacer keeps back left and puzzle+Refresh right.
         backBtn = Button(this).apply {
-            textSize = 13f
+            text = "←"
+            textSize = 18f
             isAllCaps = false
+            minWidth = dp(44)
+            minimumWidth = dp(44)
             minHeight = dp(44)
             minimumHeight = dp(44)
+            gravity = Gravity.CENTER
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            contentDescription = AccountSessionLanguage.textIdEn(
+                "Kembali ke daftar akun",
+                "Back to accounts",
+            )
             setOnClickListener {
                 if (popupWebView != null) {
                     destroyPopupWebView()
@@ -1376,12 +1675,7 @@ class AccountWebActivity : AppCompatActivity() {
             }
         }
 
-        headerTitleView = TextView(this).apply {
-            setTextColor(Color.parseColor("#191919"))
-            textSize = 15f
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            setPadding(dp(10), 0, dp(10), 0)
+        val topBarSpacer = View(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 0,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -1434,7 +1728,7 @@ class AccountWebActivity : AppCompatActivity() {
         }
 
         topBar.addView(backBtn)
-        topBar.addView(headerTitleView)
+        topBar.addView(topBarSpacer)
         topBar.addView(extensionsBtn)
         topBar.addView(refreshBtn)
 
@@ -1576,6 +1870,18 @@ class AccountWebActivity : AppCompatActivity() {
             setOnClickListener { openDownloadsFolder() }
         }
 
+        connectorRetryBtn = Button(this).apply {
+            textSize = 12f
+            isAllCaps = false
+            visibility = View.GONE
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = dp(44)
+            minimumHeight = dp(44)
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            setOnClickListener { onConnectorRetryClicked() }
+        }
+
         val closeBannerBtn = Button(this).apply {
             text = "✕"
             textSize = 12f
@@ -1591,6 +1897,7 @@ class AccountWebActivity : AppCompatActivity() {
         downloadBannerRoot.addView(downloadBannerText)
         downloadBannerRoot.addView(downloadOpenBtn)
         downloadBannerRoot.addView(downloadDirBtn)
+        downloadBannerRoot.addView(connectorRetryBtn)
         downloadBannerRoot.addView(closeBannerBtn)
 
         fullscreenContainer = FrameLayout(this).apply {
@@ -1687,12 +1994,15 @@ class AccountWebActivity : AppCompatActivity() {
         updateExtensionsButton()
         activeSessionGeneration.incrementAndGet()
         mainInputEnabled = false
-        backBtn.text = AccountSessionLanguage.text("← 账号", "← Accounts")
+        backBtn.contentDescription = AccountSessionLanguage.textIdEn(
+            "Kembali ke daftar akun",
+            "Back to accounts",
+        )
         refreshBtn.text = AccountSessionLanguage.text("刷新", "Refresh")
         closePopupBtn.text = AccountSessionLanguage.text("关闭认证", "Close")
         downloadOpenBtn.text = AccountSessionLanguage.text("打开", "Open")
         downloadDirBtn.text = AccountSessionLanguage.text("下载目录", "Downloads")
-        headerTitleView.text = AccountSessionLanguage.text("正在核验会话…", "Verifying session…")
+        connectorRetryBtn.text = AccountSessionLanguage.textIdEn("Coba lagi", "Retry")
         loadingView.visibility = View.VISIBLE
 
         val cached = if (hasMultiProfile) RecentAccountPages.take(this, spec) else null
@@ -2256,13 +2566,10 @@ class AccountWebActivity : AppCompatActivity() {
     // without treating it as the committed account page. Needed when sign-in
     // or a connector Connect flow leaves the provider hosts before (or
     // after) the account page itself has been revealed.
-    private fun revealAuthPageLocally(view: WebView, host: String) {
-        if (host.isNotEmpty()) {
-            headerTitleView.text = AccountSessionLanguage.text(
-                "认证域名 · $host",
-                "Sign-in domain · $host",
-            )
-        }
+    private fun revealAuthPageLocally(
+        view: WebView,
+        @Suppress("UNUSED_PARAMETER") host: String,
+    ) {
         loadingView.visibility = View.GONE
         view.visibility = View.VISIBLE
         view.isFocusable = true
@@ -2270,13 +2577,18 @@ class AccountWebActivity : AppCompatActivity() {
         mainInputEnabled = true
     }
 
-    fun revealCommittedSession(switchSeq: Long, viewInstanceId: Long, title: String) {
+    fun revealCommittedSession(
+        switchSeq: Long,
+        viewInstanceId: Long,
+        // Kept for the coordinator call contract; the toolbar no longer
+        // shows an account title.
+        @Suppress("UNUSED_PARAMETER") title: String,
+    ) {
         val spec = currentSpec ?: return
         if (spec.switchSeq != switchSeq || spec.viewInstanceId != viewInstanceId) {
             return
         }
         val wv = mainWebView ?: return
-        headerTitleView.text = AccountSessionLanguage.localizeTitle(title)
         loadingView.visibility = View.GONE
         wv.visibility = View.VISIBLE
         wv.isFocusable = true
@@ -2339,6 +2651,9 @@ class AccountWebActivity : AppCompatActivity() {
                             capturedIdentityHint = parsed.typed
                         }
                         if (parsed.auth) {
+                            if (parsed.email.contains("@")) {
+                                lastKnownAccountEmail = parsed.email.trim()
+                            }
                             consecutiveLoggedOut = 0
                             probeAwaitingConfirm = false
                             loggedOutReported = false
@@ -2481,6 +2796,9 @@ class AccountWebActivity : AppCompatActivity() {
         currentSpec = null
         committedAuthority = null
         stopIdentityProbeLoop()
+        cancelConnectorVerification()
+        externalAuthDialog?.dismiss()
+        externalAuthDialog = null
         cancelPendingFileChooser()
         cancelPendingWebPermissionRequest()
         hideFullscreenCustomView()
@@ -2848,19 +3166,163 @@ class AccountWebActivity : AppCompatActivity() {
         return false
     }
 
+    /** Identity of the Muse account in this WebView, for user-facing text. */
+    private fun accountIdentityForDialog(spec: AndroidAccountSessionSpec): String {
+        lastKnownAccountEmail?.takeIf { it.contains("@") }?.let { return it }
+        capturedIdentityHint?.trim()?.takeIf { it.contains("@") }?.let { return it }
+        AccountSessionCoordinator.currentActiveSpec()
+            ?.takeIf { it.uuid == spec.uuid }
+            ?.alias?.trim()?.takeIf { it.isNotEmpty() }
+            ?.let { return it }
+        return spec.alias.trim()
+    }
+
     /**
-     * Open a connect/OAuth URL in a Custom Tab (system browser, with the
-     * phone's saved accounts) and arm refresh-on-return for this account.
-     * Falls back to a plain ACTION_VIEW browser intent. Returns false when
-     * no browser could take it, so the caller lets the WebView load the
-     * flow in-app instead of swallowing it. The account session, cookies
-     * and page are left exactly as they are.
+     * Entry point for a user-triggered connect/OAuth navigation.
+     *
+     * Connector connect flows first show a same-account confirmation:
+     * the server binds the finished connection to the Muse account
+     * signed in inside the phone browser / native app that opens the
+     * connect URL, not automatically to this WebView account. If the
+     * phone browser holds a different Muse account, the connector
+     * lands there and this account stays unconnected — the exact
+     * failure seen on device. The dialog names this account and the
+     * one manual step that decides it. Plain OAuth hops that are not
+     * connector flows (chat links, primary sign-in) skip the dialog
+     * and launch exactly as before.
+     *
+     * Returns true when the navigation is consumed (dialog shown or
+     * browser launched); false lets the caller load the flow in-app.
      */
     private fun openExternalAuthTab(
         spec: AndroidAccountSessionSpec,
         uri: Uri,
         isPopup: Boolean,
     ): Boolean {
+        val slug = AccountSessionCoordinator.connectorSlugFor(uri)
+        val originPath = mainWebView?.url
+            ?.let { runCatching { Uri.parse(it).path }.getOrNull() }
+            ?.lowercase().orEmpty()
+        val originIsProviderLogin = originPath.contains("/login") ||
+            originPath.contains("/signin") || originPath.contains("/sign-in") ||
+            originPath.contains("/auth/")
+        val needsConfirm = !originIsProviderLogin && (
+            AccountSessionCoordinator.isConnectorConnectUrl(uri) ||
+                (slug.isNotEmpty() &&
+                    AccountSessionCoordinator.pageHintsConnectFlow(mainWebView?.url))
+            )
+        if (!needsConfirm) {
+            return launchExternalAuthTab(spec, uri, isPopup, slug)
+        }
+        if (isFinishing || isDestroyed) return false
+        if (externalAuthDialog?.isShowing == true) {
+            // Duplicate navigation for the same Connect tap while the
+            // confirmation is already up; swallow it.
+            return true
+        }
+        val label = AccountSessionCoordinator.connectorLabelFor(slug)
+            .ifEmpty { AccountSessionLanguage.textIdEn("Konektor", "Connector") }
+        val identity = accountIdentityForDialog(spec)
+        val identityLine = when {
+            identity.contains("@") -> AccountSessionLanguage.textIdEn(
+                "Akun tujuan di Multi Muse: $identity",
+                "Target account in Multi Muse: $identity",
+            )
+            identity.isNotEmpty() -> AccountSessionLanguage.textIdEn(
+                "Akun tujuan di Multi Muse: $identity (cek emailnya di halaman akun ini)",
+                "Target account in Multi Muse: $identity (check its email on this account page)",
+            )
+            else -> AccountSessionLanguage.textIdEn(
+                "Akun tujuan: akun Muse yang sedang terbuka ini (cek emailnya di halaman akun)",
+                "Target account: this open Muse account (check its email on the account page)",
+            )
+        }
+        val sameEmail = if (identity.contains("@")) {
+            identity
+        } else {
+            AccountSessionLanguage.textIdEn(
+                "email akun ini",
+                "this account's email",
+            )
+        }
+        val message = AccountSessionLanguage.textIdEn(
+            "Connector terhubung ke akun Muse yang login di browser HP / aplikasi yang membuka halaman connect — bukan otomatis ke akun ini.\n\n" +
+                "$identityLine\n\n" +
+                "Di browser HP pastikan:\n" +
+                "1. Login Muse dengan email yang sama: $sameEmail\n" +
+                "2. Saat diminta, pilih akun Google / email yang sama.\n\n" +
+                "Satu langkah manual ini yang menentukan $label menempel ke akun yang benar. " +
+                "Setelah selesai, kembali ke aplikasi — status $label diperiksa otomatis dari akun ini.",
+            "The connector attaches to the Muse account signed in inside the phone browser / app that opens the connect page — not automatically to this account.\n\n" +
+                "$identityLine\n\n" +
+                "In the phone browser make sure:\n" +
+                "1. You are signed in to Muse with the same email: $sameEmail\n" +
+                "2. When asked, pick the same Google account / email.\n\n" +
+                "This one manual step decides whether $label lands on the right account. " +
+                "When done, return to the app — $label status is checked automatically from this account.",
+        )
+        externalAuthDialog = AlertDialog.Builder(this)
+            .setTitle(
+                AccountSessionLanguage.textIdEn(
+                    "Hubungkan $label?",
+                    "Connect $label?",
+                ),
+            )
+            .setMessage(message)
+            .setPositiveButton(
+                AccountSessionLanguage.textIdEn("Lanjut", "Continue"),
+            ) { _, _ ->
+                externalAuthDialog = null
+                if (currentSpec !== spec || isFinishing || isDestroyed) {
+                    return@setPositiveButton
+                }
+                if (!launchExternalAuthTab(spec, uri, isPopup, slug)) {
+                    // No phone browser took it: run the flow in-app in
+                    // this account's own profile instead of dropping it.
+                    val target = if (isPopup) popupWebView else mainWebView
+                    target?.loadUrl(uri.toString())
+                }
+            }
+            .setNegativeButton(
+                AccountSessionLanguage.textIdEn("Batal", "Cancel"),
+            ) { _, _ ->
+                externalAuthDialog = null
+                // Closing the popup tells the opener page the connect
+                // was cancelled instead of leaving it waiting.
+                if (isPopup) destroyPopupWebView()
+                showConnectorStatus(
+                    AccountSessionLanguage.textIdEn(
+                        "Connect $label dibatalkan — belum ada yang terhubung.",
+                        "Connect $label cancelled — nothing was connected.",
+                    ),
+                    isError = false, showRetry = false, autoHide = true,
+                )
+            }
+            .setOnCancelListener {
+                externalAuthDialog = null
+                if (isPopup) destroyPopupWebView()
+            }
+            .show()
+        return true
+    }
+
+    /**
+     * Open a connect/OAuth URL in the provider's native app when it
+     * claims the URL, else a Custom Tab (system browser, with the
+     * phone's saved accounts), and arm refresh-on-return for this
+     * account. Falls back to a plain ACTION_VIEW browser intent.
+     * Returns false when no browser could take it, so the caller lets
+     * the WebView load the flow in-app instead of swallowing it. The
+     * account session, cookies and page are left exactly as they are;
+     * no phone-browser cookie or credential is read or copied.
+     */
+    private fun launchExternalAuthTab(
+        spec: AndroidAccountSessionSpec,
+        uri: Uri,
+        isPopup: Boolean,
+        connectorSlug: String,
+    ): Boolean {
+        cancelConnectorVerification()
         val mainUrl = mainWebView?.url
         val returnUrl = if (!mainUrl.isNullOrBlank() &&
             AccountSessionCoordinator.hostMatchesAllowed(
@@ -2872,15 +3334,25 @@ class AccountWebActivity : AppCompatActivity() {
         } else {
             spec.entryUrl
         }
+        val label = AccountSessionCoordinator.connectorLabelFor(connectorSlug)
         val pending = AccountSessionCoordinator.PendingExternalAuth(
             uuid = spec.uuid,
             returnUrl = returnUrl,
             authHost = uri.host.orEmpty(),
             launchedAtMs = System.currentTimeMillis(),
+            connectorSlug = connectorSlug,
+            connectorLabel = label,
         )
         pendingExternalAuth = pending
         externalAuthLeftApp = false
         AccountSessionCoordinator.savePendingExternalAuth(applicationContext, pending)
+        if (connectorSlug.isNotEmpty()) {
+            lastConnectorSlug = connectorSlug
+            lastConnectorLabel = label
+            lastConnectorReturnUrl = returnUrl
+            lastConnectorVerifyState = ""
+            lastConnectorSpecUuid = spec.uuid
+        }
 
         // Native app first: if the provider's official app is installed
         // and claims this exact OAuth URL as an App Link (e.g. X for
@@ -2891,9 +3363,9 @@ class AccountWebActivity : AppCompatActivity() {
         val nativeAppLabel = AccountSessionCoordinator.tryOpenNativeAuthApp(this, uri)
         if (nativeAppLabel != null) {
             showDownloadStatus(
-                AccountSessionLanguage.text(
-                    "Dibuka di aplikasi $nativeAppLabel — selesaikan otorisasi di sana, lalu kembali ke aplikasi; status konektor diperbarui otomatis",
-                    "Opened in the $nativeAppLabel app — finish authorizing there, then return; connector status refreshes automatically",
+                AccountSessionLanguage.textIdEn(
+                    "Dibuka di aplikasi $nativeAppLabel — selesaikan otorisasi di sana, lalu kembali ke aplikasi; status konektor diperiksa otomatis",
+                    "Opened in the $nativeAppLabel app — finish authorizing there, then return; connector status is checked automatically",
                 ),
                 canOpen = false, showDir = false, isError = false, autoHide = true,
             )
@@ -2927,7 +3399,7 @@ class AccountWebActivity : AppCompatActivity() {
             pendingExternalAuth = null
             AccountSessionCoordinator.clearPendingExternalAuth(applicationContext)
             showDownloadStatus(
-                AccountSessionLanguage.text(
+                AccountSessionLanguage.textIdEn(
                     "Tidak ada browser HP untuk membuka halaman connect, dilanjutkan di aplikasi",
                     "No phone browser available for the connect page, continuing in-app",
                 ),
@@ -2941,17 +3413,22 @@ class AccountWebActivity : AppCompatActivity() {
         // destroyed on return in checkExternalAuthReturn, which is also
         // the opener's cue to re-check connector status.
         showDownloadStatus(
-            AccountSessionLanguage.text(
-                "Dibuka di browser HP — pilih akun, selesaikan connect, lalu kembali ke aplikasi",
-                "Opened in your phone browser — pick the account, finish connecting, then return to the app",
+            AccountSessionLanguage.textIdEn(
+                "Dibuka di browser HP — pastikan login Muse dengan email yang sama, selesaikan connect, lalu kembali ke aplikasi",
+                "Opened in your phone browser — make sure Muse there uses the same email, finish connecting, then return to the app",
             ),
             canOpen = false, showDir = false, isError = false, autoHide = true,
         )
         return true
     }
 
-    /** Deep-link callback: the next onResume is a return from auth. */
-    fun markExternalAuthReturned() {
+    /**
+     * Deep-link callback: the next onResume is a return from auth.
+     * [connectorSlug] is the connector named by the callback URL, when
+     * it carries one; it refines (never replaces with empty) the slug
+     * recorded at launch.
+     */
+    fun markExternalAuthReturned(connectorSlug: String = "") {
         if (pendingExternalAuth == null) {
             val spec = currentSpec ?: return
             val restored =
@@ -2968,6 +3445,22 @@ class AccountWebActivity : AppCompatActivity() {
                 )
             }
         }
+        if (connectorSlug.isNotEmpty() &&
+            pendingExternalAuth?.connectorSlug != connectorSlug
+        ) {
+            val updated = pendingExternalAuth?.copy(
+                connectorSlug = connectorSlug,
+                connectorLabel =
+                    AccountSessionCoordinator.connectorLabelFor(connectorSlug),
+            )
+            if (updated != null) {
+                pendingExternalAuth = updated
+                AccountSessionCoordinator.savePendingExternalAuth(
+                    applicationContext,
+                    updated,
+                )
+            }
+        }
         externalAuthLeftApp = true
         if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
             checkExternalAuthReturn()
@@ -2975,16 +3468,18 @@ class AccountWebActivity : AppCompatActivity() {
     }
 
     /**
-     * Refresh-on-return, exactly once per external auth launch.
+     * Return from the phone browser / native app / deep-link callback.
      *
-     * The provider callback (https://agent.meta.ai/... or muse.ai) cannot
-     * deep-link back into this app, and the system browser's cookies never
-     * enter the WebView — nor need to: the connection is stored server-side
-     * against the Muse account. So on return we nudge the opener page
-     * (focus/visibility/online, for status pollers) and reload the
-     * originating account page once, which re-reads Connected status with
-     * this account's own session. If the main frame was left stranded on
-     * an auth host, it is sent back to the recorded return URL instead.
+     * The provider callback (https://agent.meta.ai/... or muse.ai)
+     * cannot deep-link back into this app, and the system browser's
+     * cookies never enter the WebView — nor may they be copied. So on
+     * return we nudge the opener page (focus/visibility/online, for
+     * status pollers) and then verify the real connector status from
+     * inside this account's own session: scheduled refresh+probe at
+     * 0/3/8/15s, stopping as soon as Connected is actually observed.
+     * The banner reports only what was observed — never an assumed
+     * success. If the main frame was left stranded on an auth host, it
+     * is sent back to the recorded return URL first.
      */
     private fun checkExternalAuthReturn() {
         val spec = currentSpec ?: return
@@ -3008,14 +3503,36 @@ class AccountWebActivity : AppCompatActivity() {
         externalAuthLeftApp = false
         AccountSessionCoordinator.clearPendingExternalAuth(applicationContext)
         if (popupWebView != null) destroyPopupWebView()
-        AccountSessionCoordinator.emitExternalAuthReturned(spec, pending.authHost)
-        showDownloadStatus(
-            AccountSessionLanguage.text(
-                "Kembali — memperbarui status konektor akun ini…",
-                "Back — refreshing this account's connector status…",
-            ),
-            canOpen = false, showDir = false, isError = false, autoHide = true,
+        AccountSessionCoordinator.emitExternalAuthReturned(
+            spec,
+            pending.authHost,
+            pending.connectorSlug,
         )
+        val slug = pending.connectorSlug
+        val label = pending.connectorLabel
+            .ifEmpty { AccountSessionCoordinator.connectorLabelFor(slug) }
+        if (slug.isNotEmpty()) {
+            lastConnectorSlug = slug
+            lastConnectorLabel = label
+            lastConnectorReturnUrl = pending.returnUrl
+            lastConnectorVerifyState = ""
+            lastConnectorSpecUuid = spec.uuid
+            showConnectorStatus(
+                AccountSessionLanguage.textIdEn(
+                    "Kembali — memeriksa status $label di akun ini…",
+                    "Back — checking $label status on this account…",
+                ),
+                isError = false, showRetry = false, autoHide = false,
+            )
+        } else {
+            showDownloadStatus(
+                AccountSessionLanguage.textIdEn(
+                    "Kembali — memperbarui status konektor akun ini…",
+                    "Back — refreshing this account's connector status…",
+                ),
+                canOpen = false, showDir = false, isError = false, autoHide = true,
+            )
+        }
         val main = mainWebView ?: return
         main.evaluateJavascript(
             "try{window.dispatchEvent(new Event('focus'));" +
@@ -3023,22 +3540,304 @@ class AccountWebActivity : AppCompatActivity() {
                 "window.dispatchEvent(new Event('online'));}catch(_){}",
             null,
         )
-        uiHandler.postDelayed({
-            if (isFinishing || isDestroyed || currentSpec !== spec) return@postDelayed
-            val view = mainWebView ?: return@postDelayed
-            val current = view.url
-            when {
-                current.isNullOrBlank() || current == "about:blank" ->
-                    view.loadUrl(pending.returnUrl.ifBlank { spec.entryUrl })
-                AccountSessionCoordinator.hostMatchesAllowed(
-                    Uri.parse(current),
-                    spec.allowedHosts,
-                ) -> view.reload()
-                else -> view.loadUrl(pending.returnUrl.ifBlank { spec.entryUrl })
-            }
-        }, 600L)
+        if (slug.isEmpty()) {
+            // Unknown connector: keep the original single refresh.
+            uiHandler.postDelayed({
+                if (isFinishing || isDestroyed || currentSpec !== spec) {
+                    return@postDelayed
+                }
+                val view = mainWebView ?: return@postDelayed
+                val current = view.url
+                when {
+                    current.isNullOrBlank() || current == "about:blank" ->
+                        view.loadUrl(pending.returnUrl.ifBlank { spec.entryUrl })
+                    AccountSessionCoordinator.hostMatchesAllowed(
+                        Uri.parse(current),
+                        spec.allowedHosts,
+                    ) -> view.reload()
+                    else -> view.loadUrl(pending.returnUrl.ifBlank { spec.entryUrl })
+                }
+            }, 600L)
+            return
+        }
+        scheduleConnectorVerification(spec, slug, label, pending.returnUrl)
     }
 
+    private fun cancelConnectorVerification() {
+        connectorVerifySeq += 1
+        for (runnable in connectorVerifyRunnables) {
+            uiHandler.removeCallbacks(runnable)
+        }
+        connectorVerifyRunnables.clear()
+    }
+
+    /**
+     * Refresh+probe at 0/3/8/15s after return. Each probe reads the
+     * status from inside this account's session (see
+     * [buildConnectorProbeScript]); between probes the connectors page
+     * is reloaded so a late server-side completion becomes visible.
+     * Stops early on a confirmed Connected.
+     */
+    private fun scheduleConnectorVerification(
+        spec: AndroidAccountSessionSpec,
+        slug: String,
+        label: String,
+        returnUrl: String,
+    ) {
+        cancelConnectorVerification()
+        val seq = connectorVerifySeq
+        val delaysMs = longArrayOf(0L, 3_000L, 8_000L, 15_000L)
+        for ((index, delay) in delaysMs.withIndex()) {
+            val runnable = Runnable {
+                if (seq != connectorVerifySeq || isFinishing || isDestroyed ||
+                    currentSpec !== spec
+                ) {
+                    return@Runnable
+                }
+                probeConnectorStatus(spec, slug, label) { state, source ->
+                    if (seq != connectorVerifySeq || isFinishing ||
+                        isDestroyed || currentSpec !== spec
+                    ) {
+                        return@probeConnectorStatus
+                    }
+                    lastConnectorVerifyState = state
+                    when {
+                        state == "connected" -> {
+                            cancelConnectorVerification()
+                            onConnectorConfirmedConnected(
+                                spec,
+                                label,
+                                returnUrl,
+                                source,
+                            )
+                        }
+                        index < delaysMs.lastIndex ->
+                            refreshPageForConnectorVerify(spec, returnUrl)
+                        else -> onConnectorVerifyFinishedNotConnected(
+                            spec,
+                            label,
+                            state,
+                        )
+                    }
+                }
+            }
+            connectorVerifyRunnables.add(runnable)
+            uiHandler.postDelayed(runnable, delay)
+        }
+    }
+
+    /**
+     * Reload the page the Connect tap came from (connectors/vault/
+     * settings) so the next probe reads fresh server state. Never
+     * yanks the user out of a chat page they already moved to.
+     */
+    private fun refreshPageForConnectorVerify(
+        spec: AndroidAccountSessionSpec,
+        returnUrl: String,
+    ) {
+        val view = mainWebView ?: return
+        val current = view.url
+        when {
+            current.isNullOrBlank() || current == "about:blank" ->
+                view.loadUrl(returnUrl.ifBlank { spec.entryUrl })
+            !AccountSessionCoordinator.hostMatchesAllowed(
+                Uri.parse(current),
+                spec.allowedHosts,
+            ) -> view.loadUrl(returnUrl.ifBlank { spec.entryUrl })
+            AccountSessionCoordinator.pageHintsConnectFlow(current) ||
+                samePath(current, returnUrl) -> view.reload()
+            else -> Unit // User already moved on (e.g. chat); probe only.
+        }
+    }
+
+    private fun samePath(a: String?, b: String?): Boolean {
+        if (a.isNullOrBlank() || b.isNullOrBlank()) return false
+        val pa = runCatching { Uri.parse(a).path }.getOrNull()
+        val pb = runCatching { Uri.parse(b).path }.getOrNull()
+        return !pa.isNullOrEmpty() && pa == pb
+    }
+
+    /** Server/page-confirmed Connected: say so, and reload once so the
+     *  chat surface picks the connector up for immediate use. */
+    private fun onConnectorConfirmedConnected(
+        spec: AndroidAccountSessionSpec,
+        label: String,
+        returnUrl: String,
+        source: String,
+    ) {
+        val proof = if (source == "api") {
+            AccountSessionLanguage.textIdEn(
+                "terkonfirmasi server",
+                "confirmed by the server",
+            )
+        } else {
+            AccountSessionLanguage.textIdEn(
+                "terkonfirmasi di halaman akun ini",
+                "confirmed on this account's page",
+            )
+        }
+        showConnectorStatus(
+            AccountSessionLanguage.textIdEn(
+                "✓ $label terhubung ke akun ini ($proof) dan siap dipakai.",
+                "✓ $label is connected to this account ($proof) and ready to use.",
+            ),
+            isError = false, showRetry = false, autoHide = true,
+        )
+        refreshPageForConnectorVerify(spec, returnUrl)
+    }
+
+    /** Final probe did not observe Connected: report honestly, name the
+     *  most likely cause, and offer one-tap retry. */
+    private fun onConnectorVerifyFinishedNotConnected(
+        spec: AndroidAccountSessionSpec,
+        label: String,
+        state: String,
+    ) {
+        val identity = accountIdentityForDialog(spec)
+        val sameEmail = if (identity.contains("@")) {
+            identity
+        } else {
+            AccountSessionLanguage.textIdEn(
+                "email akun ini",
+                "this account's email",
+            )
+        }
+        val text = if (state == "not_connected") {
+            AccountSessionLanguage.textIdEn(
+                "✕ $label belum terhubung ke akun ini. Penyebab paling mungkin: browser HP login Muse dengan akun lain, jadi connector menempel ke akun itu. " +
+                    "Satu langkah manual: di browser HP login Muse dengan $sameEmail, lalu ulangi Connect $label.",
+                "✕ $label is not connected to this account yet. Most likely cause: the phone browser is signed in to Muse as a different account, so the connector attached there. " +
+                    "One manual step: sign in to Muse in the phone browser as $sameEmail, then repeat Connect $label.",
+            )
+        } else {
+            AccountSessionLanguage.textIdEn(
+                "? Status $label belum bisa dipastikan dari halaman ini — belum terkonfirmasi terhubung. " +
+                    "Buka halaman Connectors akun ini untuk status sebenarnya, atau cek lagi. " +
+                    "Bila browser HP login Muse dengan akun lain selain $sameEmail, connector menempel ke akun itu.",
+                "? $label status could not be confirmed from this page — not confirmed connected. " +
+                    "Open this account's Connectors page for the real status, or check again. " +
+                    "If the phone browser is signed in to Muse as an account other than $sameEmail, the connector attached there.",
+            )
+        }
+        showConnectorStatus(
+            text,
+            isError = true, showRetry = true, autoHide = false,
+        )
+    }
+
+    private fun onConnectorRetryClicked() {
+        val spec = currentSpec ?: return
+        if (spec.uuid != lastConnectorSpecUuid || lastConnectorSlug.isEmpty()) {
+            hideDownloadBanner()
+            return
+        }
+        val label = lastConnectorLabel.ifEmpty {
+            AccountSessionCoordinator.connectorLabelFor(lastConnectorSlug)
+        }
+        if (lastConnectorVerifyState == "unknown") {
+            // Status was inconclusive: run the verification again.
+            showConnectorStatus(
+                AccountSessionLanguage.textIdEn(
+                    "Memeriksa lagi status $label di akun ini…",
+                    "Checking $label status on this account again…",
+                ),
+                isError = false, showRetry = false, autoHide = false,
+            )
+            scheduleConnectorVerification(
+                spec,
+                lastConnectorSlug,
+                label,
+                lastConnectorReturnUrl,
+            )
+            return
+        }
+        // Confirmed not connected: bring the user back to the connectors
+        // page to tap Connect again (the old connect URL may carry a
+        // one-time state, so it is deliberately not replayed). The
+        // same-account dialog will guard the next attempt.
+        val view = mainWebView
+        val current = view?.url
+        if (view != null && lastConnectorReturnUrl.isNotBlank() &&
+            !samePath(current, lastConnectorReturnUrl)
+        ) {
+            view.loadUrl(lastConnectorReturnUrl)
+        } else {
+            view?.reload()
+        }
+        showConnectorStatus(
+            AccountSessionLanguage.textIdEn(
+                "Tap Connect $label lagi di halaman ini — lalu di browser HP pastikan login Muse dengan email yang sama.",
+                "Tap Connect $label again on this page — then in the phone browser make sure Muse uses the same email.",
+            ),
+            isError = false, showRetry = false, autoHide = true,
+        )
+    }
+
+    /**
+     * Probe the connector status from inside this account's WebView
+     * session. Callback state is "connected", "not_connected" or
+     * "unknown"; source is "api", "dom", "page" or "none".
+     */
+    private fun probeConnectorStatus(
+        spec: AndroidAccountSessionSpec,
+        slug: String,
+        label: String,
+        callback: (String, String) -> Unit,
+    ) {
+        val view = mainWebView
+        if (view == null || currentSpec !== spec) {
+            callback("unknown", "none")
+            return
+        }
+        view.evaluateJavascript(buildConnectorProbeScript(slug, label)) { raw ->
+            var state = "unknown"
+            var source = "none"
+            if (!raw.isNullOrBlank() && raw != "null") {
+                runCatching {
+                    val decoded = JSONTokener(raw).nextValue() as? String
+                    if (decoded != null) {
+                        val obj = JSONObject(decoded)
+                        state = obj.optString("state", "unknown")
+                        source = obj.optString("source", "none")
+                    }
+                }
+            }
+            if (state != "connected" && state != "not_connected") {
+                state = "unknown"
+            }
+            callback(state, source)
+        }
+    }
+
+    /**
+     * Status probe injected into the account page. Evidence tiers,
+     * strongest first:
+     *
+     * 1. Same-origin JSON fetched with this account's own session
+     *    cookie (the established /api/* pattern of this app, e.g.
+     *    /api/auth/check, /api/profile). No connector endpoint is
+     *    documented in this repo, so candidates are (a) URLs the
+     *    connectors page itself already fetched (discovered via
+     *    PerformanceResourceTiming, GET-only, connect/oauth/callback
+     *    paths excluded) and (b) /api/connectors. A response only
+     *    counts when strict parsing finds an object that names this
+     *    exact connector AND carries an explicit connected/status
+     *    field — anything else is inconclusive, never guessed.
+     * 2. The rendered DOM of this account's page (connector card with
+     *    Connected/Terhubung/Disconnect vs a Connect button).
+     * 3. Same-origin HTML of /connectors, text-searched the same way.
+     *
+     * Async fetches store their result on window.__maamConnVerify;
+     * the next scheduled probe reads it. The synchronous return is
+     * the best evidence available right now.
+     */
+    private fun buildConnectorProbeScript(slug: String, label: String): String {
+        val terms = AccountSessionCoordinator.connectorSearchTerms(slug, label)
+        return CONNECTOR_PROBE_SCRIPT
+            .replace("__SLUG_JSON__", JSONObject.quote(slug))
+            .replace("__LABEL_JSON__", JSONObject.quote(label))
+            .replace("__TERMS_JSON__", JSONArray(terms).toString())
+    }
     // Non-http(s) main-frame navigations: OAuth deep-link callbacks return to
     // the app, mailto/tel/etc. go to their handler app, intent:// is parsed
     // with its component stripped. Everything else is swallowed.
@@ -3051,7 +3850,13 @@ class AccountWebActivity : AppCompatActivity() {
                 // Only refresh when this callback completes an external
                 // browser flow we launched; an in-WebView login callback
                 // is handled by the page/JS event as before.
-                if (pendingExternalAuth != null) markExternalAuthReturned()
+                if (pendingExternalAuth != null) {
+                    markExternalAuthReturned(
+                        AccountSessionCoordinator.connectorSlugFromCallbackUrl(
+                            uri.toString(),
+                        ),
+                    )
+                }
             }
             "mailto", "tel", "sms", "smsto", "geo", "market" -> {
                 runCatching {
@@ -3166,9 +3971,11 @@ class AccountWebActivity : AppCompatActivity() {
      * - User-triggered connect/OAuth (connector-connect URL, strong OAuth
      *   URL on a gesture / from a connectors-vault page / redirect hop
      *   right after a Connect tap) opens in the phone browser / Custom
-     *   Tab, where the user's saved accounts are. The connection is
-     *   recorded server-side per Muse account; on return the account page
-     *   is refreshed once (see checkExternalAuthReturn).
+     *   Tab, where the user's saved accounts are, after a same-account
+     *   confirmation for connector flows (the server binds the
+     *   connection to the Muse account signed in in that browser). On
+     *   return the connector status is verified from this account's own
+     *   session (see checkExternalAuthReturn).
      * - Provider hosts load in-app. Known OAuth hosts and OAuth-looking
      *   URLs also still load in-app when they are NOT user-triggered
      *   (gesture-less popup), preserving opener/postMessage and this
@@ -3952,17 +4759,47 @@ class AccountWebActivity : AppCompatActivity() {
         autoHide: Boolean,
     ) {
         cancelDownloadBannerTimer()
+        downloadBannerText.maxLines = 2
         downloadBannerText.text = text
         downloadBannerText.setTextColor(
             Color.parseColor(if (isError) "#B91C1C" else "#111827")
         )
         downloadOpenBtn.visibility = if (canOpen) View.VISIBLE else View.GONE
         downloadDirBtn.visibility = if (showDir) View.VISIBLE else View.GONE
+        connectorRetryBtn.visibility = View.GONE
         downloadBannerRoot.visibility = View.VISIBLE
         if (autoHide) {
             val task = Runnable { hideDownloadBanner() }
             downloadBannerHideRunnable = task
             uiHandler.postDelayed(task, 10_000L)
+        }
+    }
+
+    /**
+     * Connector-status banner (same surface as the download banner):
+     * longer honest text, optional Retry button, optional stickiness
+     * for a final not-connected verdict the user must act on.
+     */
+    private fun showConnectorStatus(
+        text: String,
+        isError: Boolean,
+        showRetry: Boolean,
+        autoHide: Boolean,
+    ) {
+        cancelDownloadBannerTimer()
+        downloadBannerText.maxLines = 6
+        downloadBannerText.text = text
+        downloadBannerText.setTextColor(
+            Color.parseColor(if (isError) "#B91C1C" else "#111827")
+        )
+        downloadOpenBtn.visibility = View.GONE
+        downloadDirBtn.visibility = View.GONE
+        connectorRetryBtn.visibility = if (showRetry) View.VISIBLE else View.GONE
+        downloadBannerRoot.visibility = View.VISIBLE
+        if (autoHide) {
+            val task = Runnable { hideDownloadBanner() }
+            downloadBannerHideRunnable = task
+            uiHandler.postDelayed(task, 12_000L)
         }
     }
 

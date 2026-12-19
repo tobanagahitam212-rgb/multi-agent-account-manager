@@ -14,6 +14,7 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.webkit.WebView
 import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.ActivityResultLauncher
@@ -234,6 +235,18 @@ class MockLocationArgs {
     var accuracyM: Double = 25.0
 }
 
+@InvokeArg
+class MockMovementArgs {
+    var speedMps: Double = 0.0
+    var bearingDeg: Double = 0.0
+}
+
+@InvokeArg
+class MockStepArgs {
+    var bearingDeg: Double = 0.0
+    var meters: Double = 0.0
+}
+
 @TauriPlugin
 class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
     init {
@@ -304,6 +317,51 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
             put("mockActive", status.mockActive)
             put("providers", providers)
             put("error", status.error)
+            put("latitude", status.latitude)
+            put("longitude", status.longitude)
+            put("speedMps", status.speedMps)
+            put("bearingDeg", status.bearingDeg)
+            put("moving", status.moving)
+        })
+    }
+
+    @Command
+    fun setMockMovement(invoke: Invoke) {
+        val args = invoke.parseArgs(MockMovementArgs::class.java)
+        val error = MockLocationManager.setMovement(activity, args.speedMps, args.bearingDeg)
+        val status = MockLocationManager.status(activity)
+        val providers = JSArray()
+        status.providers.forEach { providers.put(it) }
+        invoke.resolve(JSObject().apply {
+            put("developerOptionsEnabled", status.developerOptionsEnabled)
+            put("mockActive", status.mockActive)
+            put("providers", providers)
+            put("error", error ?: status.error)
+            put("latitude", status.latitude)
+            put("longitude", status.longitude)
+            put("speedMps", status.speedMps)
+            put("bearingDeg", status.bearingDeg)
+            put("moving", status.moving)
+        })
+    }
+
+    @Command
+    fun moveMockStep(invoke: Invoke) {
+        val args = invoke.parseArgs(MockStepArgs::class.java)
+        val error = MockLocationManager.moveStep(activity, args.bearingDeg, args.meters)
+        val status = MockLocationManager.status(activity)
+        val providers = JSArray()
+        status.providers.forEach { providers.put(it) }
+        invoke.resolve(JSObject().apply {
+            put("developerOptionsEnabled", status.developerOptionsEnabled)
+            put("mockActive", status.mockActive)
+            put("providers", providers)
+            put("error", error ?: status.error)
+            put("latitude", status.latitude)
+            put("longitude", status.longitude)
+            put("speedMps", status.speedMps)
+            put("bearingDeg", status.bearingDeg)
+            put("moving", status.moving)
         })
     }
 
@@ -781,6 +839,85 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                     invoke.reject(AccountSessionLanguage.text("仅允许打开 http/https 授权链接", "Only http/https authorization URLs are allowed"))
                     return@runOnUiThread
                 }
+                // Connector connect URLs bind to the Muse account signed
+                // in inside the phone browser that opens them, not
+                // automatically to the account in Multi Muse. Confirm
+                // the same-account step before launching. Primary
+                // sign-in URLs (the normal openAuthTab traffic) are not
+                // connector-connect URLs and launch unchanged below.
+                if (AccountSessionCoordinator.isConnectorConnectUrl(uri)) {
+                    val slug = AccountSessionCoordinator.connectorSlugFor(uri)
+                    val label = AccountSessionCoordinator.connectorLabelFor(slug)
+                        .ifEmpty {
+                            AccountSessionLanguage.textIdEn("Konektor", "Connector")
+                        }
+                    val alias = AccountSessionCoordinator.currentActiveSpec()
+                        ?.alias?.trim().orEmpty()
+                    val identity = if (alias.isNotEmpty()) {
+                        AccountSessionLanguage.textIdEn(
+                            "Akun tujuan di Multi Muse: $alias",
+                            "Target account in Multi Muse: $alias",
+                        )
+                    } else {
+                        AccountSessionLanguage.textIdEn(
+                            "Akun tujuan: akun Muse yang sedang terbuka di Multi Muse",
+                            "Target account: the Muse account open in Multi Muse",
+                        )
+                    }
+                    AlertDialog.Builder(activity)
+                        .setTitle(
+                            AccountSessionLanguage.textIdEn(
+                                "Hubungkan $label?",
+                                "Connect $label?",
+                            ),
+                        )
+                        .setMessage(
+                            AccountSessionLanguage.textIdEn(
+                                "Connector terhubung ke akun Muse yang login di browser HP / aplikasi yang membuka halaman connect — bukan otomatis ke akun ini.\n\n" +
+                                    "$identity\n\n" +
+                                    "Di browser HP pastikan login Muse dengan email yang sama, dan pilih akun Google / email yang sama saat diminta. " +
+                                    "Satu langkah manual ini yang menentukan $label menempel ke akun yang benar.",
+                                "The connector attaches to the Muse account signed in inside the phone browser / app that opens the connect page — not automatically to this account.\n\n" +
+                                    "$identity\n\n" +
+                                    "In the phone browser make sure Muse uses the same email, and pick the same Google account / email when asked. " +
+                                    "This one manual step decides whether $label lands on the right account.",
+                            ),
+                        )
+                        .setPositiveButton(
+                            AccountSessionLanguage.textIdEn("Lanjut", "Continue"),
+                        ) { _, _ -> launchAuthTab(invoke, uri) }
+                        .setNegativeButton(
+                            AccountSessionLanguage.textIdEn("Batal", "Cancel"),
+                        ) { _, _ ->
+                            invoke.reject(
+                                AccountSessionLanguage.textIdEn(
+                                    "Connect $label dibatalkan",
+                                    "Connect $label cancelled",
+                                ),
+                            )
+                        }
+                        .setOnCancelListener {
+                            invoke.reject(
+                                AccountSessionLanguage.textIdEn(
+                                    "Connect $label dibatalkan",
+                                    "Connect $label cancelled",
+                                ),
+                            )
+                        }
+                        .show()
+                    return@runOnUiThread
+                }
+                launchAuthTab(invoke, uri)
+            } catch (t: Throwable) {
+                invoke.reject(t.message ?: AccountSessionLanguage.text("无法打开授权弹窗", "Unable to open auth tab"))
+            }
+        }
+    }
+
+    /** Native-app-first, then Custom Tab, then plain browser intent. */
+    private fun launchAuthTab(invoke: Invoke, uri: Uri) {
+        activity.runOnUiThread {
+            try {
                 // Native provider app first when installed and it claims
                 // this exact OAuth URL; otherwise Custom Tab below.
                 if (AccountSessionCoordinator.tryOpenNativeAuthApp(activity, uri) != null) {

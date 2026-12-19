@@ -32,8 +32,16 @@ class OAuthCallbackActivity : Activity() {
             // connector-status refresh) over the account list, whose
             // CLEAR_TOP launch would pop the account page off the stack
             // and lose the session view the user was connecting from.
+            // Record which connector this callback belongs to (when the
+            // callback URL names one) so return verification checks that
+            // exact connector's status on the originating account.
+            val connectorSlug =
+                AccountSessionCoordinator.connectorSlugFromCallbackUrl(callbackUrl)
             val returnedToAccount =
-                AccountSessionCoordinator.bringAccountActivityToFrontForOAuthReturn(this)
+                AccountSessionCoordinator.bringAccountActivityToFrontForOAuthReturn(
+                    this,
+                    connectorSlug,
+                )
             if (!returnedToAccount) {
                 packageManager.getLaunchIntentForPackage(packageName)?.apply {
                     addFlags(

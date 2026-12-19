@@ -227,11 +227,17 @@ object AccountSessionCoordinator {
     //
     // User-triggered connect/OAuth navigations are now handed to the phone's
     // system browser / Custom Tab (see AccountWebActivity.decideMainFrameOverride),
-    // where the user's saved Google/GitHub accounts live. The connection
-    // itself is recorded server-side against the Muse account (the OAuth
-    // `state`/connect token binds it), so the system-browser cookie jar does
-    // not need to enter the WebView: when the user returns, the account page
-    // is refreshed once and reads the Connected status from the server.
+    // where the user's saved Google/GitHub accounts live. IMPORTANT binding
+    // rule: the server attaches the finished connection to the Muse account
+    // whose session cookie is present in the browser that opens the
+    // agent.meta.ai/connectors/connect/* URL — NOT automatically to the
+    // account whose WebView tapped Connect. If the phone browser is signed
+    // in to Muse as a different account (or not signed in), the connection
+    // lands on that other account and this account stays unconnected. That
+    // is why AccountWebActivity shows a same-account confirmation before
+    // launching and verifies the real status from the account page DOM
+    // after return instead of assuming success. The system-browser cookie
+    // jar itself never enters (and must never be copied into) the WebView.
     // These hosts stay *navigable* in-app only as the safe fallback for
     // gesture-less OAuth popups, whose opener/postMessage and cookie jar
     // must not be broken. Suffix-matched, https only.
@@ -596,6 +602,137 @@ object AccountSessionCoordinator {
             path.contains("/settings") || path.contains("/connect")
     }
 
+    // ---- Connector identity from connect / callback URLs ------------------
+    // The slug in agent.meta.ai/connectors/connect/<slug> (or
+    // /vault/connect/<slug>) names the connector being connected. It is
+    // recorded when the flow is launched and again from any deep-link
+    // callback, so post-return verification checks that exact connector.
+
+    private val CONNECTOR_LABELS: Map<String, String> = mapOf(
+        "github" to "GitHub", "gitlab" to "GitLab", "bitbucket" to "Bitbucket",
+        "gmail" to "Gmail", "google" to "Google",
+        "google-drive" to "Google Drive", "drive" to "Google Drive",
+        "google-docs" to "Google Docs", "google-calendar" to "Google Calendar",
+        "calendar" to "Google Calendar",
+        "microsoft" to "Microsoft", "outlook" to "Outlook",
+        "onedrive" to "OneDrive", "teams" to "Microsoft Teams",
+        "notion" to "Notion", "slack" to "Slack", "discord" to "Discord",
+        "linkedin" to "LinkedIn", "facebook" to "Facebook",
+        "instagram" to "Instagram", "x" to "X", "twitter" to "X",
+        "spotify" to "Spotify", "dropbox" to "Dropbox", "zoom" to "Zoom",
+        "figma" to "Figma", "canva" to "Canva", "airtable" to "Airtable",
+        "asana" to "Asana", "todoist" to "Todoist", "trello" to "Trello",
+        "evernote" to "Evernote", "box" to "Box", "clickup" to "ClickUp",
+        "monday" to "monday.com", "linear" to "Linear", "miro" to "Miro",
+        "atlassian" to "Atlassian", "jira" to "Jira",
+        "confluence" to "Confluence", "salesforce" to "Salesforce",
+        "hubspot" to "HubSpot", "stripe" to "Stripe",
+        "supabase" to "Supabase", "vercel" to "Vercel", "netlify" to "Netlify",
+        "apple" to "Apple",
+    )
+
+    // OAuth host -> connector slug, for flows intercepted at the provider
+    // hop instead of the connect entry URL. Google/Microsoft stay generic:
+    // the exact product (Gmail vs Drive) is only known from the slug.
+    private val OAUTH_HOST_SLUGS: List<Pair<String, String>> = listOf(
+        "github.com" to "github", "gitlab.com" to "gitlab",
+        "bitbucket.org" to "bitbucket", "accounts.google.com" to "google",
+        "login.microsoftonline.com" to "microsoft",
+        "login.live.com" to "microsoft", "notion.so" to "notion",
+        "notion.com" to "notion", "slack.com" to "slack",
+        "discord.com" to "discord", "linkedin.com" to "linkedin",
+        "facebook.com" to "facebook", "instagram.com" to "instagram",
+        "accounts.spotify.com" to "spotify", "dropbox.com" to "dropbox",
+        "zoom.us" to "zoom", "figma.com" to "figma", "canva.com" to "canva",
+        "airtable.com" to "airtable", "asana.com" to "asana",
+        "todoist.com" to "todoist", "trello.com" to "trello",
+        "box.com" to "box", "clickup.com" to "clickup",
+        "monday.com" to "monday", "linear.app" to "linear",
+        "miro.com" to "miro", "atlassian.com" to "atlassian",
+        "atlassian.net" to "atlassian", "salesforce.com" to "salesforce",
+        "hubspot.com" to "hubspot", "x.com" to "x", "twitter.com" to "x",
+    )
+
+    /** Connector slug for a connect/OAuth URL, or "" when not recognisable. */
+    fun connectorSlugFor(uri: Uri?): String {
+        if (uri == null) return ""
+        if (isConnectorConnectUrl(uri)) {
+            val segments = uri.pathSegments.map { it.lowercase() }
+            val connectIdx = segments.lastIndexOf("connect")
+            val slug = segments.getOrNull(connectIdx + 1).orEmpty()
+            if (slug.isNotEmpty()) return slug
+        }
+        val host = uri.host?.lowercase() ?: return ""
+        return OAUTH_HOST_SLUGS
+            .firstOrNull { (h, _) -> host == h || host.endsWith(".$h") }
+            ?.second.orEmpty()
+    }
+
+    /**
+     * Connector slug carried by a deep-link OAuth callback, when present:
+     * .../connectors/connect/<slug>, .../connect/<slug>, or a
+     * connector/provider/service query parameter. "" when the callback
+     * does not name one (the launch-time slug then stays authoritative).
+     */
+    fun connectorSlugFromCallbackUrl(rawUrl: String?): String {
+        val uri = rawUrl?.takeIf { it.isNotBlank() }
+            ?.let { runCatching { Uri.parse(it) }.getOrNull() } ?: return ""
+        val fromConnect = connectorSlugFor(uri)
+        if (fromConnect.isNotEmpty() && isConnectorConnectUrl(uri)) {
+            return fromConnect
+        }
+        val segments = uri.pathSegments.map { it.lowercase() }
+        val connectIdx = segments.lastIndexOf("connect")
+        val afterConnect = segments.getOrNull(connectIdx + 1).orEmpty()
+        if (afterConnect.isNotEmpty() && afterConnect in CONNECTOR_LABELS) {
+            return afterConnect
+        }
+        for (param in listOf("connector", "connector_slug", "provider", "service")) {
+            val value = runCatching { uri.getQueryParameter(param) }
+                .getOrNull()?.trim()?.lowercase().orEmpty()
+            if (value in CONNECTOR_LABELS) return value
+        }
+        return ""
+    }
+
+    /** Human label for a connector slug ("google-drive" -> "Google Drive"). */
+    fun connectorLabelFor(slug: String): String {
+        val clean = slug.trim().lowercase()
+        if (clean.isEmpty()) return ""
+        CONNECTOR_LABELS[clean]?.let { return it }
+        return clean.split('-', '_')
+            .filter { it.isNotEmpty() }
+            .joinToString(" ") { part ->
+                part.replaceFirstChar { it.uppercaseChar() }
+            }
+    }
+
+    /**
+     * Lowercase page-text terms that identify this connector's card/row on
+     * the connectors page, most specific first. Used only to read the
+     * status the server rendered for this account — never to fabricate it.
+     */
+    fun connectorSearchTerms(slug: String, label: String): List<String> {
+        val terms = LinkedHashSet<String>()
+        if (label.isNotBlank()) terms.add(label.lowercase())
+        val spaced = slug.trim().lowercase().replace('-', ' ').replace('_', ' ')
+        if (spaced.isNotBlank()) terms.add(spaced)
+        when (slug.trim().lowercase()) {
+            "gmail" -> terms.add("google mail")
+            "x", "twitter" -> terms.add("twitter")
+            "google" -> {
+                terms.add("gmail")
+                terms.add("google drive")
+                terms.add("google calendar")
+            }
+            "microsoft" -> {
+                terms.add("outlook")
+                terms.add("onedrive")
+            }
+        }
+        return terms.filter { it.length >= 2 }
+    }
+
     // ---- Pending external-auth return -------------------------------------
     // Recorded before launching the Custom Tab / system browser so that
     // returning to the app (onResume, deep-link callback, or even after the
@@ -608,12 +745,20 @@ object AccountSessionCoordinator {
         val returnUrl: String,
         val authHost: String,
         val launchedAtMs: Long,
+        // Connector being connected (slug from the connect URL, e.g.
+        // "github" / "gmail"), so return verification knows exactly which
+        // connector's status to read back. Empty when unknown (plain OAuth
+        // hop with no recognisable connector).
+        val connectorSlug: String = "",
+        val connectorLabel: String = "",
     )
 
     private const val EXT_AUTH_UUID_KEY = "pending_ext_auth_uuid"
     private const val EXT_AUTH_RETURN_URL_KEY = "pending_ext_auth_return_url"
     private const val EXT_AUTH_HOST_KEY = "pending_ext_auth_host"
     private const val EXT_AUTH_TS_KEY = "pending_ext_auth_ts"
+    private const val EXT_AUTH_SLUG_KEY = "pending_ext_auth_connector_slug"
+    private const val EXT_AUTH_LABEL_KEY = "pending_ext_auth_connector_label"
     private const val EXT_AUTH_TTL_MS = 30 * 60 * 1000L
 
     fun savePendingExternalAuth(context: Context, pending: PendingExternalAuth) {
@@ -624,6 +769,8 @@ object AccountSessionCoordinator {
             .putString(EXT_AUTH_RETURN_URL_KEY, pending.returnUrl)
             .putString(EXT_AUTH_HOST_KEY, pending.authHost)
             .putLong(EXT_AUTH_TS_KEY, pending.launchedAtMs)
+            .putString(EXT_AUTH_SLUG_KEY, pending.connectorSlug)
+            .putString(EXT_AUTH_LABEL_KEY, pending.connectorLabel)
             .apply()
     }
 
@@ -643,6 +790,8 @@ object AccountSessionCoordinator {
             returnUrl = prefs.getString(EXT_AUTH_RETURN_URL_KEY, null).orEmpty(),
             authHost = prefs.getString(EXT_AUTH_HOST_KEY, null).orEmpty(),
             launchedAtMs = ts,
+            connectorSlug = prefs.getString(EXT_AUTH_SLUG_KEY, null).orEmpty(),
+            connectorLabel = prefs.getString(EXT_AUTH_LABEL_KEY, null).orEmpty(),
         )
     }
 
@@ -654,6 +803,8 @@ object AccountSessionCoordinator {
             .remove(EXT_AUTH_RETURN_URL_KEY)
             .remove(EXT_AUTH_HOST_KEY)
             .remove(EXT_AUTH_TS_KEY)
+            .remove(EXT_AUTH_SLUG_KEY)
+            .remove(EXT_AUTH_LABEL_KEY)
             .apply()
     }
 
@@ -663,10 +814,13 @@ object AccountSessionCoordinator {
      * off the stack) and arm its refresh-on-return. Returns false when no
      * account page is alive, so the caller falls back to the launcher.
      */
-    fun bringAccountActivityToFrontForOAuthReturn(context: Context): Boolean {
+    fun bringAccountActivityToFrontForOAuthReturn(
+        context: Context,
+        connectorSlug: String = "",
+    ): Boolean {
         val activity = synchronized(lock) { activityRef?.get() } ?: return false
         if (activity.isFinishing || activity.isDestroyed) return false
-        activity.markExternalAuthReturned()
+        activity.markExternalAuthReturned(connectorSlug)
         return runCatching {
             context.startActivity(
                 Intent(context, AccountWebActivity::class.java).apply {
@@ -680,7 +834,11 @@ object AccountSessionCoordinator {
         }.getOrDefault(false)
     }
 
-    fun emitExternalAuthReturned(spec: AndroidAccountSessionSpec, authHost: String) {
+    fun emitExternalAuthReturned(
+        spec: AndroidAccountSessionSpec,
+        authHost: String,
+        connectorSlug: String = "",
+    ) {
         val ch = synchronized(lock) {
             if (!isCurrent(spec.switchSeq, spec.viewInstanceId)) return
             eventChannel
@@ -692,6 +850,7 @@ object AccountSessionCoordinator {
             put("switchSeq", spec.switchSeq)
             put("viewInstanceId", spec.viewInstanceId)
             if (authHost.isNotEmpty()) put("authHost", authHost)
+            if (connectorSlug.isNotEmpty()) put("connectorSlug", connectorSlug)
         }
         runCatching { ch.send(obj) }
     }

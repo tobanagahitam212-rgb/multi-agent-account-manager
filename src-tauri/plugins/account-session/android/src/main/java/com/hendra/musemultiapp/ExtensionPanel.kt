@@ -21,6 +21,7 @@ import android.view.Window
 import android.webkit.JavascriptInterface
 import android.webkit.JsPromptResult
 import android.webkit.JsResult
+import android.webkit.WebResourceError
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -29,6 +30,7 @@ import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
@@ -46,7 +48,11 @@ import java.io.File
  * from the same `meta.json` storage as the manager UI), toggles them, and
  * opens each extension's popup (`action.default_popup` /
  * `browser_action.default_popup`) or options page in an in-app dialog
- * WebView that serves the installed files from `extensionsRoot`.
+ * WebView that serves the installed files from `extensionsRoot`. Like a
+ * desktop browser, the list and the popup are small windows anchored to
+ * the top end under the toolbar (width `min(360dp, screen - 24dp)`,
+ * height follows the popup content up to a cap, then scrolls); only the
+ * options page keeps a large centered window.
  *
  * Popup/options pages get a `chrome.*` shim (storage/runtime/tabs/
  * scripting subset). `chrome.tabs.sendMessage`, `chrome.runtime.sendMessage`
@@ -58,7 +64,12 @@ import java.io.File
  * Honest subset limits: no background service worker/page (messages go to
  * content-script listeners, not a background), popup storage lives in the
  * popup WebView origin (not shared with the content script's per-account
- * localStorage), and APIs beyond the shim stubs do not exist.
+ * localStorage), and APIs beyond the shim stubs do not exist. Extensions
+ * whose manifest declares a background (`hasBackground` from Rust) get a
+ * visible notice in the popup — their popup may spin forever waiting for
+ * that background — with Options/homepage/reload fallbacks, plus a
+ * loading-timeout bar if the page is still not settled after
+ * [POPUP_LOAD_TIMEOUT_MS].
  */
 data class PanelExtension(
     val id: String,
@@ -74,6 +85,11 @@ data class PanelExtension(
     val defaultTitle: String?,
     val hasContentScripts: Boolean,
     val contentScriptMatches: List<String>,
+    /** Manifest declares background.service_worker/scripts/page. */
+    val hasBackground: Boolean,
+    val backgroundKind: String?,
+    /** Manifest homepage_url or install source (https only, from Rust). */
+    val homepageUrl: String?,
     val warnings: List<String>,
     /** Raw panel JSON object, embedded into the popup shim verbatim. */
     val rawJson: String,
@@ -102,6 +118,13 @@ class ExtensionPanelController(
     private var pageWebView: WebView? = null
     private var pageExtension: PanelExtension? = null
     private var pageIsOptions: Boolean = false
+    private var pageProgress: ProgressBar? = null
+    private var pageTimeoutBar: View? = null
+    private var pageTimeoutText: TextView? = null
+    private var pageFinished: Boolean = false
+    private var pageWidthPx: Int = 0
+    private var pageMaxHeightPx: Int = 0
+    private var pageTimeoutRunnable: Runnable? = null
 
     private fun t(indonesian: String, english: String): String =
         AccountSessionLanguage.textIdEn(indonesian, english)
@@ -111,6 +134,59 @@ class ExtensionPanelController(
         value.toFloat(),
         activity.resources.displayMetrics,
     ).toInt()
+
+    /**
+     * Browser-style popup geometry: at most 360dp wide (the width Chrome
+     * popups are designed for), always leaving a 12dp margin on each side
+     * so the account page stays visible around it.
+     */
+    private fun popupWidthPx(): Int {
+        val screen = activity.resources.displayMetrics.widthPixels
+        return minOf(dp(360), screen - dp(24)).coerceAtLeast(dp(240))
+    }
+
+    /** Top offset so the window hangs below the account toolbar. */
+    private fun popupTopOffsetPx(): Int = dp(60)
+
+    private fun popupMaxHeightPx(): Int {
+        val screen = activity.resources.displayMetrics.heightPixels
+        return minOf(dp(600), screen - popupTopOffsetPx() - dp(16))
+            .coerceAtLeast(dp(240))
+    }
+
+    /**
+     * Anchor a dialog window to the top end (right in LTR) under the
+     * toolbar, like a browser extension popup, instead of centering a
+     * near-full-screen panel.
+     */
+    private fun anchorTopEnd(dialog: Dialog, widthPx: Int, heightPx: Int) {
+        dialog.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            // Browser popups do not dim the page behind them; keep only a
+            // hint of dim so the anchored window still reads as a popup.
+            setDimAmount(0.15f)
+            setLayout(widthPx, heightPx)
+            setGravity(Gravity.TOP or Gravity.END)
+            attributes = attributes.apply {
+                // With END gravity, x offsets inward from the end edge.
+                x = dp(12)
+                y = popupTopOffsetPx()
+            }
+        }
+    }
+
+    private fun smallButton(label: String, onClick: () -> Unit): Button =
+        Button(activity).apply {
+            text = label
+            textSize = 12f
+            isAllCaps = false
+            minWidth = dp(44)
+            minimumWidth = dp(44)
+            minHeight = dp(40)
+            minimumHeight = dp(40)
+            setPadding(dp(8), 0, dp(8), 0)
+            setOnClickListener { onClick() }
+        }
 
     fun enabledCount(): Int = extensions.count { it.enabled }
 
@@ -123,6 +199,7 @@ class ExtensionPanelController(
     }
 
     fun dismissAll() {
+        cancelPageTimeout()
         destroyPageWebView()
         pageDialog?.dismiss()
         pageDialog = null
@@ -162,6 +239,14 @@ class ExtensionPanelController(
                     } else {
                         (0 until matches.length()).map { matches.optString(it) }
                     },
+                    hasBackground = obj.optBoolean("hasBackground", false) ||
+                        (obj.optJSONArray("warnings")?.let { arr ->
+                            (0 until arr.length()).any {
+                                arr.optString(it) == "background_unsupported"
+                            }
+                        } ?: false),
+                    backgroundKind = nullableString("backgroundKind"),
+                    homepageUrl = nullableString("homepageUrl"),
                     warnings = if (warnings == null) {
                         emptyList()
                     } else {
@@ -264,16 +349,14 @@ class ExtensionPanelController(
         listDialog = dialog
         renderList()
         dialog.show()
-        dialog.window?.apply {
-            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-            val width = (activity.resources.displayMetrics.widthPixels * 0.94).toInt()
-            val maxHeight = (activity.resources.displayMetrics.heightPixels * 0.82).toInt()
-            setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT)
-            // Cap height so a long list scrolls instead of covering the chat.
-            card.post {
-                if (card.height > maxHeight) {
-                    setLayout(width, maxHeight)
-                }
+        // Small window anchored top-end under the toolbar, like a browser
+        // extension menu; cap height so a long list scrolls inside it.
+        val width = popupWidthPx()
+        val maxHeight = popupMaxHeightPx()
+        anchorTopEnd(dialog, width, ViewGroup.LayoutParams.WRAP_CONTENT)
+        card.post {
+            if (card.height > maxHeight) {
+                anchorTopEnd(dialog, width, maxHeight)
             }
         }
     }
@@ -439,11 +522,11 @@ class ExtensionPanelController(
             val matches = ext.contentScriptMatches.distinct().take(3).joinToString(", ")
             lines.add(t("Content script berjalan di: $matches", "Content script runs on: $matches"))
         }
-        if (ext.warnings.contains("background_unsupported")) {
+        if (ext.hasBackground || ext.warnings.contains("background_unsupported")) {
             lines.add(
                 t(
-                    "Background service worker tidak berjalan di WebView; popup & content script tetap bisa dipakai.",
-                    "The background service worker does not run in WebView; popup & content script still work.",
+                    "Background service worker tidak berjalan di WebView, jadi popup bisa loading terus dan fitur yang bergantung padanya (mis. proxy/VPN) tidak aktif. Content script tetap bisa dipakai.",
+                    "The background service worker does not run in WebView, so the popup may keep loading and features that depend on it (e.g. proxy/VPN) stay inactive. Content scripts still work.",
                 ),
             )
         }
@@ -489,6 +572,7 @@ class ExtensionPanelController(
             ).show()
             return
         }
+        cancelPageTimeout()
         destroyPageWebView()
         pageDialog?.dismiss()
         pageExtension = ext
@@ -559,7 +643,7 @@ class ExtensionPanelController(
             minHeight = dp(44)
             minimumHeight = dp(44)
             contentDescription = t("Muat ulang popup", "Reload popup")
-            setOnClickListener { pageWebView?.reload() }
+            setOnClickListener { reloadPage() }
         })
         header.addView(Button(activity).apply {
             text = "✕"
@@ -574,6 +658,40 @@ class ExtensionPanelController(
         })
         card.addView(header)
 
+        // Honest background notice: a popup waiting on its MV3 service
+        // worker (Urban VPN etc.) would otherwise spin forever with no
+        // explanation. Fallbacks stay one tap away.
+        if (!isOptions && ext.hasBackground) {
+            card.addView(buildFallbackBar(
+                ext,
+                isOptions,
+                t(
+                    "Ekstensi ini butuh background service worker, yang tidak berjalan di WebView. Popup bisa loading terus dan fitur proxy/VPN-nya tidak aktif di sini.",
+                    "This extension needs its background service worker, which does not run in WebView. The popup may keep loading and its proxy/VPN features stay inactive here.",
+                ),
+            ))
+        }
+        val timeoutText = TextView(activity).apply {
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#92400e"))
+        }
+        pageTimeoutText = timeoutText
+        val timeoutBar = buildFallbackBar(ext, isOptions, null, timeoutText)
+        timeoutBar.visibility = View.GONE
+        pageTimeoutBar = timeoutBar
+        card.addView(timeoutBar)
+
+        val progress = ProgressBar(
+            activity, null, android.R.attr.progressBarStyleHorizontal,
+        ).apply {
+            isIndeterminate = true
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(3),
+            )
+        }
+        pageProgress = progress
+        card.addView(progress)
+
         val webView = WebView(activity).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -586,19 +704,30 @@ class ExtensionPanelController(
             settings.allowContentAccess = false
             settings.javaScriptCanOpenWindowsAutomatically = true
             settings.setSupportMultipleWindows(true)
-            if (isOptions) {
-                settings.useWideViewPort = true
-                settings.loadWithOverviewMode = true
-            }
+            // Popup viewport: Chrome sizes the popup window to the page
+            // (usually 300-400 CSS px) at scale 1. The old dialog left
+            // useWideViewPort off for popups, so pages without a viewport
+            // meta laid out against a default wide viewport and rendered
+            // shrunk/cut in the narrow window. Honour the injected
+            // width=device-width meta at initial scale 1 instead, and do
+            // not let system font scaling squeeze the fixed-size layout.
+            settings.useWideViewPort = true
+            settings.loadWithOverviewMode = isOptions
+            settings.textZoom = 100
+            settings.setSupportZoom(isOptions)
+            settings.builtInZoomControls = isOptions
+            settings.displayZoomControls = false
             addJavascriptInterface(PopupBridge(ext, this), BRIDGE_NAME)
-            webViewClient = ExtensionPageClient(ext, File(root))
+            webViewClient = ExtensionPageClient(ext, File(root), isOptions)
             webChromeClient = ExtensionPageChromeClient()
         }
         pageWebView = webView
+        pageFinished = false
         card.addView(webView)
 
         dialog.setContentView(card)
         dialog.setOnDismissListener {
+            cancelPageTimeout()
             if (pageDialog === dialog) {
                 pageDialog = null
             }
@@ -608,19 +737,140 @@ class ExtensionPanelController(
         }
         pageDialog = dialog
         dialog.show()
-        dialog.window?.apply {
-            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-            val width = (activity.resources.displayMetrics.widthPixels * 0.96).toInt()
-            val heightFraction = if (isOptions) 0.88 else 0.72
-            val height = (activity.resources.displayMetrics.heightPixels * heightFraction).toInt()
-            setLayout(width, height)
-            setGravity(Gravity.CENTER)
+        if (isOptions) {
+            // Options pages are full pages in Chrome too: keep them large
+            // and centered so forms stay usable.
+            pageWidthPx = (activity.resources.displayMetrics.widthPixels * 0.94).toInt()
+            pageMaxHeightPx =
+                (activity.resources.displayMetrics.heightPixels * 0.88).toInt()
+            dialog.window?.apply {
+                setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+                setLayout(pageWidthPx, pageMaxHeightPx)
+                setGravity(Gravity.CENTER)
+            }
+        } else {
+            // Small popup anchored top-end under the toolbar; the shim
+            // reports content height and the window then hugs it (capped,
+            // scrolling inside) like a browser popup.
+            pageWidthPx = popupWidthPx()
+            pageMaxHeightPx = popupMaxHeightPx()
+            anchorTopEnd(
+                dialog,
+                pageWidthPx,
+                minOf(dp(440), pageMaxHeightPx),
+            )
         }
         val encodedPath = pagePath.split('/').joinToString("/") { Uri.encode(it) }
+        schedulePageTimeout(ext)
         webView.loadUrl("https://$EXTENSION_HOST/${ext.id}/$encodedPath")
     }
 
+    /**
+     * Amber notice bar with the fallbacks that can still work without a
+     * background: options page, extension homepage, reload.
+     */
+    private fun buildFallbackBar(
+        ext: PanelExtension,
+        isOptions: Boolean,
+        message: String?,
+        messageView: TextView? = null,
+    ): LinearLayout {
+        val bar = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#FFFBEB"))
+            setPadding(dp(12), dp(8), dp(8), dp(4))
+        }
+        val text = messageView ?: TextView(activity).apply {
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#92400e"))
+        }
+        if (message != null) text.text = message
+        bar.addView(text)
+        val buttons = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+        }
+        val optionsPath = ext.optionsPath
+        if (!isOptions && optionsPath != null) {
+            buttons.addView(smallButton("Options") {
+                openExtensionPage(ext, optionsPath, isOptions = true)
+            })
+        }
+        val homepage = ext.homepageUrl
+        if (!homepage.isNullOrEmpty()) {
+            buttons.addView(smallButton(t("Situs ekstensi", "Extension site")) {
+                host.openExternalUrl(homepage)
+            })
+        }
+        buttons.addView(smallButton(t("Muat ulang", "Reload")) { reloadPage() })
+        bar.addView(buttons)
+        return bar
+    }
+
+    private fun reloadPage() {
+        val ext = pageExtension ?: return
+        pageFinished = false
+        pageTimeoutBar?.visibility = View.GONE
+        pageProgress?.visibility = View.VISIBLE
+        schedulePageTimeout(ext)
+        pageWebView?.reload()
+    }
+
+    private fun cancelPageTimeout() {
+        pageTimeoutRunnable?.let { uiHandler.removeCallbacks(it) }
+        pageTimeoutRunnable = null
+    }
+
+    /**
+     * If the popup still has not settled after the timeout — page never
+     * finished, or it finished but the app inside is presumably still
+     * waiting on its background — surface reload + fallbacks instead of
+     * an endless spinner.
+     */
+    private fun schedulePageTimeout(ext: PanelExtension) {
+        cancelPageTimeout()
+        val runnable = Runnable {
+            if (pageDialog?.isShowing != true || pageExtension !== ext) return@Runnable
+            if (pageFinished && !ext.hasBackground) return@Runnable
+            pageProgress?.visibility = View.GONE
+            pageTimeoutText?.text = if (!pageFinished) {
+                t(
+                    "Popup belum selesai dimuat setelah ${POPUP_LOAD_TIMEOUT_MS / 1000} detik.",
+                    "The popup has not finished loading after ${POPUP_LOAD_TIMEOUT_MS / 1000} seconds.",
+                )
+            } else {
+                t(
+                    "Popup masih loading setelah ${POPUP_LOAD_TIMEOUT_MS / 1000} detik — kemungkinan menunggu background service worker yang tidak berjalan di WebView.",
+                    "The popup is still loading after ${POPUP_LOAD_TIMEOUT_MS / 1000} seconds — it is probably waiting for the background service worker, which does not run in WebView.",
+                )
+            }
+            pageTimeoutBar?.visibility = View.VISIBLE
+        }
+        pageTimeoutRunnable = runnable
+        uiHandler.postDelayed(runnable, POPUP_LOAD_TIMEOUT_MS)
+    }
+
+    /** Shim-reported popup content height (CSS px == dp at scale 1). */
+    fun onPopupContentHeight(cssPx: Int) {
+        if (pageIsOptions) return
+        val dialog = pageDialog ?: return
+        if (!dialog.isShowing || cssPx <= 0) return
+        val webView = pageWebView ?: return
+        val card = webView.parent as? View ?: return
+        val chromePx = (card.height - webView.height).coerceAtLeast(0)
+        val desired = (chromePx + dp(cssPx))
+            .coerceIn(dp(240), pageMaxHeightPx.coerceAtLeast(dp(240)))
+        val current = dialog.window?.attributes?.height ?: return
+        if (kotlin.math.abs(current - desired) > dp(4)) {
+            anchorTopEnd(dialog, pageWidthPx, desired)
+        }
+    }
+
     private fun destroyPageWebView() {
+        cancelPageTimeout()
+        pageProgress = null
+        pageTimeoutBar = null
+        pageTimeoutText = null
         val webView = pageWebView ?: return
         pageWebView = null
         pageExtension = null
@@ -638,7 +888,40 @@ class ExtensionPanelController(
     private inner class ExtensionPageClient(
         private val ext: PanelExtension,
         private val extensionsRoot: File,
+        private val isOptions: Boolean,
     ) : WebViewClient() {
+        override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
+            if (pageWebView === view) {
+                pageFinished = false
+                pageProgress?.visibility = View.VISIBLE
+            }
+        }
+
+        override fun onPageFinished(view: WebView, url: String?) {
+            if (pageWebView === view) {
+                pageFinished = true
+                pageProgress?.visibility = View.GONE
+            }
+        }
+
+        override fun onReceivedError(
+            view: WebView,
+            request: WebResourceRequest,
+            error: WebResourceError,
+        ) {
+            // Main-frame failure: show reload/fallbacks now, not after
+            // the loading timeout.
+            if (pageWebView === view && request.isForMainFrame) {
+                pageFinished = true
+                pageProgress?.visibility = View.GONE
+                pageTimeoutText?.text = t(
+                    "Popup gagal dimuat (${error.description}). Coba muat ulang.",
+                    "The popup failed to load (${error.description}). Try reloading.",
+                )
+                pageTimeoutBar?.visibility = View.VISIBLE
+            }
+        }
+
         override fun shouldOverrideUrlLoading(
             view: WebView,
             request: WebResourceRequest,
@@ -707,7 +990,7 @@ class ExtensionPanelController(
             }
             val mime = mimeForPath(relPath)
             if (mime == "text/html") {
-                val html = injectShim(String(bytes, Charsets.UTF_8), ext)
+                val html = injectShim(String(bytes, Charsets.UTF_8), ext, isOptions)
                 return WebResourceResponse(
                     mime,
                     "utf-8",
@@ -925,6 +1208,13 @@ class ExtensionPanelController(
         }
 
         @JavascriptInterface
+        fun reportContentHeight(cssPx: Int) {
+            uiHandler.post {
+                if (pageWebView === webView) onPopupContentHeight(cssPx)
+            }
+        }
+
+        @JavascriptInterface
         fun reloadPopup() {
             uiHandler.post { webView.reload() }
         }
@@ -1021,42 +1311,91 @@ class ExtensionPanelController(
      * Chrome) is stripped: it would block the shim itself, and this dialog
      * only ever serves the extension's own installed files.
      */
-    private fun injectShim(html: String, ext: PanelExtension): String {
+    private fun injectShim(html: String, ext: PanelExtension, isOptions: Boolean): String {
         val withoutCsp = CSP_META_REGEX.replace(html, "")
-        val shim = "<script>" + buildPopupShimJs(ext) + "</script>"
-        val headEnd = HEAD_OPEN_REGEX.find(withoutCsp)
+        // Viewport: extension popups are desktop pages (300-400 CSS px,
+        // usually no viewport meta). Without one, Android WebView lays
+        // them out on a wide default viewport and the content renders
+        // shrunk/narrow or cut in the small popup window. Force
+        // width=device-width at scale 1 (replacing any meta the page
+        // shipped) so 1 CSS px == 1dp in the anchored window; the shim
+        // additionally zooms fixed-width bodies down to fit instead of
+        // clipping them. Options pages only get a meta when missing.
+        val viewport = "<meta name=\"viewport\" " +
+            "content=\"width=device-width, initial-scale=1\">"
+        val fitStyle = if (isOptions) {
+            ""
+        } else {
+            "<style>html,body{max-width:100%;overflow-x:hidden}" +
+                "*,*::before,*::after{box-sizing:border-box}" +
+                "img,video,canvas,svg{max-width:100%}</style>"
+        }
+        val page = if (isOptions) {
+            withoutCsp
+        } else {
+            VIEWPORT_META_REGEX.replace(withoutCsp, "")
+        }
+        val headPrefix = (if (isOptions &&
+            VIEWPORT_META_REGEX.containsMatchIn(page)
+        ) {
+            ""
+        } else {
+            viewport
+        }) + fitStyle + "<script>" + buildPopupShimJs(ext, isOptions) + "</script>"
+        // Insert inside <head> (never before the doctype, which would
+        // trigger quirks mode); fall back to after <html>, then before
+        // the first script.
+        val headEnd = HEAD_OPEN_REGEX.find(page)
         if (headEnd != null) {
             val insertAt = headEnd.range.last + 1
-            return withoutCsp.substring(0, insertAt) + shim + withoutCsp.substring(insertAt)
+            return page.substring(0, insertAt) + headPrefix + page.substring(insertAt)
         }
-        val firstScript = withoutCsp.indexOf("<script", ignoreCase = true)
+        val htmlEnd = HTML_OPEN_REGEX.find(page)
+        if (htmlEnd != null) {
+            val insertAt = htmlEnd.range.last + 1
+            return page.substring(0, insertAt) + headPrefix + page.substring(insertAt)
+        }
+        val firstScript = page.indexOf("<script", ignoreCase = true)
         if (firstScript >= 0) {
-            return withoutCsp.substring(0, firstScript) + shim + withoutCsp.substring(firstScript)
+            return page.substring(0, firstScript) + headPrefix +
+                page.substring(firstScript)
         }
-        return shim + withoutCsp
+        return headPrefix + page
     }
 
-    private fun buildPopupShimJs(ext: PanelExtension): String {
+    private fun buildPopupShimJs(ext: PanelExtension, isOptions: Boolean): String {
         // Keep the embedded JSON from closing the script tag early.
         val data = ext.rawJson.replace("</", "<\\/")
-        return POPUP_SHIM_JS.replace("__MAAM_EXT_PANEL_DATA__", data)
+        return POPUP_SHIM_JS
+            .replace("__MAAM_EXT_PANEL_DATA__", data)
+            .replace("__MAAM_IS_POPUP__", if (isOptions) "false" else "true")
     }
 
     companion object {
         private const val EXTENSION_HOST = "maam-extension.local"
         private const val BRIDGE_NAME = "__maamExtPopup"
         private const val MAX_PAGE_FILE_BYTES = 10L * 1024 * 1024
+        private const val POPUP_LOAD_TIMEOUT_MS = 12_000L
         private val CSP_META_REGEX = Regex(
             "<meta[^>]+http-equiv\\s*=\\s*[\"']?Content-Security-Policy[\"']?[^>]*>",
             RegexOption.IGNORE_CASE,
         )
         private val HEAD_OPEN_REGEX = Regex("<head[^>]*>", RegexOption.IGNORE_CASE)
+        private val HTML_OPEN_REGEX = Regex("<html[^>]*>", RegexOption.IGNORE_CASE)
+        private val VIEWPORT_META_REGEX = Regex(
+            "<meta[^>]+name\\s*=\\s*[\"'']?viewport[\"'']?[^>]*>",
+            RegexOption.IGNORE_CASE,
+        )
     }
 }
 
 /**
  * chrome.* shim for popup/options pages. `__MAAM_EXT_PANEL_DATA__` is the
- * panel JSON object for this extension (id, manifest, i18n messages).
+ * panel JSON object for this extension (id, manifest, i18n messages);
+ * `__MAAM_IS_POPUP__` enables the popup fit/height reporting. APIs that
+ * cannot work without a background fail Chrome-style (lastError /
+ * rejected promise / disconnecting Port) rather than throwing or never
+ * calling back, which is what left popups spinning.
  * Storage uses the same localStorage namespace as the content-script shim,
  * but this dialog's origin differs from the account page origin, so values
  * persist across popup opens without being shared with content scripts.
@@ -1064,6 +1403,7 @@ class ExtensionPanelController(
 private const val POPUP_SHIM_JS = """
 (() => {
   const EXT = __MAAM_EXT_PANEL_DATA__;
+  const IS_POPUP = __MAAM_IS_POPUP__;
   const bridge = window.__maamExtPopup || null;
   const runtimeId = EXT.chromeId || EXT.id;
   const pending = Object.create(null);
@@ -1108,6 +1448,71 @@ private const val POPUP_SHIM_JS = """
       hasListeners() { return fns.length > 0; },
       _fire() { for (const fn of fns.slice()) { try { fn.apply(null, arguments); } catch (_) {} } },
     };
+  }
+  // APIs that genuinely cannot work here fail the Chrome way: callback
+  // invoked with runtime.lastError set, or a rejected promise when the
+  // caller used the promise form. Throwing synchronously (or never
+  // calling back) is what leaves popups spinning forever.
+  function failApi(message, callback) {
+    runtime.lastError = { message };
+    if (typeof callback === 'function') {
+      const promise = Promise.resolve(undefined);
+      queueMicrotask(() => {
+        try { callback(undefined); } catch (_) {}
+        runtime.lastError = null;
+      });
+      return promise;
+    }
+    const err = new Error(message);
+    runtime.lastError = null;
+    return Promise.reject(err);
+  }
+  function makeSetting(defaultValue) {
+    let value = defaultValue;
+    return {
+      get(details, callback) {
+        if (typeof details === 'function') callback = details;
+        return finish({ value, levelOfControl: 'not_controllable' }, callback);
+      },
+      set(details, callback) {
+        if (details && 'value' in details) value = details.value;
+        return finish(undefined, callback);
+      },
+      clear(details, callback) {
+        if (typeof details === 'function') callback = details;
+        value = defaultValue;
+        return finish(undefined, callback);
+      },
+      onChange: makeEvent(),
+    };
+  }
+  // No background exists to connect to. Return a Port that disconnects
+  // on the next tick with lastError set, like Chrome does when the
+  // receiving end is missing, instead of throwing synchronously.
+  function makeDisconnectedPort(name) {
+    const onMessage = makeEvent();
+    const onDisconnect = makeEvent();
+    let disconnected = false;
+    const port = {
+      name: name || '',
+      sender: { id: runtimeId, url: location.href },
+      error: null,
+      postMessage() {},
+      disconnect() { disconnected = true; },
+      onMessage,
+      onDisconnect,
+    };
+    queueMicrotask(() => {
+      if (disconnected) return;
+      disconnected = true;
+      runtime.lastError = {
+        message: 'Could not establish connection. Receiving end does not exist.',
+      };
+      port.error = runtime.lastError;
+      onDisconnect._fire(port);
+      runtime.lastError = null;
+    });
+    return port;
   }
   const storageChanged = makeEvent();
   function makeStorageArea(area) {
@@ -1171,6 +1576,13 @@ private const val POPUP_SHIM_JS = """
         return finish(size, callback);
       },
       setAccessLevel(options, callback) { return finish(undefined, callback); },
+      getKeys(callback) { return finish(Object.keys(readAll()), callback); },
+      onChanged: storageChanged,
+      QUOTA_BYTES: 10485760,
+      QUOTA_BYTES_PER_ITEM: 8192,
+      MAX_ITEMS: 512,
+      MAX_WRITE_OPERATIONS_PER_HOUR: 1800,
+      MAX_WRITE_OPERATIONS_PER_MINUTE: 120,
     };
   }
   function tabInfo() {
@@ -1260,9 +1672,51 @@ private const val POPUP_SHIM_JS = """
     onConnectExternal: makeEvent(),
     onInstalled: makeEvent(),
     onStartup: makeEvent(),
-    connect() {
-      throw new Error('chrome.runtime.connect is not supported in the Multi Muse WebView subset (no background worker)');
+    onSuspend: makeEvent(),
+    onSuspendCanceled: makeEvent(),
+    onUpdateAvailable: makeEvent(),
+    onBrowserUpdateAvailable: makeEvent(),
+    onRestartRequired: makeEvent(),
+    onUserScriptMessage: makeEvent(),
+    OnInstalledReason: { INSTALL: 'install', UPDATE: 'update', CHROME_UPDATE: 'chrome_update', SHARED_MODULE_UPDATE: 'shared_module_update' },
+    OnRestartRequiredReason: { APP_UPDATE: 'app_update', OS_UPDATE: 'os_update', PERIODIC: 'periodic' },
+    PlatformOs: { ANDROID: 'android', CROS: 'cros', LINUX: 'linux', MAC: 'mac', OPENBSD: 'openbsd', WIN: 'win' },
+    PlatformArch: { ARM: 'arm', ARM64: 'arm64', X86_32: 'x86-32', X86_64: 'x86-64' },
+    RequestUpdateCheckStatus: { THROTTLED: 'throttled', NO_UPDATE: 'no_update', UPDATE_AVAILABLE: 'update_available' },
+    ContextType: { TAB: 'TAB', POPUP: 'POPUP', BACKGROUND: 'BACKGROUND', OFFSCREEN_DOCUMENT: 'OFFSCREEN_DOCUMENT', SIDE_PANEL: 'SIDE_PANEL' },
+    connect(extensionId, connectInfo) {
+      const info = connectInfo && typeof connectInfo === 'object' ? connectInfo
+        : extensionId && typeof extensionId === 'object' ? extensionId : null;
+      return makeDisconnectedPort((info && info.name) || '');
     },
+    connectNative(application) { return makeDisconnectedPort(String(application || '')); },
+    sendNativeMessage(application, message, callback) {
+      if (typeof message === 'function') callback = message;
+      return failApi('Native messaging host not found (not supported in the Multi Muse WebView subset)', callback);
+    },
+    getBackgroundPage(callback) { return finish(null, callback); },
+    getContexts(filter, callback) {
+      if (typeof filter === 'function') callback = filter;
+      return finish([{
+        contextType: IS_POPUP ? 'POPUP' : 'TAB',
+        documentId: 'maam-popup',
+        documentUrl: location.href,
+        frameId: 0,
+        tabId: 1,
+        windowId: 1,
+        incognito: false,
+      }], callback);
+    },
+    getFrameId(target) { return 0; },
+    setUninstallURL(url, callback) { return finish(undefined, callback); },
+    requestUpdateCheck(callback) {
+      if (typeof callback === 'function') {
+        queueMicrotask(() => { try { callback('no_update', undefined); } catch (_) {} });
+      }
+      return Promise.resolve(['no_update', undefined]);
+    },
+    restart() { if (bridge) bridge.reloadPopup(); },
+    restartAfterDelay(seconds, callback) { return finish(undefined, callback); },
     openOptionsPage(callback) {
       if (EXT.optionsPath && bridge) bridge.openOptions();
       return finish(undefined, callback);
@@ -1283,6 +1737,25 @@ private const val POPUP_SHIM_JS = """
       },
       getBadgeText(details, callback) { return finish(badgeText, callback); },
       setBadgeBackgroundColor(details, callback) { return finish(undefined, callback); },
+      getBadgeBackgroundColor(details, callback) {
+        if (typeof details === 'function') callback = details;
+        return finish([0, 0, 0, 0], callback);
+      },
+      setBadgeTextColor(details, callback) { return finish(undefined, callback); },
+      getBadgeTextColor(details, callback) {
+        if (typeof details === 'function') callback = details;
+        return finish([255, 255, 255, 255], callback);
+      },
+      isEnabled(tabId, callback) {
+        if (typeof tabId === 'function') callback = tabId;
+        return finish(true, callback);
+      },
+      openPopup(options, callback) {
+        if (typeof options === 'function') callback = options;
+        return finish(undefined, callback);
+      },
+      getUserSettings(callback) { return finish({ isOnToolbar: true }, callback); },
+      onUserSettingsChanged: makeEvent(),
       setTitle(details, callback) {
         title = details && details.title ? String(details.title) : title;
         return finish(undefined, callback);
@@ -1297,13 +1770,16 @@ private const val POPUP_SHIM_JS = """
     };
   }
   const action = badgeStub();
+  let registeredScripts = [];
   const shim = {
     runtime,
     storage: {
       local: makeStorageArea('local'),
       sync: makeStorageArea('sync'),
       session: makeStorageArea('session'),
+      managed: makeStorageArea('managed'),
       onChanged: storageChanged,
+      AccessLevel: { TRUSTED_CONTEXTS: 'TRUSTED_CONTEXTS', TRUSTED_AND_UNTRUSTED_CONTEXTS: 'TRUSTED_AND_UNTRUSTED_CONTEXTS' },
     },
     i18n: {
       getMessage(key, substitutions) {
@@ -1318,6 +1794,9 @@ private const val POPUP_SHIM_JS = """
         });
       },
       getUILanguage() { return navigator.language || 'id'; },
+      detectLanguage(text, callback) {
+        return finish({ isReliable: false, languages: [] }, callback);
+      },
       getAcceptLanguages(callback) {
         const langs = navigator.languages
           ? Array.from(navigator.languages) : [navigator.language || 'id'];
@@ -1384,9 +1863,67 @@ private const val POPUP_SHIM_JS = """
         return executeInTab(code, callback, false)
           .then((value) => (Array.isArray(value) ? value : [value]));
       },
+      captureVisibleTab(windowId, options, callback) {
+        if (typeof windowId === 'function') callback = windowId;
+        else if (typeof options === 'function') callback = options;
+        return failApi('chrome.tabs.captureVisibleTab is not supported in the Multi Muse WebView subset', callback);
+      },
+      detectLanguage(tabId, callback) {
+        if (typeof tabId === 'function') callback = tabId;
+        return finish('und', callback);
+      },
+      duplicate(tabId, callback) {
+        if (typeof tabId === 'function') callback = tabId;
+        return finish(tabInfo(), callback);
+      },
+      getZoom(tabId, callback) {
+        if (typeof tabId === 'function') callback = tabId;
+        return finish(1, callback);
+      },
+      setZoom(tabId, zoomFactor, callback) {
+        if (typeof zoomFactor === 'function') callback = zoomFactor;
+        return finish(undefined, callback);
+      },
+      getZoomSettings(tabId, callback) {
+        if (typeof tabId === 'function') callback = tabId;
+        return finish({ mode: 'automatic', scope: 'per-origin', defaultZoomFactor: 1 }, callback);
+      },
+      setZoomSettings(tabId, zoomSettings, callback) {
+        if (typeof zoomSettings === 'function') callback = zoomSettings;
+        return finish(undefined, callback);
+      },
+      goBack(tabId, callback) {
+        if (typeof tabId === 'function') callback = tabId;
+        return executeInTab('history.back()', callback, false).then(() => undefined);
+      },
+      goForward(tabId, callback) {
+        if (typeof tabId === 'function') callback = tabId;
+        return executeInTab('history.forward()', callback, false).then(() => undefined);
+      },
+      group(options, callback) { return finish(1, callback); },
+      ungroup(tabIds, callback) { return finish(undefined, callback); },
+      highlight(highlightInfo, callback) {
+        return finish({ id: 1, focused: true, type: 'normal', tabs: [tabInfo()] }, callback);
+      },
+      move(tabIds, moveProperties, callback) { return finish(tabInfo(), callback); },
+      remove(tabIds, callback) { return finish(undefined, callback); },
+      discard(tabId, callback) {
+        if (typeof tabId === 'function') callback = tabId;
+        return finish(tabInfo(), callback);
+      },
+      TAB_ID_NONE: -1,
+      onCreated: makeEvent(),
       onUpdated: makeEvent(),
       onActivated: makeEvent(),
       onRemoved: makeEvent(),
+      onMoved: makeEvent(),
+      onAttached: makeEvent(),
+      onDetached: makeEvent(),
+      onReplaced: makeEvent(),
+      onZoomChange: makeEvent(),
+      onHighlighted: makeEvent(),
+      onSelectionChanged: makeEvent(),
+      onActiveChanged: makeEvent(),
     },
     scripting: {
       executeScript(injection, callback) {
@@ -1430,15 +1967,53 @@ private const val POPUP_SHIM_JS = """
         return executeInTab(code, callback, false).then(() => undefined);
       },
       removeCSS(injection, callback) { return finish(undefined, callback); },
+      registerContentScripts(scripts, callback) {
+        registeredScripts = Array.isArray(scripts) ? scripts.slice() : [];
+        return finish(undefined, callback);
+      },
+      unregisterContentScripts(filter, callback) {
+        if (typeof filter === 'function') callback = filter;
+        registeredScripts = [];
+        return finish(undefined, callback);
+      },
+      getRegisteredContentScripts(filter, callback) {
+        if (typeof filter === 'function') callback = filter;
+        return finish(registeredScripts.slice(), callback);
+      },
+      updateContentScripts(scripts, callback) {
+        registeredScripts = Array.isArray(scripts) ? scripts.slice() : registeredScripts;
+        return finish(undefined, callback);
+      },
+      ExecutionWorld: { ISOLATED: 'ISOLATED', MAIN: 'MAIN' },
+      CSSOrigin: { AUTHOR: 'AUTHOR', USER: 'USER' },
     },
     action,
     browserAction: action,
     pageAction: action,
     windows: {
+      WINDOW_ID_NONE: -1,
+      WINDOW_ID_CURRENT: -2,
       getCurrent(getInfo, callback) {
         if (typeof getInfo === 'function') callback = getInfo;
-        return finish({ id: 1, focused: true, type: 'normal', tabs: [tabInfo()] }, callback);
+        return finish({ id: 1, focused: true, type: 'normal', state: 'normal', tabs: [tabInfo()] }, callback);
       },
+      get(windowId, getInfo, callback) {
+        if (typeof getInfo === 'function') callback = getInfo;
+        return finish({ id: 1, focused: true, type: 'normal', state: 'normal', tabs: [tabInfo()] }, callback);
+      },
+      getAll(getInfo, callback) {
+        if (typeof getInfo === 'function') callback = getInfo;
+        return finish([{ id: 1, focused: true, type: 'normal', state: 'normal', tabs: [tabInfo()] }], callback);
+      },
+      getLastFocused(getInfo, callback) {
+        if (typeof getInfo === 'function') callback = getInfo;
+        return finish({ id: 1, focused: true, type: 'normal', state: 'normal', tabs: [tabInfo()] }, callback);
+      },
+      update(windowId, updateInfo, callback) {
+        return finish({ id: 1, focused: true, type: 'normal', state: 'normal' }, callback);
+      },
+      remove(windowId, callback) { return finish(undefined, callback); },
+      onCreated: makeEvent(),
       create(createData, callback) {
         const url = createData && createData.url ? String(createData.url) : '';
         if (url && bridge) bridge.openExternal(url);
@@ -1454,6 +2029,9 @@ private const val POPUP_SHIM_JS = """
       inIncognitoContext: false,
       isAllowedIncognitoAccess(callback) { return finish(false, callback); },
       isAllowedFileSchemeAccess(callback) { return finish(false, callback); },
+      sendRequest() { return runtime.sendMessage.apply(null, arguments); },
+      onRequest: runtime.onMessage,
+      onRequestExternal: runtime.onMessageExternal,
     },
     permissions: {
       contains(permissions, callback) { return finish(true, callback); },
@@ -1537,12 +2115,123 @@ private const val POPUP_SHIM_JS = """
     },
     identity: {
       getAuthToken(details, callback) {
-        runtime.lastError = { message: 'chrome.identity is not supported in the Multi Muse WebView subset' };
-        if (typeof callback === 'function') {
-          queueMicrotask(() => { try { callback(undefined); } catch (_) {} runtime.lastError = null; });
-        }
-        return Promise.reject(new Error(runtime.lastError.message));
+        if (typeof details === 'function') callback = details;
+        return failApi('chrome.identity is not supported in the Multi Muse WebView subset', callback);
       },
+      getProfileUserInfo(callback) { return finish({ email: '', id: '' }, callback); },
+      launchWebAuthFlow(details, callback) {
+        return failApi('chrome.identity.launchWebAuthFlow is not supported in the Multi Muse WebView subset', callback);
+      },
+      onSignInChanged: makeEvent(),
+    },
+    // Proxy/VPN popups (Urban VPN etc.) read chrome.proxy.settings and
+    // chrome.privacy before rendering; without these the popup dies or
+    // spins. Values are honest: nothing here controls the real proxy.
+    proxy: {
+      settings: makeSetting({ mode: 'direct' }),
+      onProxyError: makeEvent(),
+    },
+    privacy: {
+      network: {
+        networkPredictionEnabled: makeSetting(true),
+        webRTCIPHandlingPolicy: makeSetting('default'),
+        webRTCMultipleRoutesEnabled: makeSetting(true),
+        webRTCNonProxiedUdpEnabled: makeSetting(true),
+      },
+      services: {
+        alternateErrorPagesEnabled: makeSetting(true),
+        autofillAddressEnabled: makeSetting(true),
+        autofillCreditCardEnabled: makeSetting(true),
+        passwordSavingEnabled: makeSetting(true),
+        safeBrowsingEnabled: makeSetting(true),
+        safeBrowsingExtendedReportingEnabled: makeSetting(false),
+        searchSuggestEnabled: makeSetting(true),
+        spellingServiceEnabled: makeSetting(true),
+        translationServiceEnabled: makeSetting(true),
+      },
+      websites: {
+        thirdPartyCookiesAllowed: makeSetting(true),
+        hyperlinkAuditingEnabled: makeSetting(true),
+        referrersEnabled: makeSetting(true),
+        protectedContentEnabled: makeSetting(true),
+        doNotTrackEnabled: makeSetting(false),
+        topicsEnabled: makeSetting(false),
+        fledgeEnabled: makeSetting(false),
+        adMeasurementEnabled: makeSetting(false),
+      },
+    },
+    webNavigation: {
+      getFrame(details, callback) { return finish(null, callback); },
+      getAllFrames(details, callback) {
+        return finish([{ frameId: 0, parentFrameId: -1, url: tabInfo().url || '' }], callback);
+      },
+      onBeforeNavigate: makeEvent(),
+      onCommitted: makeEvent(),
+      onDOMContentLoaded: makeEvent(),
+      onCompleted: makeEvent(),
+      onErrorOccurred: makeEvent(),
+      onCreatedNavigationTarget: makeEvent(),
+      onReferenceFragmentUpdated: makeEvent(),
+      onTabReplaced: makeEvent(),
+      onHistoryStateUpdated: makeEvent(),
+    },
+    downloads: {
+      download(options, callback) {
+        const url = options && options.url ? String(options.url) : '';
+        if (url && bridge && (url.startsWith('https://') || url.startsWith('http://'))) {
+          bridge.openExternal(url);
+        }
+        return finish(1, callback);
+      },
+      search(query, callback) { return finish([], callback); },
+      pause(downloadId, callback) { return finish(undefined, callback); },
+      resume(downloadId, callback) { return finish(undefined, callback); },
+      cancel(downloadId, callback) { return finish(undefined, callback); },
+      erase(query, callback) { return finish([], callback); },
+      onCreated: makeEvent(),
+      onChanged: makeEvent(),
+      onDeterminingFilename: makeEvent(),
+    },
+    history: {
+      search(query, callback) { return finish([], callback); },
+      getVisits(details, callback) { return finish([], callback); },
+      addUrl(details, callback) { return finish(undefined, callback); },
+      deleteUrl(details, callback) { return finish(undefined, callback); },
+      deleteRange(range, callback) { return finish(undefined, callback); },
+      deleteAll(callback) { return finish(undefined, callback); },
+      onVisited: makeEvent(),
+      onVisitRemoved: makeEvent(),
+    },
+    bookmarks: {
+      getTree(callback) { return finish([], callback); },
+      getChildren(id, callback) { return finish([], callback); },
+      search(query, callback) { return finish([], callback); },
+      getRecent(numberOfItems, callback) { return finish([], callback); },
+      onCreated: makeEvent(),
+      onRemoved: makeEvent(),
+      onChanged: makeEvent(),
+      onMoved: makeEvent(),
+    },
+    topSites: { get(callback) { return finish([], callback); } },
+    sessions: {
+      getRecentlyClosed(filter, callback) {
+        if (typeof filter === 'function') callback = filter;
+        return finish([], callback);
+      },
+      getDevices(filter, callback) {
+        if (typeof filter === 'function') callback = filter;
+        return finish([], callback);
+      },
+      onChanged: makeEvent(),
+    },
+    idle: {
+      queryState(detectionIntervalInSeconds, callback) { return finish('active', callback); },
+      setDetectionInterval(intervalInSeconds) {},
+      onStateChanged: makeEvent(),
+    },
+    power: {
+      requestKeepAwake(level) {},
+      releaseKeepAwake() {},
     },
   };
   window.chrome = shim;
@@ -1553,5 +2242,72 @@ private const val POPUP_SHIM_JS = """
     if (bridge && bridge.closePopup) bridge.closePopup();
     else if (originalClose) originalClose();
   };
+  // Popup sizing, browser-style: Chrome grows the popup window to the
+  // page (max 800x600). Here the native window is anchored top-end at
+  // min(360dp, screen-24dp); report content height so it can hug the
+  // page, and zoom a fixed-width body (e.g. 400px design on a 336dp
+  // window) down to fit instead of clipping its right edge.
+  if (IS_POPUP && typeof document !== 'undefined') {
+    let appliedZoom = 1;
+    let naturalWidth = 0;
+    let scheduled = false;
+    const reportSize = () => {
+      scheduled = false;
+      try {
+        const body = document.body;
+        const rootEl = document.documentElement;
+        if (!body || !rootEl) return;
+        const measured = Math.max(rootEl.scrollWidth || 0, body.scrollWidth || 0);
+        // scrollWidth is in zoomed space once zoom is applied; recover
+        // the natural design width before deciding the next zoom.
+        naturalWidth = Math.max(naturalWidth, measured / appliedZoom);
+        const available = window.innerWidth || naturalWidth;
+        let zoom = 1;
+        if (naturalWidth > available + 1 && available > 0) {
+          zoom = Math.max(0.65, available / naturalWidth);
+        }
+        if (Math.abs(zoom - appliedZoom) > 0.01) {
+          appliedZoom = zoom;
+          body.style.zoom = zoom === 1 ? '' : String(zoom);
+        }
+        const rectHeight = body.getBoundingClientRect
+          ? body.getBoundingClientRect().height : 0;
+        const height = Math.ceil(Math.max(
+          rectHeight,
+          Math.max(rootEl.scrollHeight || 0, body.scrollHeight || 0) * appliedZoom,
+        ));
+        if (height > 0 && bridge && bridge.reportContentHeight) {
+          bridge.reportContentHeight(height);
+        }
+      } catch (_) {}
+    };
+    const schedule = () => {
+      if (scheduled) return;
+      scheduled = true;
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(reportSize);
+      } else {
+        setTimeout(reportSize, 50);
+      }
+    };
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', schedule);
+    }
+    window.addEventListener('load', schedule);
+    window.addEventListener('resize', schedule);
+    if (typeof ResizeObserver === 'function') {
+      const observer = new ResizeObserver(schedule);
+      const observe = () => {
+        if (document.body) observer.observe(document.body);
+        if (document.documentElement) observer.observe(document.documentElement);
+      };
+      if (document.body) observe();
+      else document.addEventListener('DOMContentLoaded', observe);
+    }
+    // SPA popups swap spinner -> content without a resize the observer
+    // always catches; a few early re-checks cover the common case.
+    for (const delay of [100, 400, 1000, 2500]) setTimeout(schedule, delay);
+    schedule();
+  }
 })();
 """
