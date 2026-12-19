@@ -4,19 +4,31 @@
 //! extensions, so this module implements the part that can run honestly inside
 //! a WebView: `.zip`/`.crx` (CRX2/CRX3, incl. Chrome Web Store downloads)
 //! extensions whose **content scripts** (JS/CSS) are injected into account
-//! pages, plus a small `chrome.*` shim
-//! (`runtime.id/getURL/sendMessage/onMessage`, `storage.local`, `i18n`).
-//! The Android account toolbar (puzzle button) lists installed extensions
-//! and opens each extension's popup (`action.default_popup` /
-//! `browser_action.default_popup`) or options page in an in-app dialog
-//! WebView serving the installed files, with its own `chrome.*` shim
-//! (`storage`, `runtime`, `tabs`, `scripting` subset; see
-//! `ExtensionPanel.kt`).
+//! pages, plus a `chrome.*` shim (`runtime` messaging/ports, shared
+//! `storage.local/sync/session` with `onChanged`, `i18n`, and routed
+//! `alarms`/`action`/`tabs` subsets). The Android account toolbar (puzzle
+//! button) lists installed extensions and opens each extension's popup
+//! (`action.default_popup` / `browser_action.default_popup`) or options page
+//! in an in-app dialog WebView serving the installed files, with its own
+//! `chrome.*` shim (see `ExtensionPanel.kt`).
 //!
-//! Not supported (WebView limitation, surfaced in the UI): background
-//! service workers/pages, devtools panels, and the full Chrome API
-//! surface. Content scripts run in the page world, not Chrome's isolated
-//! world.
+//! On Android a native broker (Kotlin) additionally runs each extension's
+//! background service worker / scripts / page in a hidden WebView and routes
+//! messages, ports, storage, alarms and action state between background,
+//! popup and content contexts through the `window.__maamExtNative` bridge
+//! this module's runtime captures (and immediately deletes from `window`)
+//! at document start. That background runtime is still a subset: it is a
+//! hidden WebView, not a real service worker, so service-worker-only APIs
+//! (`self.registration`, Cache Storage semantics, worker lifecycle) and the
+//! full Chrome API surface (devtools panels, `proxy`, `declarativeNetRequest`,
+//! `webRequest`, ...) do not exist; the panel JSON therefore reports the
+//! background declaration plus a `background_runtime_subset` warning instead
+//! of the old `background_unsupported`. On desktop/iOS there is no native
+//! broker: content scripts fall back to same-page messaging/ports and
+//! per-origin `localStorage` storage, and background code does not run.
+//! Content scripts run in the page world, not Chrome's isolated world, and
+//! `all_frames` injection from the top frame can only reach same-origin
+//! subframes (cross-origin frames are unreachable from page JS).
 //!
 //! Layout on disk: `<app_data_dir>/browser-extensions/<id>/` containing the
 //! unzipped extension files plus a `meta.json` written by this module.
@@ -56,6 +68,14 @@ pub struct BrowserExtensionContentScript {
   pub run_at: String,
   #[serde(default)]
   pub all_frames: bool,
+  /// `match_about_blank`: also inject into `about:blank`/`about:srcdoc`
+  /// frames whose parent URL matches.
+  #[serde(default)]
+  pub match_about_blank: bool,
+  /// `match_origin_as_fallback`: for opaque-origin frames (`data:`,
+  /// `blob:`, `about:`) match against the initiator/parent URL instead.
+  #[serde(default)]
+  pub match_origin_as_fallback: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -73,8 +93,10 @@ pub struct BrowserExtensionMeta {
   #[serde(default)]
   pub icon_data_url: Option<String>,
   /// Machine-readable warning codes; the frontend localizes them.
-  /// e.g. `background_unsupported`, `no_content_scripts`,
-  /// `script_too_large:<path>`, `missing_file:<path>`.
+  /// e.g. `background_runtime_subset`, `no_content_scripts`,
+  /// `script_too_large:<path>`, `missing_file:<path>`. (Metas written by
+  /// older builds may still carry `background_unsupported`; the panel JSON
+  /// rewrites it to `background_runtime_subset`.)
   #[serde(default)]
   pub warnings: Vec<String>,
   #[serde(default)]
@@ -96,6 +118,26 @@ pub struct BrowserExtensionMeta {
   /// `options_page` / `options_ui.page` from the manifest, when present.
   #[serde(default)]
   pub options_path: Option<String>,
+  /// Background declaration parsed from the manifest at install time:
+  /// `"service_worker"` (MV3), `"scripts"` or `"page"` (MV2). The Android
+  /// native broker runs these in a hidden WebView; the panel JSON
+  /// re-derives them from `manifest.json` for metas written before these
+  /// fields existed.
+  #[serde(default)]
+  pub background_kind: Option<String>,
+  /// Background entry scripts: `[service_worker]` for MV3, the
+  /// `background.scripts` list for MV2, empty for a background page.
+  #[serde(default)]
+  pub background_scripts: Vec<String>,
+  /// `background.page` (MV2), when declared.
+  #[serde(default)]
+  pub background_page: Option<String>,
+  /// `background.type` (`"module"` / `"classic"`), when declared.
+  #[serde(default)]
+  pub background_type: Option<String>,
+  /// `background.persistent` (MV2), when declared.
+  #[serde(default)]
+  pub background_persistent: Option<bool>,
 }
 
 fn extensions_root(app_data_dir: &Path) -> PathBuf {
@@ -306,6 +348,14 @@ fn parse_content_scripts(manifest: &serde_json::Value) -> Vec<BrowserExtensionCo
         .get("all_frames")
         .and_then(|v| v.as_bool())
         .unwrap_or(false),
+      match_about_blank: item
+        .get("match_about_blank")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false),
+      match_origin_as_fallback: item
+        .get("match_origin_as_fallback")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false),
     });
   }
   out
@@ -406,22 +456,108 @@ pub fn parse_options_path(manifest: &serde_json::Value) -> Option<String> {
     })
 }
 
-/// Kind of background context the manifest declares, if any:
-/// `"service_worker"` (MV3), `"scripts"` or `"page"` (MV2). None of these
-/// run in a WebView, so the popup panel uses this to warn honestly instead
-/// of leaving the user staring at a popup that spins forever waiting for
-/// its background (the Urban VPN case).
-pub fn parse_background_kind(manifest: &serde_json::Value) -> Option<&'static str> {
+/// Parsed `background` declaration from the manifest. The Android native
+/// broker loads `scripts` (or `page`) into a hidden WebView and routes
+/// messaging/storage between contexts; `kind`/`type`/`persistent` tell it
+/// (and the UI) exactly what was declared. Paths go through
+/// `normalize_page_path`, so traversal/absolute URLs never reach the
+/// native side as loadable entries.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BackgroundInfo {
+  /// `"service_worker"` (MV3), `"scripts"` or `"page"` (MV2).
+  pub kind: &'static str,
+  /// Entry scripts: `[service_worker]` or `background.scripts`.
+  pub scripts: Vec<String>,
+  /// `background.page`, when declared (and valid).
+  pub page: Option<String>,
+  /// `background.type`: `"module"` or `"classic"` when declared as such.
+  pub background_type: Option<String>,
+  /// `background.persistent`, when declared as a bool.
+  pub persistent: Option<bool>,
+}
+
+pub fn parse_background(manifest: &serde_json::Value) -> Option<BackgroundInfo> {
   let background = manifest.get("background")?;
-  if background.get("service_worker").is_some() {
-    Some("service_worker")
-  } else if background.get("scripts").is_some() {
-    Some("scripts")
-  } else if background.get("page").is_some() {
-    Some("page")
-  } else {
-    None
+  if !background.is_object() {
+    return None;
   }
+  let background_type = background
+    .get("type")
+    .and_then(|v| v.as_str())
+    .map(|s| s.trim().to_ascii_lowercase())
+    .filter(|s| s == "module" || s == "classic");
+  let persistent = background.get("persistent").and_then(|v| v.as_bool());
+  if let Some(service_worker) = background.get("service_worker") {
+    return Some(BackgroundInfo {
+      kind: "service_worker",
+      scripts: service_worker
+        .as_str()
+        .and_then(normalize_page_path)
+        .into_iter()
+        .collect(),
+      page: None,
+      background_type,
+      persistent,
+    });
+  }
+  if let Some(scripts) = background.get("scripts") {
+    let scripts = scripts
+      .as_array()
+      .map(|arr| {
+        arr
+          .iter()
+          .filter_map(|v| v.as_str().and_then(normalize_page_path))
+          .collect()
+      })
+      .unwrap_or_default();
+    return Some(BackgroundInfo {
+      kind: "scripts",
+      scripts,
+      page: None,
+      background_type,
+      persistent,
+    });
+  }
+  if let Some(page) = background.get("page") {
+    return Some(BackgroundInfo {
+      kind: "page",
+      scripts: Vec::new(),
+      page: page.as_str().and_then(normalize_page_path),
+      background_type,
+      persistent,
+    });
+  }
+  None
+}
+
+/// Kind of background context the manifest declares, if any:
+/// `"service_worker"` (MV3), `"scripts"` or `"page"` (MV2).
+pub fn parse_background_kind(manifest: &serde_json::Value) -> Option<&'static str> {
+  parse_background(manifest).map(|info| info.kind)
+}
+
+/// Warning code for an extension that declares a background context. The
+/// Android hidden-WebView background runtime covers the common subset, so
+/// this replaces the old `background_unsupported` (which claimed the
+/// background never runs at all).
+pub const BACKGROUND_WARNING: &str = "background_runtime_subset";
+/// Pre-broker warning code still present in old `meta.json` files; panel
+/// JSON rewrites it to [`BACKGROUND_WARNING`].
+pub const LEGACY_BACKGROUND_WARNING: &str = "background_unsupported";
+
+/// Normalize a stored warning list for display: drop both background codes
+/// (legacy and current), then re-add the current one iff the extension
+/// actually declares a background context.
+fn normalize_warnings(warnings: &[String], has_background: bool) -> Vec<String> {
+  let mut out: Vec<String> = warnings
+    .iter()
+    .filter(|w| w.as_str() != BACKGROUND_WARNING && w.as_str() != LEGACY_BACKGROUND_WARNING)
+    .cloned()
+    .collect();
+  if has_background {
+    out.push(BACKGROUND_WARNING.to_string());
+  }
+  out
 }
 
 /// Fallback link for a popup that cannot work without its background:
@@ -919,9 +1055,10 @@ pub fn install_extension_package_bytes(
     .unwrap_or_default();
   let content_scripts = parse_content_scripts(&manifest);
 
+  let background = parse_background(&manifest);
   let mut warnings: Vec<String> = Vec::new();
-  if parse_background_kind(&manifest).is_some() {
-    warnings.push("background_unsupported".to_string());
+  if background.is_some() {
+    warnings.push(BACKGROUND_WARNING.to_string());
   }
   let popup_path = parse_popup_path(&manifest);
   let options_path = parse_options_path(&manifest);
@@ -1038,6 +1175,16 @@ pub fn install_extension_package_bytes(
     source_url: source_url.map(|u| u.to_string()),
     popup_path,
     options_path,
+    background_kind: background.as_ref().map(|b| b.kind.to_string()),
+    background_scripts: background
+      .as_ref()
+      .map(|b| b.scripts.clone())
+      .unwrap_or_default(),
+    background_page: background.as_ref().and_then(|b| b.page.clone()),
+    background_type: background
+      .as_ref()
+      .and_then(|b| b.background_type.clone()),
+    background_persistent: background.as_ref().and_then(|b| b.persistent),
   };
   if let Err(err) = write_meta(&tmp_dir, &meta) {
     let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -1451,6 +1598,29 @@ fn load_i18n_messages(dir: &Path) -> HashMap<String, String> {
   HashMap::new()
 }
 
+/// Manifest handed to the popup/content shims for
+/// `chrome.runtime.getManifest()`, capped at 128 KiB serialized; huge
+/// manifests (long `web_accessible_resources` lists etc.) fall back to the
+/// fields extension code realistically reads.
+fn capped_manifest_value(
+  manifest: Option<&serde_json::Value>,
+  meta: &BrowserExtensionMeta,
+) -> serde_json::Value {
+  match manifest {
+    Some(value)
+      if serde_json::to_string(value).map(|s| s.len()).unwrap_or(usize::MAX) <= 128 * 1024 =>
+    {
+      value.clone()
+    }
+    _ => serde_json::json!({
+      "name": meta.name,
+      "version": meta.version,
+      "description": meta.description,
+      "manifest_version": meta.manifest_version,
+    }),
+  }
+}
+
 pub fn build_extension_runtime_js(app_data_dir: &Path) -> String {
   let root = extensions_root(app_data_dir);
   let mut payload: Vec<serde_json::Value> = Vec::new();
@@ -1503,10 +1673,24 @@ pub fn build_extension_runtime_js(app_data_dir: &Path) -> String {
       // already-open (parked) account page instead of being skipped.
       let mut hasher = Sha256::new();
       hasher.update(meta.version.as_bytes());
-      for pattern in &script.matches {
+      // Matching config is part of the hash: changing only
+      // exclude/run_at/all_frames/match_* on update must re-run too.
+      for pattern in script
+        .matches
+        .iter()
+        .chain(script.exclude_matches.iter())
+        .chain(script.include_globs.iter())
+        .chain(script.exclude_globs.iter())
+      {
         hasher.update(pattern.as_bytes());
         hasher.update(b"\0");
       }
+      hasher.update(script.run_at.as_bytes());
+      hasher.update([
+        script.all_frames as u8,
+        script.match_about_blank as u8,
+        script.match_origin_as_fallback as u8,
+      ]);
       for file in js_files.iter().chain(css_files.iter()) {
         if let Some(code) = file.get("code").and_then(|c| c.as_str()) {
           hasher.update(code.as_bytes());
@@ -1522,6 +1706,8 @@ pub fn build_extension_runtime_js(app_data_dir: &Path) -> String {
         "excludeGlobs": script.exclude_globs,
         "runAt": script.run_at,
         "allFrames": script.all_frames,
+        "matchAboutBlank": script.match_about_blank,
+        "matchOriginAsFallback": script.match_origin_as_fallback,
         "hash": hash,
         "js": js_files,
         "css": css_files,
@@ -1532,12 +1718,27 @@ pub fn build_extension_runtime_js(app_data_dir: &Path) -> String {
     } else {
       collect_resources(&dir, &mut resource_budget)
     };
+    // Fuller getManifest() in content scripts, capped like the panel's and
+    // charged against the payload budget; if it no longer fits, the
+    // minimal fallback manifest is used instead of dropping scripts.
+    let manifest = read_extension_file(&dir, "manifest.json")
+      .and_then(|raw| parse_manifest_json(&raw).ok());
+    let mut manifest_value = capped_manifest_value(manifest.as_ref(), &meta);
+    let manifest_len = serde_json::to_string(&manifest_value)
+      .map(|s| s.len())
+      .unwrap_or(usize::MAX);
+    if manifest_len > payload_budget {
+      manifest_value = capped_manifest_value(None, &meta);
+    } else {
+      payload_budget -= manifest_len;
+    }
     payload.push(serde_json::json!({
       "id": meta.id,
       "chromeId": meta.chrome_id,
       "name": meta.name,
       "version": meta.version,
       "manifestVersion": meta.manifest_version,
+      "manifest": manifest_value,
       "scripts": scripts,
       "resources": resources,
       "messages": load_i18n_messages(&dir),
@@ -1600,30 +1801,28 @@ pub fn build_extension_panel_json(app_data_dir: &Path) -> String {
       .or_else(|| manifest.as_ref().and_then(parse_options_path));
     let default_title = manifest.as_ref().and_then(parse_default_title);
     // Re-derive background/homepage from the manifest too: metas written
-    // before these fields existed must still warn in the popup panel.
-    let background_kind = manifest.as_ref().and_then(parse_background_kind);
+    // before these fields existed must still describe their background to
+    // the native broker (which loads backgroundScripts/backgroundPage into
+    // its hidden WebView) and warn honestly in the popup panel. Fall back
+    // to the meta's stored declaration if the manifest is unreadable.
+    let background = manifest.as_ref().and_then(parse_background).or_else(|| {
+      meta.background_kind.as_deref().map(|kind| BackgroundInfo {
+        kind: match kind {
+          "service_worker" => "service_worker",
+          "scripts" => "scripts",
+          _ => "page",
+        },
+        scripts: meta.background_scripts.clone(),
+        page: meta.background_page.clone(),
+        background_type: meta.background_type.clone(),
+        persistent: meta.background_persistent,
+      })
+    });
     let homepage_url = parse_homepage_url(manifest.as_ref(), meta.source_url.as_deref());
-    let mut warnings = meta.warnings.clone();
-    if background_kind.is_some() && !warnings.iter().any(|w| w == "background_unsupported") {
-      warnings.push("background_unsupported".to_string());
-    }
-    // Cap the manifest handed to the popup shim; huge manifests (long
-    // web_accessible_resources lists etc.) fall back to the fields popup
-    // code realistically reads.
-    let manifest_value = match &manifest {
-      Some(value)
-        if serde_json::to_string(value).map(|s| s.len()).unwrap_or(usize::MAX)
-          <= 128 * 1024 =>
-      {
-        value.clone()
-      }
-      _ => serde_json::json!({
-        "name": meta.name,
-        "version": meta.version,
-        "description": meta.description,
-        "manifest_version": meta.manifest_version,
-      }),
-    };
+    // Legacy metas carry `background_unsupported`; the Android broker runs
+    // a background subset now, so always present the current code.
+    let warnings = normalize_warnings(&meta.warnings, background.is_some());
+    let manifest_value = capped_manifest_value(manifest.as_ref(), &meta);
     items.push(serde_json::json!({
       "id": meta.id,
       "chromeId": meta.chrome_id,
@@ -1639,8 +1838,12 @@ pub fn build_extension_panel_json(app_data_dir: &Path) -> String {
       "hasContentScripts": !meta.content_scripts.is_empty(),
       "contentScriptMatches": meta.content_scripts.iter()
         .flat_map(|cs| cs.matches.iter().cloned()).collect::<Vec<_>>(),
-      "hasBackground": background_kind.is_some(),
-      "backgroundKind": background_kind,
+      "hasBackground": background.is_some(),
+      "backgroundKind": background.as_ref().map(|b| b.kind),
+      "backgroundScripts": background.as_ref().map(|b| b.scripts.clone()).unwrap_or_default(),
+      "backgroundPage": background.as_ref().and_then(|b| b.page.clone()),
+      "backgroundType": background.as_ref().and_then(|b| b.background_type.clone()),
+      "backgroundPersistent": background.as_ref().and_then(|b| b.persistent),
       "homepageUrl": homepage_url,
       "warnings": warnings,
       "messages": load_i18n_messages(&dir),
@@ -1652,58 +1855,1568 @@ pub fn build_extension_panel_json(app_data_dir: &Path) -> String {
 
 const EXTENSION_RUNTIME_JS: &str = r#"
 (() => {
-  const EXTS = __MAAM_EXT_DATA__;
-  if (!Array.isArray(EXTS) || EXTS.length === 0) return;
-  const root = window.__maamBrowserExtensions ||
-    (window.__maamBrowserExtensions = {
-      injected: Object.create(null),
-      listeners: Object.create(null),
-      currentChrome: null,
-      originalChrome: undefined,
-      chromeHooked: false,
-      historyHooked: false,
-      onUrlChange: null,
-    });
+  let EXTS = __MAAM_EXT_DATA__;
 
-  // Many content scripts read `window.chrome` instead of the bare `chrome`
-  // global. Expose the currently-executing extension's shim there without
-  // permanently clobbering a page-provided `window.chrome`: outside
-  // extension execution the getter returns the original value.
-  if (!root.chromeHooked) {
-    root.chromeHooked = true;
+  // ---- Native broker bridge (Android) ----
+  // Kotlin exposes window.__maamExtNative.post(envelopeJson):String before
+  // document-start scripts run. Capture it into this closure and delete the
+  // window property immediately so page scripts cannot casually use the
+  // broker. Desktop/iOS have no bridge: everything below falls back to
+  // same-page messaging/ports and per-origin localStorage storage.
+  function captureBridge(win) {
     try {
-      const descriptor = Object.getOwnPropertyDescriptor(window, 'chrome');
-      if (!descriptor || descriptor.configurable) {
-        root.originalChrome = window.chrome;
-        Object.defineProperty(window, 'chrome', {
+      const bridge = win.__maamExtNative;
+      if (bridge) {
+        try { delete win.__maamExtNative; } catch (_) {}
+        try { if (win.__maamExtNative) win.__maamExtNative = undefined; } catch (_) {}
+        if (typeof bridge.post === 'function') return bridge;
+      }
+    } catch (_) {}
+    return null;
+  }
+  let nativeBridge = captureBridge(window);
+  if (!Array.isArray(EXTS) || EXTS.length === 0) return;
+
+  // Shared registry root. When this runtime also runs inside a same-origin
+  // subframe (Android document-start injection is per-frame), reuse the
+  // top frame's root so listeners/ports/pending requests registered from
+  // any frame are reachable by the native delivery handlers on the top
+  // window. Cross-origin frames cannot see the parent root and get their
+  // own (native evaluateJavascript only reaches the top frame anyway).
+  function findSharedRoot() {
+    let win = window;
+    for (let i = 0; i < 10; i++) {
+      try {
+        if (win.__maamBrowserExtensions) {
+          return { root: win.__maamBrowserExtensions, owner: win };
+        }
+      } catch (_) { return null; }
+      let parent = null;
+      try { parent = win.parent; } catch (_) { return null; }
+      if (!parent || parent === win) return null;
+      win = parent;
+    }
+    return null;
+  }
+  const foundRoot = findSharedRoot();
+  const rootIsShared = !!(foundRoot && foundRoot.owner !== window);
+  const root = foundRoot ? foundRoot.root : (window.__maamBrowserExtensions = {});
+
+  // Reinjection into the same document (parked page re-evaluation, updated
+  // payload): the bridge property was deleted by the first run, so hand the
+  // new payload to the first closure, which still holds the bridge.
+  if (foundRoot && foundRoot.owner === window &&
+      typeof root.__maamUpdatePayload === 'function') {
+    root.__maamUpdatePayload(EXTS, nativeBridge);
+    return;
+  }
+  if (!root.__maamOwnerWindow) root.__maamOwnerWindow = window;
+
+  const REGISTRIES = [
+    'listeners', 'messageExternalListeners',
+    'connectListeners', 'connectExternalListeners',
+    'storageListeners', 'alarmListeners',
+    'installedListeners', 'startupListeners', 'suspendListeners',
+    'actionClickedListeners',
+    'tabsCreatedListeners', 'tabsUpdatedListeners',
+    'tabsActivatedListeners', 'tabsRemovedListeners',
+  ];
+  root.injected = root.injected || Object.create(null);
+  if (!root.scheduled) root.scheduled = new Set();
+  for (const name of REGISTRIES) {
+    root[name] = root[name] || Object.create(null);
+    // Normalize entries from an older runtime version (bare functions).
+    for (const extId of Object.keys(root[name])) {
+      root[name][extId] = (root[name][extId] || []).map((entry) =>
+        typeof entry === 'function' ? { fn: entry, owner: null, env: null, shim: null } : entry);
+    }
+  }
+  if (!root.ports) root.ports = new Map();
+  if (!root.pending) root.pending = new Map();
+  root.responses = root.responses || Object.create(null);
+  if (!root.nextId) root.nextId = 1;
+  if (!root.frameIds) root.frameIds = new WeakMap();
+  if (!root.docIds) root.docIds = new WeakMap();
+  if (!root.nextFrameId) root.nextFrameId = 1;
+  if (!root.nextDocId) root.nextDocId = 1;
+  if (!root.observedDocs) root.observedDocs = new WeakSet();
+  if (!root.observedFrameElements) root.observedFrameElements = new WeakSet();
+  if (!root.historyHookedWindows) root.historyHookedWindows = new WeakSet();
+  if (!root.chromeHookedWindows) root.chromeHookedWindows = new WeakSet();
+  if (!root.urlChangeHandlers) root.urlChangeHandlers = new Map();
+  if (!root.seeded) root.seeded = new Set();
+  root.fallbackAlarms = root.fallbackAlarms || Object.create(null);
+  if (!root.alarmTimers) root.alarmTimers = new Map();
+  root.actionState = root.actionState || Object.create(null);
+  root.uninstallUrls = root.uninstallUrls || Object.create(null);
+  if (!root.currentChromeByWindow) root.currentChromeByWindow = new WeakMap();
+  if (!root.originalChromeByWindow) root.originalChromeByWindow = new WeakMap();
+  root.currentChrome = root.currentChrome || null;
+  root.onUrlChange = function () {
+    for (const handler of Array.from(root.urlChangeHandlers.values())) {
+      try { handler(); } catch (_) {}
+    }
+  };
+
+  const RECEIVING_END = 'Could not establish connection. Receiving end does not exist.';
+
+  function isTop(win) {
+    try { return win === win.top; } catch (_) { return false; }
+  }
+  function frameIdFor(win) {
+    if (isTop(win)) return 0;
+    let id = root.frameIds.get(win);
+    if (!id) { id = root.nextFrameId++; root.frameIds.set(win, id); }
+    return id;
+  }
+  function docIdFor(doc) {
+    let id = root.docIds.get(doc);
+    if (!id) { id = root.nextDocId++; root.docIds.set(doc, id); }
+    return id;
+  }
+  function envFor(win, ownerKey) {
+    return { win, ownerKey: ownerKey || null, shim: null };
+  }
+  function findExt(id) {
+    return EXTS.find((e) => e.id === id || (e.chromeId && e.chromeId === id)) || null;
+  }
+  function genId(prefix) {
+    return prefix + '-' + (root.nextId++) + '-' +
+      Math.random().toString(36).slice(2, 10);
+  }
+  function clone(value) {
+    if (value === undefined) return undefined;
+    try { return JSON.parse(JSON.stringify(value)); } catch (_) { return value; }
+  }
+  function parseJsonArg(value, fallback) {
+    if (typeof value === 'string') {
+      try { return JSON.parse(value); } catch (_) { return fallback; }
+    }
+    return value === undefined ? fallback : value;
+  }
+  function senderFor(ext, env) {
+    let href = '';
+    let title = '';
+    let origin = '';
+    try { href = env.win.location.href; } catch (_) {}
+    try { origin = env.win.location.origin; } catch (_) {}
+    try { title = env.win.document.title || ''; } catch (_) {}
+    return {
+      id: ext.chromeId || ext.id,
+      url: href,
+      origin,
+      frameId: frameIdFor(env.win),
+      tab: { id: 1, windowId: 1, index: 0, active: true, url: href, title },
+    };
+  }
+
+  // ---- Native envelope plumbing ----
+  // Envelope: {v:1, extId, context:'content', type, requestId?, payload}.
+  // post() answers synchronously with a JSON string, usually
+  // {ok:true, result:...} or {ok:false, error:'...'}; async message
+  // responses arrive via window.__maamExtDeliver(requestId, payloadJson).
+  function nativePost(extId, type, payload, requestId) {
+    if (!nativeBridge) return null;
+    const envelope = { v: 1, extId, context: 'content', type, payload: payload || {} };
+    if (requestId) envelope.requestId = requestId;
+    let raw;
+    try {
+      raw = nativeBridge.post(JSON.stringify(envelope));
+    } catch (err) {
+      return { ok: false, error: String((err && err.message) || err) };
+    }
+    if (raw == null || raw === '') return { ok: true };
+    if (typeof raw === 'string') {
+      try { return JSON.parse(raw); } catch (_) { return { ok: true, result: raw }; }
+    }
+    if (typeof raw === 'object') return raw;
+    return { ok: true, result: raw };
+  }
+  function respError(resp) {
+    if (!resp || typeof resp !== 'object') return null;
+    if (resp.ok === false) {
+      const err = resp.error;
+      return String((err && err.message) || err || 'Native extension broker error');
+    }
+    return null;
+  }
+  function respResult(resp, keys) {
+    if (!resp || typeof resp !== 'object') return undefined;
+    if ('result' in resp) return resp.result;
+    for (const key of keys || []) {
+      if (key in resp) return resp[key];
+    }
+    // Bare result object (no ok envelope) vs {ok:true} with no payload.
+    return resp.ok === true ? undefined : resp;
+  }
+  function registerNative(ext) {
+    if (!nativeBridge) return;
+    const count = (name) => (root[name][ext.id] || []).length;
+    let url = '';
+    try { url = window.location.href; } catch (_) {}
+    nativePost(ext.id, 'register', {
+      onMessage: count('listeners'),
+      onConnect: count('connectListeners'),
+      onMessageExternal: count('messageExternalListeners'),
+      onConnectExternal: count('connectExternalListeners'),
+      url,
+      frameId: frameIdFor(window),
+      isTop: isTop(window),
+    });
+  }
+
+  // Chrome-style callback/promise + runtime.lastError handling: with a
+  // callback, lastError is set for the callback and the promise resolves;
+  // without one, errors reject (MV3 behavior).
+  function callbackPromise(runtime, callback, executor) {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const settle = (value, error) => {
+        if (settled) return;
+        settled = true;
+        if (typeof callback === 'function') {
+          runtime.lastError = error ? { message: error } : null;
+          queueMicrotask(() => {
+            try { callback(value); } catch (_) {}
+            runtime.lastError = null;
+          });
+          resolve(value);
+        } else if (error) {
+          runtime.lastError = { message: error };
+          reject(new Error(error));
+        } else {
+          runtime.lastError = null;
+          resolve(value);
+        }
+      };
+      executor(settle);
+    });
+  }
+  function finish(runtime, callback, value, error) {
+    return callbackPromise(runtime, callback, (settle) => settle(value, error || null));
+  }
+  function splitCallback(args) {
+    const list = Array.prototype.slice.call(args);
+    let callback = null;
+    if (typeof list[list.length - 1] === 'function') callback = list.pop();
+    return { args: list, callback };
+  }
+
+  // ---- window.chrome / window.browser exposure ----
+  // Content scripts receive the shim as a function parameter, but many read
+  // the bare/window global instead. Expose the currently-executing
+  // extension's shim per window without permanently clobbering a
+  // page-provided value.
+  function hookChrome(win) {
+    if (root.chromeHookedWindows.has(win)) return;
+    root.chromeHookedWindows.add(win);
+    for (const name of ['chrome', 'browser']) {
+      try {
+        const descriptor = Object.getOwnPropertyDescriptor(win, name);
+        if (descriptor && !descriptor.configurable) continue;
+        const originals = root.originalChromeByWindow.get(win) || {};
+        originals[name] = win[name];
+        root.originalChromeByWindow.set(win, originals);
+        Object.defineProperty(win, name, {
           configurable: true,
           enumerable: true,
           get() {
-            return root.currentChrome || root.originalChrome;
+            const current = root.currentChromeByWindow.get(win);
+            if (current) return current;
+            const stored = root.originalChromeByWindow.get(win) || {};
+            return stored[name];
           },
           set(value) {
-            root.originalChrome = value;
+            const stored = root.originalChromeByWindow.get(win) || {};
+            stored[name] = value;
+            root.originalChromeByWindow.set(win, stored);
           },
         });
-      }
-    } catch (_) {}
+      } catch (_) {}
+    }
   }
-
-  function withChrome(shim, fn) {
+  function withChrome(shim, env, fn) {
+    const win = env && env.win ? env.win : window;
+    hookChrome(win);
     const previous = root.currentChrome;
+    const previousForWin = root.currentChromeByWindow.get(win);
     root.currentChrome = shim;
+    if (shim) root.currentChromeByWindow.set(win, shim);
     try {
       return fn();
     } finally {
       root.currentChrome = previous;
+      if (previousForWin) root.currentChromeByWindow.set(win, previousForWin);
+      else root.currentChromeByWindow.delete(win);
     }
   }
 
+  // ---- Listener registries ----
+  function registryEntries(name, extId) {
+    return root[name][extId] || (root[name][extId] = []);
+  }
+  function makeRegistryEvent(ext, env, registryName, options) {
+    const opts = options || {};
+    return {
+      addListener(fn) {
+        if (typeof fn !== 'function') return;
+        const entries = registryEntries(registryName, ext.id);
+        const exists = entries.some((e) => e.fn === fn && (e.area || null) === (opts.area || null));
+        if (!exists) {
+          entries.push({
+            fn, owner: env.ownerKey, env, shim: env.shim, area: opts.area || null,
+          });
+          if (opts.onChange) opts.onChange();
+        }
+      },
+      removeListener(fn) {
+        const entries = registryEntries(registryName, ext.id);
+        const idx = entries.findIndex((e) => e.fn === fn && (e.area || null) === (opts.area || null));
+        if (idx >= 0) {
+          entries.splice(idx, 1);
+          if (opts.onChange) opts.onChange();
+        }
+      },
+      hasListener(fn) {
+        return registryEntries(registryName, ext.id).some((e) => e.fn === fn);
+      },
+      hasListeners() {
+        return registryEntries(registryName, ext.id).length > 0;
+      },
+    };
+  }
+  // Remove everything a previous run of the same script slot registered, so
+  // SPA re-injection / extension update does not duplicate listeners/ports.
+  function removeOwnerListeners(ownerKey) {
+    if (!ownerKey) return;
+    const touchedExts = new Set();
+    for (const name of REGISTRIES) {
+      for (const extId of Object.keys(root[name])) {
+        const before = root[name][extId].length;
+        root[name][extId] = root[name][extId].filter((e) => e.owner !== ownerKey);
+        if (root[name][extId].length !== before &&
+            (name === 'listeners' || name === 'connectListeners' ||
+             name === 'messageExternalListeners' || name === 'connectExternalListeners')) {
+          touchedExts.add(extId);
+        }
+      }
+    }
+    for (const record of Array.from(root.ports.values())) {
+      if (record.owner === ownerKey) disconnectRecord(record);
+    }
+    for (const extId of touchedExts) {
+      const ext = findExt(extId);
+      if (ext) registerNative(ext);
+    }
+  }
+  function dispatchRegistry(registryName, ext, args, filter) {
+    const entries = registryEntries(registryName, ext.id).slice();
+    for (const entry of entries) {
+      if (filter && !filter(entry)) continue;
+      try {
+        const env = entry.env || envFor(window, null);
+        const shim = entry.shim || makeChrome(ext, env);
+        withChrome(shim, env, () => entry.fn.apply(null, args));
+      } catch (err) {
+        console.warn('[Multi Muse extension]', ext.name, registryName, 'listener error', err);
+      }
+    }
+  }
+
+  // ---- Storage ----
+  function storageWindow() {
+    try {
+      const owner = root.__maamOwnerWindow;
+      if (owner && owner.localStorage) return owner;
+    } catch (_) {}
+    return window;
+  }
+  function legacyNs(extId, area) {
+    return '__maam_ext_storage__' + area + '__' + extId;
+  }
+  function legacyRead(extId, area) {
+    try {
+      const parsed = JSON.parse(
+        storageWindow().localStorage.getItem(legacyNs(extId, area)) || '{}');
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch (_) {
+      return {};
+    }
+  }
+  // One-time migration: older builds kept storage in per-origin
+  // localStorage (sync aliased local). Seed the native shared store from
+  // it; the broker only applies the seed when its store is still empty.
+  // Legacy keys are removed and a flag set so a later storage.clear()
+  // cannot resurrect stale data on the next page load.
+  function seedLegacyStorage(ext) {
+    if (!nativeBridge || root.seeded.has(ext.id)) return;
+    root.seeded.add(ext.id);
+    const flagKey = '__maam_ext_seeded__' + ext.id;
+    try {
+      if (storageWindow().localStorage.getItem(flagKey)) return;
+    } catch (_) {}
+    const legacy = {
+      local: legacyRead(ext.id, 'local'),
+      // sync used to alias the local area, so it seeds from the same data.
+      sync: legacyRead(ext.id, 'local'),
+      session: legacyRead(ext.id, 'session'),
+    };
+    let allOk = true;
+    for (const area of ['local', 'sync', 'session']) {
+      if (Object.keys(legacy[area]).length === 0) continue;
+      const resp = nativePost(ext.id, 'storageSeed', {
+        area, areaName: area, items: legacy[area],
+      });
+      if (!resp || respError(resp)) allOk = false;
+    }
+    if (allOk) {
+      try {
+        const ls = storageWindow().localStorage;
+        ls.removeItem(legacyNs(ext.id, 'local'));
+        ls.removeItem(legacyNs(ext.id, 'session'));
+        ls.setItem(flagKey, '1');
+      } catch (_) {}
+    }
+  }
+  function dispatchStorageChanged(extId, changes, areaName) {
+    const ext = findExt(extId);
+    if (!ext || !changes || Object.keys(changes).length === 0) return;
+    dispatchRegistry('storageListeners', ext, [clone(changes), areaName],
+      (entry) => !entry.area || entry.area === areaName);
+  }
+  function pickKeys(all, keys) {
+    const result = {};
+    if (keys == null) return clone(all) || {};
+    if (typeof keys === 'string') {
+      if (keys in all) result[keys] = clone(all[keys]);
+    } else if (Array.isArray(keys)) {
+      for (const k of keys) if (k in all) result[k] = clone(all[k]);
+    } else if (typeof keys === 'object') {
+      for (const k of Object.keys(keys)) {
+        result[k] = k in all ? clone(all[k]) : keys[k];
+      }
+    }
+    return result;
+  }
+  function makeStorageArea(ext, env, area, runtime) {
+    const readAll = () => legacyRead(ext.id, area);
+    const writeAll = (obj) => {
+      try {
+        storageWindow().localStorage.setItem(legacyNs(ext.id, area), JSON.stringify(obj));
+      } catch (_) {}
+    };
+    const nativeGetAll = () => {
+      seedLegacyStorage(ext);
+      const resp = nativePost(ext.id, 'storageGet', {
+        area, areaName: area, keys: null,
+      });
+      const error = respError(resp);
+      if (error) return { error };
+      const all = respResult(resp, ['items', 'value', 'data', 'storage']);
+      return { all: all && typeof all === 'object' ? all : {} };
+    };
+    const readonlyError = area === 'managed'
+      ? 'storage.managed is read-only' : null;
+    return {
+      QUOTA_BYTES: area === 'sync' ? 102400 : 10485760,
+      QUOTA_BYTES_PER_ITEM: area === 'sync' ? 8192 : undefined,
+      MAX_ITEMS: area === 'sync' ? 512 : undefined,
+      get(keys, callback) {
+        if (typeof keys === 'function') { callback = keys; keys = null; }
+        if (nativeBridge) {
+          seedLegacyStorage(ext);
+          const resp = nativePost(ext.id, 'storageGet', {
+            area, areaName: area, keys: keys === undefined ? null : keys,
+          });
+          const error = respError(resp);
+          if (error) {
+            // No managed-storage policy in this subset: empty, not error.
+            if (area === 'managed') return finish(runtime, callback, {});
+            return finish(runtime, callback, undefined, error);
+          }
+          const all = respResult(resp, ['items', 'value', 'data', 'storage']);
+          return finish(runtime, callback,
+            pickKeys(all && typeof all === 'object' ? all : {}, keys));
+        }
+        return finish(runtime, callback, pickKeys(readAll(), keys));
+      },
+      set(items, callback) {
+        if (readonlyError) return finish(runtime, callback, undefined, readonlyError);
+        if (!items || typeof items !== 'object' || Array.isArray(items)) {
+          return finish(runtime, callback, undefined, 'storage.set requires an object');
+        }
+        if (nativeBridge) {
+          seedLegacyStorage(ext);
+          const resp = nativePost(ext.id, 'storageSet', {
+            area, areaName: area, items,
+          });
+          // Native broadcasts storageChanged to every context (including
+          // this one); do not also fire locally or listeners run twice.
+          return finish(runtime, callback, undefined, respError(resp));
+        }
+        const all = readAll();
+        const changes = {};
+        for (const k of Object.keys(items)) {
+          changes[k] = { oldValue: clone(all[k]), newValue: clone(items[k]) };
+          all[k] = items[k];
+        }
+        writeAll(all);
+        dispatchStorageChanged(ext.id, changes, area);
+        return finish(runtime, callback, undefined);
+      },
+      remove(keys, callback) {
+        if (readonlyError) return finish(runtime, callback, undefined, readonlyError);
+        const list = Array.isArray(keys) ? keys : [keys];
+        if (nativeBridge) {
+          seedLegacyStorage(ext);
+          const resp = nativePost(ext.id, 'storageRemove', {
+            area, areaName: area, keys: list,
+          });
+          return finish(runtime, callback, undefined, respError(resp));
+        }
+        const all = readAll();
+        const changes = {};
+        for (const k of list) {
+          if (k in all) {
+            changes[k] = { oldValue: clone(all[k]), newValue: undefined };
+            delete all[k];
+          }
+        }
+        writeAll(all);
+        dispatchStorageChanged(ext.id, changes, area);
+        return finish(runtime, callback, undefined);
+      },
+      clear(callback) {
+        if (readonlyError) return finish(runtime, callback, undefined, readonlyError);
+        if (nativeBridge) {
+          seedLegacyStorage(ext);
+          const resp = nativePost(ext.id, 'storageClear', { area, areaName: area });
+          return finish(runtime, callback, undefined, respError(resp));
+        }
+        const all = readAll();
+        const changes = {};
+        for (const k of Object.keys(all)) {
+          changes[k] = { oldValue: clone(all[k]), newValue: undefined };
+        }
+        writeAll({});
+        dispatchStorageChanged(ext.id, changes, area);
+        return finish(runtime, callback, undefined);
+      },
+      getBytesInUse(keys, callback) {
+        if (typeof keys === 'function') { callback = keys; keys = null; }
+        let all;
+        if (nativeBridge) {
+          const got = nativeGetAll();
+          if (got.error) return finish(runtime, callback, undefined, got.error);
+          all = got.all;
+        } else {
+          all = readAll();
+        }
+        let size = 0;
+        try { size = JSON.stringify(pickKeys(all, keys)).length; } catch (_) {}
+        return finish(runtime, callback, size);
+      },
+      setAccessLevel(options, callback) {
+        if (nativeBridge) {
+          nativePost(ext.id, 'storageSetAccessLevel', {
+            area, areaName: area,
+            accessLevel: options && options.accessLevel,
+          });
+        }
+        return finish(runtime, callback, undefined);
+      },
+      onChanged: makeRegistryEvent(ext, env, 'storageListeners', { area }),
+    };
+  }
+
+  // ---- Messaging ----
+  // respond(hasListener, response); first sendResponse / returned promise
+  // wins, returning true keeps the channel open (Chrome semantics).
+  function dispatchMessage(ext, message, sender, respond, external) {
+    const entries = registryEntries(
+      external ? 'messageExternalListeners' : 'listeners', ext.id).slice();
+    if (entries.length === 0) {
+      respond(false, undefined);
+      return;
+    }
+    let settled = false;
+    let keepOpen = false;
+    const done = (value) => {
+      if (settled) return;
+      settled = true;
+      respond(true, value);
+    };
+    for (const entry of entries) {
+      try {
+        const env = entry.env || envFor(window, null);
+        const shim = entry.shim || makeChrome(ext, env);
+        const returned = withChrome(shim, env, () => entry.fn(message, sender, done));
+        if (returned === true) keepOpen = true;
+        if (returned && typeof returned.then === 'function') {
+          keepOpen = true;
+          returned.then(done, () => done(undefined));
+        }
+      } catch (err) {
+        console.warn('[Multi Muse extension]', ext.name, 'onMessage listener error', err);
+      }
+      if (settled) break;
+    }
+    if (!settled && !keepOpen) done(undefined);
+  }
+  function sendMessageRouted(ext, env, runtime, target, message, callback, extra) {
+    if (!nativeBridge) {
+      // Desktop/iOS fallback: deliver to this page's own listeners. (Real
+      // Chrome never delivers runtime.sendMessage to content scripts; the
+      // broker path above is the faithful one.)
+      return callbackPromise(runtime, callback, (settle) => {
+        dispatchMessage(ext, clone(message), senderFor(ext, env),
+          (hasListener, response) => {
+            if (hasListener) settle(response, null);
+            else settle(undefined, RECEIVING_END);
+          }, false);
+      });
+    }
+    return callbackPromise(runtime, callback, (settle) => {
+      const requestId = genId('msg');
+      root.pending.set(requestId, { settle, extId: ext.id });
+      const payload = Object.assign(
+        { target, message: message === undefined ? null : message, sender: senderFor(ext, env) }, extra || {});
+      const resp = nativePost(ext.id, 'sendMessage', payload, requestId);
+      const error = respError(resp);
+      if (error) {
+        root.pending.delete(requestId);
+        settle(undefined, error);
+        return;
+      }
+      // A broker may also answer synchronously when it already knows there
+      // is no receiver (or has a cached response); otherwise the answer
+      // arrives via __maamExtDeliver.
+      if (resp && typeof resp === 'object' && resp.async !== true &&
+          ('response' in resp || resp.hasListener === false)) {
+        root.pending.delete(requestId);
+        if (resp.hasListener === false) settle(undefined, RECEIVING_END);
+        else settle(resp.hasResponse === false ? undefined : resp.response, null);
+      }
+    });
+  }
+
+  // ---- Ports ----
+  function makePortRecord(ext, env, portId, name, sender, kind) {
+    const record = {
+      extId: ext.id, portId, owner: env.ownerKey, kind,
+      peer: null, msgListeners: [], discListeners: [], pendingMessages: [],
+      disconnected: false, disconnectFired: false, port: null,
+    };
+    const portEvent = (list, isMessage) => ({
+      addListener(fn) {
+        if (typeof fn === 'function' && !list.some((e) => e.fn === fn)) {
+          list.push({ fn, env, shim: env.shim });
+          // Messages posted before the first listener attached (e.g.
+          // immediately after connect(), before onConnect ran) are
+          // queued by Chrome, not dropped.
+          if (isMessage && record.pendingMessages.length > 0) {
+            const queued = record.pendingMessages.splice(0);
+            for (const queuedMessage of queued) {
+              deliverPortMessage(record, queuedMessage);
+            }
+          }
+        }
+      },
+      removeListener(fn) {
+        const idx = list.findIndex((e) => e.fn === fn);
+        if (idx >= 0) list.splice(idx, 1);
+      },
+      hasListener(fn) { return list.some((e) => e.fn === fn); },
+      hasListeners() { return list.length > 0; },
+    });
+    record.port = {
+      name: name || '',
+      sender: sender || undefined,
+      error: undefined,
+      onMessage: portEvent(record.msgListeners, true),
+      onDisconnect: portEvent(record.discListeners),
+      postMessage(message) {
+        if (record.disconnected) {
+          throw new Error('Attempting to use a disconnected port object');
+        }
+        if (record.kind === 'native') {
+          nativePost(ext.id, 'portMessage',
+            { portId, message: message === undefined ? null : message });
+        } else if (record.peer) {
+          deliverPortMessage(record.peer, clone(message));
+        }
+      },
+      disconnect() {
+        disconnectRecord(record);
+      },
+    };
+    root.ports.set(portId, record);
+    return record;
+  }
+  function deliverPortMessage(record, message) {
+    if (record.disconnected) return;
+    if (record.msgListeners.length === 0) {
+      record.pendingMessages.push(message);
+      return;
+    }
+    for (const entry of record.msgListeners.slice()) {
+      try {
+        const env = entry.env || envFor(window, null);
+        const shim = entry.shim || env.shim;
+        const invoke = () => entry.fn(message, record.port);
+        if (shim) withChrome(shim, env, invoke); else invoke();
+      } catch (err) {
+        console.warn('[Multi Muse extension] port onMessage listener error', err);
+      }
+    }
+  }
+  function firePortDisconnect(record, errorMessage) {
+    if (record.disconnectFired) return;
+    record.disconnectFired = true;
+    record.disconnected = true;
+    if (errorMessage) record.port.error = { message: errorMessage };
+    root.ports.delete(record.portId);
+    for (const entry of record.discListeners.slice()) {
+      try {
+        const env = entry.env || envFor(window, null);
+        const shim = entry.shim || env.shim;
+        const invoke = () => entry.fn(record.port);
+        if (shim) withChrome(shim, env, invoke); else invoke();
+      } catch (err) {
+        console.warn('[Multi Muse extension] port onDisconnect listener error', err);
+      }
+    }
+  }
+  // disconnect() does not fire the caller's own onDisconnect (Chrome rule);
+  // the other end is notified through the broker / local peer.
+  function disconnectRecord(record) {
+    if (record.disconnected) return;
+    record.disconnected = true;
+    root.ports.delete(record.portId);
+    if (record.kind === 'native') {
+      nativePost(record.extId, 'portDisconnect', { portId: record.portId });
+    } else if (record.peer) {
+      firePortDisconnect(record.peer, null);
+    }
+  }
+  function connectRouted(ext, env, runtime, target, name, extra, external) {
+    if (!nativeBridge) {
+      // Desktop/iOS fallback: loopback pair delivered to this page's
+      // onConnect listeners; no listener -> disconnect + lastError, like
+      // connecting to an extension with no background.
+      const local = makePortRecord(ext, env, genId('port'), name, undefined, 'local');
+      const remoteEnv = envFor(env.win, null);
+      remoteEnv.shim = env.shim;
+      const remote = makePortRecord(
+        ext, remoteEnv, genId('port'), name, senderFor(ext, env), 'local');
+      local.peer = remote;
+      remote.peer = local;
+      queueMicrotask(() => {
+        const entries = registryEntries(
+          external ? 'connectExternalListeners' : 'connectListeners', ext.id).slice();
+        if (entries.length === 0) {
+          runtime.lastError = { message: RECEIVING_END };
+          firePortDisconnect(local, RECEIVING_END);
+          runtime.lastError = null;
+          return;
+        }
+        for (const entry of entries) {
+          try {
+            const entryEnv = entry.env || envFor(window, null);
+            const shim = entry.shim || makeChrome(ext, entryEnv);
+            withChrome(shim, entryEnv, () => entry.fn(remote.port));
+          } catch (err) {
+            console.warn('[Multi Muse extension]', ext.name, 'onConnect listener error', err);
+          }
+        }
+      });
+      return local.port;
+    }
+    const portId = genId('port');
+    const record = makePortRecord(ext, env, portId, name, undefined, 'native');
+    const payload = Object.assign(
+      { portId, name: name || '', target, sender: senderFor(ext, env) }, extra || {});
+    const resp = nativePost(ext.id, 'connect', payload);
+    const error = respError(resp) ||
+      (resp && resp.hasListener === false ? RECEIVING_END : null);
+    if (error) {
+      queueMicrotask(() => {
+        runtime.lastError = { message: error };
+        firePortDisconnect(record, error);
+        runtime.lastError = null;
+      });
+    }
+    return record.port;
+  }
+
+  // ---- Alarms / action / tabs (routed when the broker exists) ----
+  function dispatchAlarm(extId, alarm) {
+    const ext = findExt(extId);
+    if (!ext || !alarm) return;
+    dispatchRegistry('alarmListeners', ext, [clone(alarm)]);
+  }
+  function scheduleFallbackAlarm(ext, alarm) {
+    const key = ext.id + ':' + alarm.name;
+    const existing = root.alarmTimers.get(key);
+    if (existing) clearTimeout(existing);
+    const delay = Math.max(0, alarm.scheduledTime - Date.now());
+    const timer = setTimeout(() => {
+      root.alarmTimers.delete(key);
+      const store = root.fallbackAlarms[ext.id] || {};
+      if (store[alarm.name] !== alarm) return;
+      dispatchAlarm(ext.id, alarm);
+      if (alarm.periodInMinutes) {
+        do {
+          alarm.scheduledTime += alarm.periodInMinutes * 60000;
+        } while (alarm.scheduledTime <= Date.now());
+        scheduleFallbackAlarm(ext, alarm);
+      } else {
+        delete store[alarm.name];
+      }
+    }, Math.min(delay, 2147483647));
+    root.alarmTimers.set(key, timer);
+  }
+  function makeAlarms(ext, env, runtime) {
+    const store = () => root.fallbackAlarms[ext.id] ||
+      (root.fallbackAlarms[ext.id] = Object.create(null));
+    return {
+      create() {
+        const split = splitCallback(arguments);
+        let name = '';
+        let info = {};
+        if (typeof split.args[0] === 'string') {
+          name = split.args[0];
+          info = split.args[1] || {};
+        } else {
+          info = split.args[0] || {};
+        }
+        if (nativeBridge) {
+          const resp = nativePost(ext.id, 'alarmsCreate', {
+            name, alarmInfo: info, alarm: Object.assign({ name }, info),
+          });
+          return finish(runtime, split.callback, undefined, respError(resp));
+        }
+        const alarm = {
+          name,
+          scheduledTime: info.when ||
+            Date.now() + (info.delayInMinutes || 0) * 60000,
+          periodInMinutes: info.periodInMinutes || undefined,
+        };
+        store()[name] = alarm;
+        scheduleFallbackAlarm(ext, alarm);
+        return finish(runtime, split.callback, undefined);
+      },
+      get() {
+        const split = splitCallback(arguments);
+        const name = typeof split.args[0] === 'string' ? split.args[0] : '';
+        if (nativeBridge) {
+          const resp = nativePost(ext.id, 'alarmsGet', { name });
+          const error = respError(resp);
+          if (error) return finish(runtime, split.callback, undefined, error);
+          return finish(runtime, split.callback,
+            respResult(resp, ['alarm', 'value']) || undefined);
+        }
+        return finish(runtime, split.callback, clone(store()[name]) || undefined);
+      },
+      getAll(callback) {
+        if (nativeBridge) {
+          const resp = nativePost(ext.id, 'alarmsGetAll', {});
+          const error = respError(resp);
+          if (error) return finish(runtime, callback, undefined, error);
+          const alarms = respResult(resp, ['alarms', 'value']);
+          return finish(runtime, callback, Array.isArray(alarms) ? alarms : []);
+        }
+        return finish(runtime, callback,
+          Object.values(store()).map((a) => clone(a)));
+      },
+      clear() {
+        const split = splitCallback(arguments);
+        const name = typeof split.args[0] === 'string' ? split.args[0] : '';
+        if (nativeBridge) {
+          const resp = nativePost(ext.id, 'alarmsClear', { name });
+          const error = respError(resp);
+          if (error) return finish(runtime, split.callback, undefined, error);
+          const cleared = respResult(resp, ['cleared', 'value']);
+          return finish(runtime, split.callback, cleared !== false);
+        }
+        const existed = name in store();
+        delete store()[name];
+        const timer = root.alarmTimers.get(ext.id + ':' + name);
+        if (timer) clearTimeout(timer);
+        return finish(runtime, split.callback, existed);
+      },
+      clearAll(callback) {
+        if (nativeBridge) {
+          const resp = nativePost(ext.id, 'alarmsClearAll', {});
+          const error = respError(resp);
+          if (error) return finish(runtime, callback, undefined, error);
+          const cleared = respResult(resp, ['cleared', 'value']);
+          return finish(runtime, callback, cleared !== false);
+        }
+        root.fallbackAlarms[ext.id] = Object.create(null);
+        return finish(runtime, callback, true);
+      },
+      onAlarm: makeRegistryEvent(ext, env, 'alarmListeners'),
+    };
+  }
+  function makeAction(ext, env, runtime) {
+    const state = () => root.actionState[ext.id] ||
+      (root.actionState[ext.id] = Object.create(null));
+    const setter = (method) => function () {
+      const split = splitCallback(arguments);
+      let details = split.args[0];
+      if (method === 'enable' || method === 'disable') {
+        details = { tabId: typeof split.args[0] === 'number' ? split.args[0] : undefined };
+      } else if (!details || typeof details !== 'object') {
+        details = {};
+      }
+      if (details.imageData) {
+        return finish(runtime, split.callback, undefined,
+          'chrome.action.setIcon with imageData is not supported in the Multi Muse subset; use path');
+      }
+      if (method === 'enable' || method === 'disable') {
+        state().enabled = method === 'enable';
+      }
+      if (nativeBridge) {
+        const resp = nativePost(ext.id, 'actionSet',
+          Object.assign({ action: method, method, details }, details));
+        const error = respError(resp);
+        if (error) return finish(runtime, split.callback, undefined, error);
+      }
+      state()[method] = clone(details);
+      return finish(runtime, split.callback, undefined);
+    };
+    const getter = (method, stateKey, fallback) => function () {
+      const split = splitCallback(arguments);
+      const details = split.args[0] && typeof split.args[0] === 'object'
+        ? split.args[0] : {};
+      if (nativeBridge) {
+        const resp = nativePost(ext.id, 'actionGet',
+          Object.assign({ action: method, method, details }, details));
+        const error = respError(resp);
+        if (error) return finish(runtime, split.callback, undefined, error);
+        const value = respResult(resp, ['value', 'text', 'title', 'color', 'popup', 'enabled']);
+        if (value !== undefined) return finish(runtime, split.callback, value);
+      }
+      const stored = state()[stateKey];
+      const value = stored && typeof stored === 'object'
+        ? (stored.text !== undefined ? stored.text
+          : stored.title !== undefined ? stored.title
+          : stored.color !== undefined ? stored.color
+          : stored.popup !== undefined ? stored.popup : fallback)
+        : fallback;
+      return finish(runtime, split.callback, value);
+    };
+    return {
+      setBadgeText: setter('setBadgeText'),
+      setBadgeBackgroundColor: setter('setBadgeBackgroundColor'),
+      setBadgeTextColor: setter('setBadgeTextColor'),
+      setTitle: setter('setTitle'),
+      setIcon: setter('setIcon'),
+      setPopup: setter('setPopup'),
+      enable: setter('enable'),
+      disable: setter('disable'),
+      getBadgeText: getter('getBadgeText', 'setBadgeText', ''),
+      getBadgeBackgroundColor: getter('getBadgeBackgroundColor', 'setBadgeBackgroundColor', [0, 0, 0, 0]),
+      getTitle: getter('getTitle', 'setTitle', ''),
+      getPopup: getter('getPopup', 'setPopup', ''),
+      isEnabled() {
+        const split = splitCallback(arguments);
+        if (nativeBridge) {
+          const resp = nativePost(ext.id, 'actionGet',
+            { action: 'isEnabled', method: 'isEnabled', details: {} });
+          const value = respResult(resp, ['value', 'enabled']);
+          if (!respError(resp) && value !== undefined) {
+            return finish(runtime, split.callback, !!value);
+          }
+        }
+        return finish(runtime, split.callback, state().enabled !== false);
+      },
+      onClicked: makeRegistryEvent(ext, env, 'actionClickedListeners'),
+    };
+  }
+  function currentTab(env) {
+    let href = '';
+    let title = '';
+    let status = 'complete';
+    try { href = env.win.location.href; } catch (_) {}
+    try {
+      title = env.win.document.title || '';
+      status = env.win.document.readyState === 'complete' ? 'complete' : 'loading';
+    } catch (_) {}
+    return {
+      id: 1, windowId: 1, index: 0, active: true, highlighted: true,
+      pinned: false, incognito: false, url: href, title, status,
+      favIconUrl: '',
+    };
+  }
+  function makeTabs(ext, env, runtime) {
+    const unsupported = (callback, what) => finish(runtime, callback, undefined,
+      'chrome.tabs.' + what + ' is not supported in the Multi Muse WebView subset');
+    return {
+      query(queryInfo, callback) {
+        if (typeof queryInfo === 'function') { callback = queryInfo; queryInfo = {}; }
+        queryInfo = queryInfo || {};
+        if (nativeBridge) {
+          const resp = nativePost(ext.id, 'tabsQuery', { queryInfo });
+          const error = respError(resp);
+          if (error) return finish(runtime, callback, undefined, error);
+          const tabs = respResult(resp, ['tabs', 'value']);
+          if (Array.isArray(tabs)) return finish(runtime, callback, tabs);
+        }
+        const tab = currentTab(env);
+        let matches = true;
+        if (queryInfo.active === false) matches = false;
+        if (queryInfo.url) {
+          const patterns = Array.isArray(queryInfo.url) ? queryInfo.url : [queryInfo.url];
+          try {
+            const url = new URL(tab.url);
+            matches = matches && patterns.some((p) => matchPattern(p, url));
+          } catch (_) { matches = false; }
+        }
+        return finish(runtime, callback, matches ? [tab] : []);
+      },
+      get(tabId, callback) {
+        if (nativeBridge) {
+          const resp = nativePost(ext.id, 'tabsGet', { tabId });
+          const error = respError(resp);
+          if (error) return finish(runtime, callback, undefined, error);
+          const tab = respResult(resp, ['tab', 'value']);
+          if (tab) return finish(runtime, callback, tab);
+        }
+        if (tabId === 1) return finish(runtime, callback, currentTab(env));
+        return finish(runtime, callback, undefined, 'No tab with id: ' + tabId);
+      },
+      getCurrent(callback) {
+        return finish(runtime, callback, currentTab(env));
+      },
+      sendMessage(tabId, message, options, callback) {
+        if (typeof options === 'function') { callback = options; options = null; }
+        return sendMessageRouted(ext, env, runtime, 'content', message, callback, {
+          tabId,
+          frameId: options && options.frameId !== undefined ? options.frameId : undefined,
+        });
+      },
+      connect(tabId, connectInfo) {
+        const name = connectInfo && connectInfo.name ? connectInfo.name : '';
+        return connectRouted(ext, env, runtime, 'content', name, { tabId }, false);
+      },
+      create(createProperties, callback) {
+        if (!nativeBridge) return unsupported(callback, 'create');
+        const resp = nativePost(ext.id, 'tabsCreate', { createProperties });
+        const error = respError(resp);
+        if (error) return finish(runtime, callback, undefined, error);
+        return finish(runtime, callback, respResult(resp, ['tab', 'value']));
+      },
+      update() {
+        const split = splitCallback(arguments);
+        if (!nativeBridge) return unsupported(split.callback, 'update');
+        const tabId = typeof split.args[0] === 'number' ? split.args[0] : 1;
+        const updateProperties = split.args[split.args.length - 1] || {};
+        const resp = nativePost(ext.id, 'tabsUpdate', { tabId, updateProperties });
+        const error = respError(resp);
+        if (error) return finish(runtime, split.callback, undefined, error);
+        return finish(runtime, split.callback, respResult(resp, ['tab', 'value']));
+      },
+      remove(tabIds, callback) {
+        if (!nativeBridge) return unsupported(callback, 'remove');
+        const resp = nativePost(ext.id, 'tabsRemove', { tabIds });
+        return finish(runtime, callback, undefined, respError(resp));
+      },
+      reload() {
+        const split = splitCallback(arguments);
+        if (!nativeBridge) return unsupported(split.callback, 'reload');
+        const tabId = typeof split.args[0] === 'number' ? split.args[0] : 1;
+        const resp = nativePost(ext.id, 'tabsReload', { tabId });
+        return finish(runtime, split.callback, undefined, respError(resp));
+      },
+      onCreated: makeRegistryEvent(ext, env, 'tabsCreatedListeners'),
+      onUpdated: makeRegistryEvent(ext, env, 'tabsUpdatedListeners'),
+      onActivated: makeRegistryEvent(ext, env, 'tabsActivatedListeners'),
+      onRemoved: makeRegistryEvent(ext, env, 'tabsRemovedListeners'),
+    };
+  }
+
+  // ---- chrome.* shim ----
+  // Deliberately absent (honest subset, same as real content scripts):
+  // proxy, declarativeNetRequest, webRequest, scripting, devtools, etc.
+  function makeChrome(ext, env) {
+    env = env || envFor(window, null);
+    const runtimeId = ext.chromeId || ext.id;
+    const register = () => registerNative(ext);
+    const runtime = {
+      id: runtimeId,
+      lastError: null,
+      getURL(path) {
+        const clean = String(path || '').replace(/^\/+/, '');
+        const resources = ext.resources || {};
+        if (Object.prototype.hasOwnProperty.call(resources, clean)) return resources[clean];
+        try {
+          const decoded = decodeURIComponent(clean);
+          if (Object.prototype.hasOwnProperty.call(resources, decoded)) return resources[decoded];
+        } catch (_) {}
+        return 'data:,';
+      },
+      getManifest() {
+        const manifest = clone(ext.manifest) || {};
+        if (!manifest.name) manifest.name = ext.name;
+        if (!manifest.version) manifest.version = ext.version;
+        if (!manifest.manifest_version) manifest.manifest_version = ext.manifestVersion;
+        return manifest;
+      },
+      getPlatformInfo(callback) {
+        const ua = navigator.userAgent || '';
+        const os = /Android/i.test(ua) ? 'android'
+          : /Windows/i.test(ua) ? 'win'
+          : /Macintosh|Mac OS/i.test(ua) ? 'mac'
+          : /CrOS/i.test(ua) ? 'cros' : 'linux';
+        return finish(runtime, callback, { os, arch: '', nacl_arch: '' });
+      },
+      sendMessage() {
+        const split = splitCallback(arguments);
+        // sendMessage(message) | sendMessage(extensionId, message[, options])
+        let extensionId;
+        let message;
+        if (split.args.length > 1 && typeof split.args[0] === 'string') {
+          extensionId = split.args[0];
+          message = split.args[1];
+        } else {
+          message = split.args[0];
+        }
+        const extra = extensionId && extensionId !== runtimeId && extensionId !== ext.id
+          ? { extensionId } : {};
+        return sendMessageRouted(
+          ext, env, runtime, 'extension', message, split.callback, extra);
+      },
+      connect() {
+        const split = splitCallback(arguments);
+        let extensionId;
+        let info = {};
+        for (const arg of split.args) {
+          if (typeof arg === 'string') extensionId = arg;
+          else if (arg && typeof arg === 'object') info = arg;
+        }
+        const extra = extensionId && extensionId !== runtimeId && extensionId !== ext.id
+          ? { extensionId } : {};
+        return connectRouted(ext, env, runtime, 'extension',
+          info.name || '', extra, false);
+      },
+      onMessage: makeRegistryEvent(ext, env, 'listeners', { onChange: register }),
+      onMessageExternal: makeRegistryEvent(
+        ext, env, 'messageExternalListeners', { onChange: register }),
+      onConnect: makeRegistryEvent(ext, env, 'connectListeners', { onChange: register }),
+      onConnectExternal: makeRegistryEvent(
+        ext, env, 'connectExternalListeners', { onChange: register }),
+      // Exist so registration code does not crash; the broker may fire them
+      // via __maamExtEvent, but Chrome does not deliver them to content
+      // scripts, so normally they simply never fire here.
+      onInstalled: makeRegistryEvent(ext, env, 'installedListeners'),
+      onStartup: makeRegistryEvent(ext, env, 'startupListeners'),
+      onSuspend: makeRegistryEvent(ext, env, 'suspendListeners'),
+      openOptionsPage(callback) {
+        if (!nativeBridge) {
+          return finish(runtime, callback, undefined,
+            'chrome.runtime.openOptionsPage is not supported without the Android extension broker');
+        }
+        const resp = nativePost(ext.id, 'openOptionsPage', {});
+        return finish(runtime, callback, undefined, respError(resp));
+      },
+      reload() {
+        console.warn('[Multi Muse extension]', ext.name,
+          'chrome.runtime.reload is not supported in the WebView subset');
+      },
+      requestUpdateCheck(callback) {
+        return finish(runtime, callback, undefined,
+          'chrome.runtime.requestUpdateCheck is not supported in the Multi Muse WebView subset');
+      },
+      setUninstallURL(url, callback) {
+        root.uninstallUrls[ext.id] = String(url || '');
+        return finish(runtime, callback, undefined);
+      },
+      getBackgroundPage(callback) {
+        return finish(runtime, callback, undefined,
+          'chrome.runtime.getBackgroundPage is not available (MV3-style background subset)');
+      },
+    };
+    const messages = ext.messages || {};
+    const action = makeAction(ext, env, runtime);
+    const shim = {
+      runtime,
+      storage: {
+        local: makeStorageArea(ext, env, 'local', runtime),
+        sync: makeStorageArea(ext, env, 'sync', runtime),
+        session: makeStorageArea(ext, env, 'session', runtime),
+        managed: makeStorageArea(ext, env, 'managed', runtime),
+        onChanged: makeRegistryEvent(ext, env, 'storageListeners'),
+        AccessLevel: {
+          TRUSTED_CONTEXTS: 'TRUSTED_CONTEXTS',
+          TRUSTED_AND_UNTRUSTED_CONTEXTS: 'TRUSTED_AND_UNTRUSTED_CONTEXTS',
+        },
+      },
+      i18n: {
+        getMessage(key, substitutions) {
+          const template = messages[key];
+          if (typeof template !== 'string') return '';
+          const subs = substitutions == null
+            ? []
+            : Array.isArray(substitutions) ? substitutions : [substitutions];
+          return template.replace(/\$(?:\$|([1-9]))/g, (whole, index) => {
+            if (whole === '$$') return '$';
+            const value = subs[Number(index) - 1];
+            return value == null ? '' : String(value);
+          });
+        },
+        getUILanguage() { return navigator.language || 'id'; },
+        getAcceptLanguages(callback) {
+          const langs = navigator.languages
+            ? Array.from(navigator.languages) : [navigator.language || 'id'];
+          return finish(runtime, callback, langs);
+        },
+        detectLanguage(text, callback) {
+          return finish(runtime, callback, { isReliable: false, languages: [] });
+        },
+      },
+      alarms: makeAlarms(ext, env, runtime),
+      action,
+      browserAction: action,
+      pageAction: action,
+      tabs: makeTabs(ext, env, runtime),
+      extension: {
+        getURL: runtime.getURL,
+        onMessage: runtime.onMessage,
+        onConnect: runtime.onConnect,
+        inIncognitoContext: false,
+        isAllowedIncognitoAccess(callback) {
+          return finish(runtime, callback, false);
+        },
+        isAllowedFileSchemeAccess(callback) {
+          return finish(runtime, callback, false);
+        },
+      },
+    };
+    Object.defineProperty(shim.extension, 'lastError', {
+      enumerable: true,
+      get() { return runtime.lastError; },
+    });
+    runtime.__maamShim = shim;
+    env.shim = shim;
+    return shim;
+  }
+
+  // ---- Dispatch helpers + native delivery handlers ----
+  // Installed only by the top-frame (or standalone-frame) runtime: the
+  // popup/background/native side evaluates these on the account page and
+  // polls root.responses[requestId] (a JSON string). Same-origin subframe
+  // runtimes share the registries but must not overwrite these helpers.
+  function storeResponse(requestId, value) {
+    try {
+      root.responses[requestId] = JSON.stringify(value);
+    } catch (_) {
+      root.responses[requestId] = JSON.stringify(
+        { ok: false, error: 'Response is not JSON-serializable' });
+    }
+    setTimeout(() => { delete root.responses[requestId]; }, 60000);
+  }
+  function defineDeliveryHandler(name, fn) {
+    try {
+      Object.defineProperty(window, name, {
+        value: fn, configurable: true, writable: true, enumerable: false,
+      });
+    } catch (_) {
+      try { window[name] = fn; } catch (_) {}
+    }
+  }
+  if (!rootIsShared) {
+    root.dispatchPopupMessage = function (extId, requestId, messageJson) {
+      const ext = findExt(extId);
+      if (!ext) {
+        storeResponse(requestId,
+          { ok: true, hasListener: false, response: null, hasResponse: false });
+        return;
+      }
+      const message = parseJsonArg(messageJson, null);
+      const sender = senderFor(ext, envFor(window, null));
+      dispatchMessage(ext, message, sender, (hasListener, response) => {
+        storeResponse(requestId, {
+          ok: true,
+          hasListener,
+          response: response === undefined ? null : response,
+          hasResponse: response !== undefined,
+        });
+      }, false);
+    };
+    root.dispatchExtensionMessage = root.dispatchPopupMessage;
+    root.evalPopupCode = function (requestId, code) {
+      let result;
+      try {
+        // Legacy helper: global-scope eval in the page world.
+        result = (0, eval)(String(code));
+      } catch (err) {
+        storeResponse(requestId,
+          { ok: false, error: String((err && err.message) || err) });
+        return;
+      }
+      if (result && typeof result.then === 'function') {
+        result.then(
+          (value) => storeResponse(requestId, {
+            ok: true, result: value === undefined ? null : value,
+            hasResult: value !== undefined,
+          }),
+          (err) => storeResponse(requestId,
+            { ok: false, error: String((err && err.message) || err) }));
+      } else {
+        storeResponse(requestId, {
+          ok: true, result: result === undefined ? null : result,
+          hasResult: result !== undefined,
+        });
+      }
+    };
+    // chrome.scripting.executeScript backend: `code` is either plain code
+    // (argsJson null) or a serialized function (argsJson a JSON array,
+    // possibly empty) called with those args. Runs with that extension's
+    // chrome shim in the top page.
+    root.evalExtensionCode = function (extId, requestId, code, argsJson) {
+      const ext = findExt(extId);
+      if (!ext) {
+        storeResponse(requestId, { ok: false, error: 'Extension not found: ' + extId });
+        return;
+      }
+      const env = envFor(window, 'eval:' + requestId);
+      const shim = makeChrome(ext, env);
+      let result;
+      try {
+        const argsProvided = argsJson !== undefined && argsJson !== null &&
+          argsJson !== '' && argsJson !== 'null';
+        if (argsProvided) {
+          let args = parseJsonArg(argsJson, []);
+          if (!Array.isArray(args)) args = [args];
+          let fn;
+          try {
+            fn = (0, eval)('(' + String(code) + ')');
+          } catch (_) {
+            // Method-shorthand serialization: "name(args) { ... }".
+            const obj = (0, eval)('({' + String(code) + '})');
+            fn = obj[Object.keys(obj)[0]];
+          }
+          if (typeof fn !== 'function') {
+            throw new Error('executeScript func did not evaluate to a function');
+          }
+          result = withChrome(shim, env, () => fn.apply(window, args));
+        } else {
+          const FrameFunction = window.Function;
+          const fn = new FrameFunction('chrome', 'browser',
+            String(code) + '\n//# sourceURL=maam-extension://' + ext.id + '/executeScript');
+          result = withChrome(shim, env, () => fn.call(window, shim, shim));
+        }
+      } catch (err) {
+        storeResponse(requestId,
+          { ok: false, error: String((err && err.message) || err) });
+        return;
+      }
+      if (result && typeof result.then === 'function') {
+        result.then(
+          (value) => storeResponse(requestId, {
+            ok: true, result: value === undefined ? null : value,
+            hasResult: value !== undefined,
+          }),
+          (err) => storeResponse(requestId,
+            { ok: false, error: String((err && err.message) || err) }));
+      } else {
+        storeResponse(requestId, {
+          ok: true, result: result === undefined ? null : result,
+          hasResult: result !== undefined,
+        });
+      }
+    };
+    root.insertExtensionCss = function (extId, requestId, css, cssId) {
+      try {
+        const doc = document;
+        let style = null;
+        if (cssId) {
+          for (const el of doc.querySelectorAll('style[data-maam-extension-css-id]')) {
+            if (el.getAttribute('data-maam-extension-css-id') === String(cssId) &&
+                el.getAttribute('data-maam-extension') === String(extId)) {
+              style = el;
+              break;
+            }
+          }
+        }
+        if (!style) {
+          style = doc.createElement('style');
+          style.setAttribute('data-maam-extension', String(extId || ''));
+          style.setAttribute('data-maam-injected-css', '1');
+          if (cssId) style.setAttribute('data-maam-extension-css-id', String(cssId));
+          const parent = doc.head || doc.documentElement;
+          if (parent) parent.appendChild(style);
+          else {
+            doc.addEventListener('DOMContentLoaded', () => {
+              (doc.head || doc.documentElement).appendChild(style);
+            }, { once: true });
+          }
+        }
+        style.textContent = String(css || '');
+        storeResponse(requestId, { ok: true, result: null, cssId: cssId || null });
+      } catch (err) {
+        storeResponse(requestId,
+          { ok: false, error: String((err && err.message) || err) });
+      }
+    };
+    root.removeExtensionCss = function (extId, requestId, css, cssId) {
+      let removed = 0;
+      try {
+        for (const el of Array.from(document.querySelectorAll('style'))) {
+          const elExt = el.getAttribute('data-maam-extension');
+          if (extId && elExt && elExt !== String(extId)) continue;
+          const byId = cssId &&
+            (el.getAttribute('data-maam-extension-css-id') === String(cssId) ||
+             el.getAttribute('data-maam-extension-css') === String(cssId));
+          const byText = css != null && el.textContent === String(css) &&
+            el.hasAttribute('data-maam-injected-css');
+          if (byId || byText) {
+            el.remove();
+            removed++;
+          }
+        }
+        storeResponse(requestId, { ok: true, result: null, removed });
+      } catch (err) {
+        storeResponse(requestId,
+          { ok: false, error: String((err && err.message) || err) });
+      }
+    };
+
+    // Native -> content delivery. Payloads are JSON strings.
+    defineDeliveryHandler('__maamExtDeliver', function (requestId, payloadJson) {
+      const pending = root.pending.get(requestId);
+      if (!pending) return;
+      root.pending.delete(requestId);
+      const payload = parseJsonArg(payloadJson, null);
+      if (payload && typeof payload === 'object') {
+        if (payload.ok === false ||
+            (Object.keys(payload).length === 1 && 'error' in payload)) {
+          const err = payload.error;
+          pending.settle(undefined, String((err && err.message) || err || RECEIVING_END));
+          return;
+        }
+        if (payload.hasListener === false) {
+          pending.settle(undefined, RECEIVING_END);
+          return;
+        }
+        if ('response' in payload) {
+          pending.settle(
+            payload.hasResponse === false ? undefined : payload.response, null);
+          return;
+        }
+      }
+      pending.settle(payload, null);
+    });
+    defineDeliveryHandler('__maamExtMessage', function (requestId, envelopeJson) {
+      const envelope = parseJsonArg(envelopeJson, {}) || {};
+      const payload = envelope.payload && typeof envelope.payload === 'object'
+        ? envelope.payload : {};
+      const ext = findExt(envelope.extId || payload.extId);
+      if (!ext) {
+        nativePost(envelope.extId || '', 'messageResponse',
+          { response: null, hasListener: false, hasResponse: false }, requestId);
+        return;
+      }
+      const message = 'message' in payload ? payload.message : payload;
+      const sender = payload.sender || envelope.sender ||
+        { id: ext.chromeId || ext.id };
+      const external = !!(sender.id && sender.id !== ext.id &&
+        sender.id !== ext.chromeId);
+      dispatchMessage(ext, message, sender, (hasListener, response) => {
+        nativePost(ext.id, 'messageResponse', {
+          response: response === undefined ? null : response,
+          hasListener,
+          hasResponse: response !== undefined,
+        }, requestId);
+      }, external);
+    });
+    defineDeliveryHandler('__maamExtPortOpen', function (portId, name, senderJson) {
+      if (root.ports.has(portId)) return;
+      const sender = parseJsonArg(senderJson, {}) || {};
+      let ext = findExt(sender.extId || sender.id);
+      if (!ext && EXTS.length === 1) ext = EXTS[0];
+      if (!ext) {
+        nativePost(sender.extId || '', 'portDisconnect', { portId });
+        return;
+      }
+      const env = envFor(window, null);
+      makeChrome(ext, env);
+      const record = makePortRecord(ext, env, portId, name, sender, 'native');
+      const external = !!(sender.id && sender.id !== ext.id &&
+        sender.id !== ext.chromeId);
+      const entries = registryEntries(
+        external ? 'connectExternalListeners' : 'connectListeners', ext.id).slice();
+      if (entries.length === 0) {
+        disconnectRecord(record);
+        return;
+      }
+      for (const entry of entries) {
+        try {
+          const entryEnv = entry.env || env;
+          const shim = entry.shim || makeChrome(ext, entryEnv);
+          withChrome(shim, entryEnv, () => entry.fn(record.port));
+        } catch (err) {
+          console.warn('[Multi Muse extension]', ext.name, 'onConnect listener error', err);
+        }
+      }
+    });
+    defineDeliveryHandler('__maamExtPortMessage', function (portId, messageJson) {
+      const record = root.ports.get(portId);
+      if (record) deliverPortMessage(record, parseJsonArg(messageJson, null));
+    });
+    defineDeliveryHandler('__maamExtPortDisconnect', function (portId, errorJson) {
+      const record = root.ports.get(portId);
+      if (!record) return;
+      const parsed = parseJsonArg(errorJson, null);
+      const error = typeof parsed === 'string' ? parsed
+        : parsed && parsed.message ? String(parsed.message) : null;
+      firePortDisconnect(record, error);
+    });
+    defineDeliveryHandler('__maamExtEvent', function (type, payloadJson) {
+      const payload = parseJsonArg(payloadJson, {}) || {};
+      const ext = payload.extId ? findExt(payload.extId) : null;
+      if (type === 'storageChanged') {
+        dispatchStorageChanged(payload.extId, payload.changes, payload.areaName);
+      } else if (type === 'alarm') {
+        dispatchAlarm(payload.extId, payload.alarm);
+      } else if (!ext) {
+        return;
+      } else if (type === 'installed' || type === 'onInstalled') {
+        dispatchRegistry('installedListeners', ext, [payload.details || payload]);
+      } else if (type === 'startup' || type === 'onStartup') {
+        dispatchRegistry('startupListeners', ext, []);
+      } else if (type === 'actionClicked') {
+        dispatchRegistry('actionClickedListeners', ext, [payload.tab || payload]);
+      } else if (type === 'tabCreated') {
+        dispatchRegistry('tabsCreatedListeners', ext, [payload.tab || payload]);
+      } else if (type === 'tabUpdated') {
+        dispatchRegistry('tabsUpdatedListeners', ext,
+          [payload.tabId, payload.changeInfo || {}, payload.tab || payload]);
+      } else if (type === 'tabActivated') {
+        dispatchRegistry('tabsActivatedListeners', ext, [payload.activeInfo || payload]);
+      } else if (type === 'tabRemoved') {
+        dispatchRegistry('tabsRemovedListeners', ext,
+          [payload.tabId, payload.removeInfo || {}]);
+      }
+    });
+    root.__maamUpdatePayload = function (newExts, bridge) {
+      if (bridge) nativeBridge = bridge;
+      EXTS = newExts;
+      for (const ext of EXTS) {
+        seedLegacyStorage(ext);
+        registerNative(ext);
+      }
+      checkAll();
+    };
+  }
+
+  // ---- Match patterns ----
   function globToRegExp(glob) {
     const escaped = String(glob).replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
     return new RegExp('^' + escaped + '$');
   }
-
   // Chrome match patterns: <all_urls>, scheme://host/path.
   // '*' scheme means http/https; '*.domain' matches domain and subdomains.
   function matchPattern(pattern, url) {
@@ -1736,7 +3449,6 @@ const EXTENSION_RUNTIME_JS: &str = r#"
       return false;
     }
   }
-
   function scriptMatchesUrl(script, url) {
     if (!script.matches.some((pattern) => matchPattern(pattern, url))) return false;
     if ((script.excludeMatches || []).some((pattern) => matchPattern(pattern, url))) {
@@ -1753,382 +3465,264 @@ const EXTENSION_RUNTIME_JS: &str = r#"
     }
     return true;
   }
-
-  function makeStorageArea(extId, area) {
-    const ns = '__maam_ext_storage__' + area + '__' + extId;
-    const readAll = () => {
-      try {
-        const parsed = JSON.parse(localStorage.getItem(ns) || '{}');
-        return parsed && typeof parsed === 'object' ? parsed : {};
-      } catch (_) {
-        return {};
-      }
-    };
-    const writeAll = (obj) => {
-      try { localStorage.setItem(ns, JSON.stringify(obj)); } catch (_) {}
-    };
-    const finish = (value, callback) => {
-      if (typeof callback === 'function') {
-        queueMicrotask(() => { try { callback(value); } catch (_) {} });
-      }
-      return Promise.resolve(value);
-    };
-    return {
-      get(keys, callback) {
-        const all = readAll();
-        let result = {};
-        if (keys == null) {
-          result = all;
-        } else if (typeof keys === 'string') {
-          if (keys in all) result[keys] = all[keys];
-        } else if (Array.isArray(keys)) {
-          for (const k of keys) if (k in all) result[k] = all[k];
-        } else if (typeof keys === 'object') {
-          for (const k of Object.keys(keys)) result[k] = k in all ? all[k] : keys[k];
-        }
-        return finish(result, callback);
-      },
-      set(items, callback) {
-        const all = readAll();
-        if (items && typeof items === 'object') {
-          for (const k of Object.keys(items)) all[k] = items[k];
-          writeAll(all);
-        }
-        return finish(undefined, callback);
-      },
-      remove(keys, callback) {
-        const all = readAll();
-        const list = Array.isArray(keys) ? keys : [keys];
-        for (const k of list) delete all[k];
-        writeAll(all);
-        return finish(undefined, callback);
-      },
-      clear(callback) {
-        writeAll({});
-        return finish(undefined, callback);
-      },
-      getBytesInUse(keys, callback) {
-        let size = 0;
-        try { size = (localStorage.getItem(ns) || '').length; } catch (_) {}
-        return finish(size, callback);
-      },
-      setAccessLevel(options, callback) {
-        return finish(undefined, callback);
-      },
-    };
-  }
-
-  function makeEvent() {
-    const fns = [];
-    return {
-      addListener(fn) { if (typeof fn === 'function' && !fns.includes(fn)) fns.push(fn); },
-      removeListener(fn) {
-        const idx = fns.indexOf(fn);
-        if (idx >= 0) fns.splice(idx, 1);
-      },
-      hasListener(fn) { return fns.includes(fn); },
-      hasListeners() { return fns.length > 0; },
-    };
-  }
-
-  function makeChrome(ext) {
-    const listeners = root.listeners[ext.id] || (root.listeners[ext.id] = []);
-    const local = makeStorageArea(ext.id, 'local');
-    const runtimeId = ext.chromeId || ext.id;
-    const runtime = {
-      id: runtimeId,
-      lastError: null,
-      getURL(path) {
-        const clean = String(path || '').replace(/^\/+/, '');
-        const resources = ext.resources || {};
-        if (Object.prototype.hasOwnProperty.call(resources, clean)) return resources[clean];
-        try {
-          const decoded = decodeURIComponent(clean);
-          if (Object.prototype.hasOwnProperty.call(resources, decoded)) return resources[decoded];
-        } catch (_) {}
-        return 'data:,';
-      },
-      getManifest() {
-        return { name: ext.name, version: ext.version, manifest_version: ext.manifestVersion };
-      },
-      sendMessage() {
-        const args = Array.prototype.slice.call(arguments);
-        let callback = null;
-        if (typeof args[args.length - 1] === 'function') callback = args.pop();
-        // sendMessage(message[, cb]) or sendMessage(extensionId, message[, cb])
-        const message = args.length > 1 ? args[1] : args[0];
-        const sender = { id: runtimeId, url: location.href };
-        const shim = this && this.__maamShim ? this.__maamShim : null;
-        return new Promise((resolve) => {
-          let settled = false;
-          const done = (value) => {
-            if (settled) return;
-            settled = true;
-            if (callback) queueMicrotask(() => { try { callback(value); } catch (_) {} });
-            resolve(value);
-          };
-          let keepOpen = false;
-          for (const listener of listeners.slice()) {
-            try {
-              const invoke = () => listener(message, sender, done);
-              const returned = shim ? withChrome(shim, invoke) : invoke();
-              if (returned === true) keepOpen = true;
-              if (returned && typeof returned.then === 'function') {
-                keepOpen = true;
-                returned.then(done, () => done(undefined));
-              }
-            } catch (err) {
-              console.warn('[Multi Muse extension]', ext.name, 'onMessage listener error', err);
-            }
-            if (settled) break;
-          }
-          if (!settled && !keepOpen) done(undefined);
-        });
-      },
-      onMessage: {
-        addListener(fn) { if (typeof fn === 'function' && !listeners.includes(fn)) listeners.push(fn); },
-        removeListener(fn) {
-          const idx = listeners.indexOf(fn);
-          if (idx >= 0) listeners.splice(idx, 1);
-        },
-        hasListener(fn) { return listeners.includes(fn); },
-        hasListeners() { return listeners.length > 0; },
-      },
-      // No background worker exists to connect to or receive these; the
-      // stubs keep top-level registration code from crashing the script.
-      onMessageExternal: makeEvent(),
-      onConnect: makeEvent(),
-      onConnectExternal: makeEvent(),
-      onInstalled: makeEvent(),
-      onStartup: makeEvent(),
-      connect() {
-        throw new Error('chrome.runtime.connect is not supported in the Multi Muse WebView subset (no background worker)');
-      },
-    };
-    const messages = ext.messages || {};
-    const shim = {
-      runtime,
-      storage: {
-        local,
-        // Subset: sync/session storage share the local implementation
-        // (per account-page origin, via localStorage).
-        sync: local,
-        session: makeStorageArea(ext.id, 'session'),
-        onChanged: makeEvent(),
-      },
-      i18n: {
-        getMessage(key, substitutions) {
-          const template = messages[key];
-          if (typeof template !== 'string') return '';
-          const subs = substitutions == null
-            ? []
-            : Array.isArray(substitutions) ? substitutions : [substitutions];
-          return template.replace(/\$(?:\$|([1-9]))/g, (whole, index) => {
-            if (whole === '$$') return '$';
-            const value = subs[Number(index) - 1];
-            return value == null ? '' : String(value);
-          });
-        },
-        getUILanguage() { return navigator.language || 'id'; },
-        getAcceptLanguages(callback) {
-          const langs = navigator.languages ? Array.from(navigator.languages) : [navigator.language || 'id'];
-          if (typeof callback === 'function') queueMicrotask(() => callback(langs));
-          return Promise.resolve(langs);
-        },
-      },
-      extension: {
-        getURL: runtime.getURL,
-        onMessage: runtime.onMessage,
-        lastError: null,
-        inIncognitoContext: false,
-      },
-    };
-    runtime.__maamShim = shim;
-    return shim;
-  }
-
-  // ---- Popup/options bridge (Android puzzle panel) ----
-  // The extension popup runs in its own dialog WebView; the native side
-  // forwards chrome.tabs.sendMessage / chrome.runtime.sendMessage and
-  // chrome.scripting.executeScript here by evaluating these helpers on
-  // the account page, then polls `root.responses[requestId]` (a JSON
-  // string) via evaluateJavascript's result callback. Responses are
-  // deleted by the poller; the timeout below only bounds memory when the
-  // popup was closed mid-flight.
-  root.responses = root.responses || Object.create(null);
-  function storePopupResponse(requestId, value) {
-    try {
-      root.responses[requestId] = JSON.stringify(value);
-    } catch (_) {
-      root.responses[requestId] = JSON.stringify({ ok: false, error: 'Response is not JSON-serializable' });
-    }
-    setTimeout(() => { delete root.responses[requestId]; }, 15000);
-  }
-  root.dispatchPopupMessage = function (extId, requestId, messageJson) {
-    const ext = EXTS.find((e) => e.id === extId);
-    const listeners = (ext && root.listeners[ext.id]) || [];
-    if (!ext || listeners.length === 0) {
-      storePopupResponse(requestId, { ok: true, hasListener: false, response: null });
-      return;
-    }
-    let message = null;
-    try { message = JSON.parse(messageJson); } catch (_) {}
-    const sender = { id: ext.chromeId || ext.id, url: location.href, tab: { id: 1, url: location.href, title: document.title } };
-    const shim = makeChrome(ext);
-    let settled = false;
-    const done = (response) => {
-      if (settled) return;
-      settled = true;
-      storePopupResponse(requestId, {
-        ok: true,
-        hasListener: true,
-        response: response === undefined ? null : response,
-      });
-    };
-    let keepOpen = false;
-    for (const listener of listeners.slice()) {
-      try {
-        const returned = withChrome(shim, () => listener(message, sender, done));
-        if (returned === true) keepOpen = true;
-        if (returned && typeof returned.then === 'function') {
-          keepOpen = true;
-          returned.then(done, () => done(undefined));
-        }
-      } catch (err) {
-        console.warn('[Multi Muse extension]', ext.name, 'popup onMessage listener error', err);
-      }
-      if (settled) break;
-    }
-    if (!settled && !keepOpen) done(undefined);
-  };
-  root.evalPopupCode = function (requestId, code) {
-    let result;
-    try {
-      // Global-scope eval: scripting.executeScript funcs/files run in the
-      // page world here (same subset limitation as content scripts).
-      result = (0, eval)(String(code));
-    } catch (err) {
-      storePopupResponse(requestId, { ok: false, error: String((err && err.message) || err) });
-      return;
-    }
-    if (result && typeof result.then === 'function') {
-      result.then(
-        (value) => storePopupResponse(requestId, { ok: true, result: value === undefined ? null : value }),
-        (err) => storePopupResponse(requestId, { ok: false, error: String((err && err.message) || err) })
-      );
-    } else {
-      storePopupResponse(requestId, { ok: true, result: result === undefined ? null : result });
-    }
-  };
-
-  function runScript(ext, scriptIndex, script) {
-    if (window.top !== window && !script.allFrames) return;
+  // URL a frame is matched against, honoring match_about_blank and
+  // match_origin_as_fallback: opaque frames (about:blank/srcdoc, data:,
+  // blob:) inherit the initiator/parent URL when the manifest opts in.
+  // Without the opt-in, about: frames never match (Chrome behavior).
+  function effectiveUrl(script, win) {
+    let href;
+    try { href = win.location.href; } catch (_) { return null; }
     let url;
-    try { url = new URL(location.href); } catch (_) { return; }
-    if (!scriptMatchesUrl(script, url)) return;
-    // Keyed by content hash so an updated/reinstalled extension runs its
-    // new code even on an already-open page, while the same code never
-    // runs twice for the same URL in one document.
-    const guardKey = ext.id + ':' + (script.hash || scriptIndex) + ':' + location.href;
+    try { url = new URL(href); } catch (_) { return null; }
+    const isAbout = url.protocol === 'about:';
+    const isOpaque = isAbout || url.protocol === 'data:' || url.protocol === 'blob:';
+    if (url.protocol === 'blob:' && script.matchOriginAsFallback) {
+      try {
+        const inner = new URL(url.pathname);
+        if (inner.protocol === 'http:' || inner.protocol === 'https:') return inner;
+      } catch (_) {}
+    }
+    const useFallback = isOpaque &&
+      ((isAbout && script.matchAboutBlank) || script.matchOriginAsFallback);
+    if (useFallback) {
+      try {
+        let parent = win.parent;
+        for (let i = 0; i < 5 && parent && parent !== win; i++) {
+          const parentHref = parent.location.href;
+          if (!parentHref.startsWith('about:')) return new URL(parentHref);
+          const grandParent = parent.parent;
+          if (!grandParent || grandParent === parent) break;
+          win = parent;
+          parent = grandParent;
+        }
+      } catch (_) {}
+      return null;
+    }
+    if (isAbout) return null;
+    return url;
+  }
+
+  // ---- Injection (top frame + same-origin subframes) ----
+  function runScriptInWindow(ext, scriptIndex, script, win) {
+    if (!isTop(win) && !script.allFrames) return;
+    // A frame the top runtime traverses into may still expose the broker
+    // (no per-frame document-start runtime ran there): capture + delete it
+    // before any extension/page code runs in that frame.
+    if (win !== window) {
+      const frameBridge = captureBridge(win);
+      if (frameBridge && !nativeBridge) nativeBridge = frameBridge;
+    }
+    const url = effectiveUrl(script, win);
+    if (!url || !scriptMatchesUrl(script, url)) return;
+    let doc;
+    try { doc = win.document; } catch (_) { return; }
+    if (!doc) return;
+    let href = '';
+    try { href = win.location.href; } catch (_) {}
+    // Guard keyed by document identity + content hash + URL: same code
+    // never runs twice in one document, updated code (new hash) does, and
+    // a frame navigating back to a previous URL is a new document.
+    const guardKey = docIdFor(doc) + ':' + ext.id + ':' +
+      (script.hash || scriptIndex) + ':' + href;
     if (root.injected[guardKey]) return;
     root.injected[guardKey] = true;
 
+    const slotKey = ext.id + ':' + scriptIndex + ':' + frameIdFor(win);
+    removeOwnerListeners(slotKey);
+    try {
+      for (const el of Array.from(doc.querySelectorAll('style[data-maam-extension-slot]'))) {
+        if (el.getAttribute('data-maam-extension-slot') === slotKey) el.remove();
+      }
+    } catch (_) {}
     for (const css of script.css || []) {
       try {
         const marker = ext.id + ':' + (script.hash || scriptIndex) + ':' + css.path;
-        if (document.querySelector('style[data-maam-extension-css="' + marker + '"]')) continue;
-        const style = document.createElement('style');
+        if (doc.querySelector('style[data-maam-extension-css="' + marker + '"]')) continue;
+        const style = doc.createElement('style');
         style.setAttribute('data-maam-extension', ext.id);
         style.setAttribute('data-maam-extension-css', marker);
+        style.setAttribute('data-maam-extension-slot', slotKey);
         style.textContent = css.code;
-        const parent = document.head || document.documentElement;
+        const parent = doc.head || doc.documentElement;
         if (parent) {
           parent.appendChild(style);
         } else {
-          document.addEventListener('DOMContentLoaded', () => {
-            (document.head || document.documentElement).appendChild(style);
+          doc.addEventListener('DOMContentLoaded', () => {
+            (doc.head || doc.documentElement).appendChild(style);
           }, { once: true });
         }
       } catch (err) {
         console.warn('[Multi Muse extension]', ext.name, css.path, err);
       }
     }
-    const chromeShim = makeChrome(ext);
+    const env = envFor(win, slotKey);
+    const chromeShim = makeChrome(ext, env);
     for (const file of script.js || []) {
       try {
-        const fn = new Function('chrome', 'browser',
+        // Use the frame's own Function constructor so bare globals
+        // (document, location, ...) resolve in that frame's realm.
+        const FrameFunction = win.Function;
+        const fn = new FrameFunction('chrome', 'browser',
           file.code + '\n//# sourceURL=maam-extension://' + ext.id + '/' + file.path);
-        withChrome(chromeShim, () => fn(chromeShim, chromeShim));
+        withChrome(chromeShim, env, () => fn.call(win, chromeShim, chromeShim));
       } catch (err) {
         console.warn('[Multi Muse extension]', ext.name, file.path, err);
       }
     }
   }
-
-  function schedule(ext, scriptIndex, script) {
-    const run = () => runScript(ext, scriptIndex, script);
+  function scheduleInWindow(ext, scriptIndex, script, win) {
+    let doc;
+    try { doc = win.document; } catch (_) { return; }
+    if (!doc) return;
+    let href = '';
+    try { href = win.location.href; } catch (_) {}
+    const schedKey = docIdFor(doc) + ':' + ext.id + ':' +
+      (script.hash || scriptIndex) + ':' + href;
+    if (root.scheduled.has(schedKey)) return;
+    root.scheduled.add(schedKey);
+    const run = () => {
+      try { runScriptInWindow(ext, scriptIndex, script, win); } catch (err) {
+        console.warn('[Multi Muse extension]', ext.name, err);
+      }
+    };
     if (script.runAt === 'document_start') {
+      // Best effort: a frame discovered after load runs immediately
+      // instead of at its document start (per-frame document-start
+      // injection, when the platform provides it, is on time).
       run();
     } else if (script.runAt === 'document_end') {
-      if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', run, { once: true });
+      if (doc.readyState === 'loading') {
+        doc.addEventListener('DOMContentLoaded', run, { once: true });
       } else {
         run();
       }
     } else {
       // document_idle
       const idle = () => {
-        if (typeof requestIdleCallback === 'function') {
-          requestIdleCallback(run, { timeout: 2000 });
+        if (typeof win.requestIdleCallback === 'function') {
+          win.requestIdleCallback(run, { timeout: 2000 });
         } else {
-          setTimeout(run, 0);
+          win.setTimeout(run, 0);
         }
       };
-      if (document.readyState === 'complete') {
+      if (doc.readyState === 'complete') {
         idle();
       } else {
-        window.addEventListener('load', idle, { once: true });
+        win.addEventListener('load', idle, { once: true });
       }
     }
   }
-
-  function checkAll() {
-    for (const ext of EXTS) {
-      (ext.scripts || []).forEach((script, index) => {
-        try { schedule(ext, index, script); } catch (err) {
-          console.warn('[Multi Muse extension]', ext.name, err);
-        }
+  function observeFrameElement(el) {
+    if (root.observedFrameElements.has(el)) return;
+    root.observedFrameElements.add(el);
+    try {
+      el.addEventListener('load', () => {
+        try {
+          const frameWin = el.contentWindow;
+          if (frameWin) checkWindow(frameWin, 0, new Set());
+        } catch (_) {}
+        checkAll();
       });
-    }
+    } catch (_) {}
   }
-
-  // Account pages are SPAs: a route change can move into (or out of) a
-  // content script's match patterns without a document reload. Re-check
-  // on history navigation; the hash+URL guard prevents double injection.
-  root.onUrlChange = checkAll;
-  if (!root.historyHooked) {
-    root.historyHooked = true;
+  function observeDocument(win, doc) {
+    if (root.observedDocs.has(doc)) return;
+    root.observedDocs.add(doc);
+    try {
+      let queued = false;
+      const observer = new MutationObserver((mutations) => {
+        const hasFrame = mutations.some((mutation) =>
+          Array.from(mutation.addedNodes || []).some((node) =>
+            node.nodeType === 1 &&
+            (node.nodeName === 'IFRAME' || node.nodeName === 'FRAME' ||
+             (node.querySelector && node.querySelector('iframe,frame')))));
+        if (!hasFrame || queued) return;
+        queued = true;
+        queueMicrotask(() => {
+          queued = false;
+          checkWindow(win, 0, new Set());
+        });
+      });
+      observer.observe(doc.documentElement || doc,
+        { childList: true, subtree: true });
+    } catch (_) {}
+  }
+  function hookHistory(win) {
+    if (root.historyHookedWindows.has(win)) return;
+    root.historyHookedWindows.add(win);
     try {
       const notify = () => {
-        const handler = root.onUrlChange;
-        if (handler) queueMicrotask(handler);
+        queueMicrotask(() => {
+          root.onUrlChange();
+          checkWindow(win, 0, new Set());
+        });
       };
       for (const method of ['pushState', 'replaceState']) {
-        const original = history[method];
+        const original = win.history[method];
         if (typeof original === 'function') {
-          history[method] = function () {
+          win.history[method] = function () {
             const result = original.apply(this, arguments);
             notify();
             return result;
           };
         }
       }
-      window.addEventListener('popstate', notify);
-      window.addEventListener('hashchange', notify);
+      win.addEventListener('popstate', notify);
+      win.addEventListener('hashchange', notify);
     } catch (_) {}
   }
+  function checkWindow(win, depth, seen) {
+    if (depth > 10 || seen.size > 100 || seen.has(win)) return;
+    seen.add(win);
+    let doc;
+    try { doc = win.document; } catch (_) { return; }
+    if (!doc) return;
+    hookChrome(win);
+    hookHistory(win);
+    observeDocument(win, doc);
+    const top = isTop(win);
+    for (const ext of EXTS) {
+      (ext.scripts || []).forEach((script, index) => {
+        if (!top && !script.allFrames) return;
+        try { scheduleInWindow(ext, index, script, win); } catch (err) {
+          console.warn('[Multi Muse extension]', ext.name, err);
+        }
+      });
+    }
+    try {
+      doc.querySelectorAll('iframe,frame').forEach(observeFrameElement);
+    } catch (_) {}
+    let frames = [];
+    try { frames = Array.from(win.frames || []); } catch (_) {}
+    for (const frameWin of frames) {
+      try {
+        // Cross-origin frames throw / return null here and are honestly
+        // unreachable from page JS; only same-origin subframes inject.
+        if (!frameWin.document) continue;
+      } catch (_) { continue; }
+      checkWindow(frameWin, depth + 1, seen);
+    }
+  }
+  function checkAll() {
+    checkWindow(window, 0, new Set());
+  }
+  root.urlChangeHandlers.set(window, checkAll);
 
+  // Seed legacy storage + announce this context before content scripts run
+  // so their first storage/message calls see migrated state and the broker
+  // knows a content context exists for tabs.sendMessage routing.
+  hookChrome(window);
+  for (const ext of EXTS) {
+    seedLegacyStorage(ext);
+    if (isTop(window) || !rootIsShared) registerNative(ext);
+  }
   checkAll();
+  // Frames parsed after document start are caught by the mutation
+  // observer / frame load listeners; these rechecks cover the rest.
+  try {
+    document.addEventListener('DOMContentLoaded', checkAll, { once: true });
+    window.addEventListener('load', checkAll, { once: true });
+  } catch (_) {}
 })();
 "#;
 
@@ -2160,13 +3754,16 @@ mod tests {
           "action": { "default_popup": "popup.html", "default_title": "Sample Popup" },
           "options_ui": { "page": "options.html" },
           "homepage_url": "https://example.com/sample-ext",
-          "background": { "service_worker": "bg.js" },
+          "background": { "service_worker": "bg.js", "type": "module" },
           "content_scripts": [{
             "matches": ["*://*.claude.ai/*"],
             "exclude_matches": ["*://claude.ai/logout*"],
             "js": ["content.js"],
             "css": ["content.css"],
             "run_at": "document_start",
+            "all_frames": true,
+            "match_about_blank": true,
+            "match_origin_as_fallback": true,
           }],
         }"#,
       ),
@@ -2203,18 +3800,41 @@ mod tests {
       meta.content_scripts[0].exclude_matches,
       vec!["*://claude.ai/logout*".to_string()]
     );
-    assert!(meta.warnings.contains(&"background_unsupported".to_string()));
+    // The Android broker runs a background subset now; the old
+    // `background_unsupported` code must no longer be emitted at install.
+    assert!(meta.warnings.contains(&BACKGROUND_WARNING.to_string()));
+    assert!(!meta
+      .warnings
+      .contains(&LEGACY_BACKGROUND_WARNING.to_string()));
     // Popups open from the account toolbar puzzle panel now.
     assert!(!meta.warnings.contains(&"popup_unsupported".to_string()));
     assert_eq!(meta.popup_path.as_deref(), Some("popup.html"));
     assert_eq!(meta.options_path.as_deref(), Some("options.html"));
+    assert_eq!(meta.background_kind.as_deref(), Some("service_worker"));
+    assert_eq!(meta.background_scripts, vec!["bg.js".to_string()]);
+    assert_eq!(meta.background_page, None);
+    assert_eq!(meta.background_type.as_deref(), Some("module"));
+    assert_eq!(meta.background_persistent, None);
+    assert!(meta.content_scripts[0].all_frames);
+    assert!(meta.content_scripts[0].match_about_blank);
+    assert!(meta.content_scripts[0].match_origin_as_fallback);
     assert!(meta.chrome_id.is_none());
     let runtime = build_extension_runtime_js(&dir);
     assert!(runtime.contains("window.__sampleExt = true;"));
     assert!(runtime.contains("Hi $1"));
     assert!(runtime.contains("excludeMatches"));
+    assert!(runtime.contains("matchAboutBlank"));
+    assert!(runtime.contains("matchOriginAsFallback"));
+    // Fuller getManifest(): the (capped) manifest rides in the payload.
+    assert!(runtime.contains(r#""service_worker":"bg.js""#));
+    // Native broker bridge + dispatch helpers for popup/background.
+    assert!(runtime.contains("__maamExtNative"));
+    assert!(runtime.contains("__maamExtMessage"));
     assert!(runtime.contains("dispatchPopupMessage"));
     assert!(runtime.contains("evalPopupCode"));
+    assert!(runtime.contains("evalExtensionCode"));
+    assert!(runtime.contains("insertExtensionCss"));
+    assert!(runtime.contains("removeExtensionCss"));
     let _ = std::fs::remove_dir_all(&dir);
   }
 
@@ -2367,12 +3987,23 @@ mod tests {
   fn panel_json_derives_popup_for_legacy_meta() {
     let dir = temp_dir("panel");
     let meta = install_extension_package_bytes(&dir, "sample.zip", &sample_zip(), None).unwrap();
-    // Simulate a meta.json written before popup support existed.
+    // Simulate a meta.json written before popup/background support
+    // existed, including the legacy background warning code.
     let meta_path = extensions_root(&dir).join(&meta.id).join("meta.json");
     let mut raw: serde_json::Value =
       serde_json::from_str(&std::fs::read_to_string(&meta_path).unwrap()).unwrap();
-    raw.as_object_mut().unwrap().remove("popupPath");
-    raw.as_object_mut().unwrap().remove("optionsPath");
+    let obj = raw.as_object_mut().unwrap();
+    obj.remove("popupPath");
+    obj.remove("optionsPath");
+    obj.remove("backgroundKind");
+    obj.remove("backgroundScripts");
+    obj.remove("backgroundPage");
+    obj.remove("backgroundType");
+    obj.remove("backgroundPersistent");
+    obj.insert(
+      "warnings".to_string(),
+      serde_json::json!([LEGACY_BACKGROUND_WARNING]),
+    );
     std::fs::write(&meta_path, raw.to_string()).unwrap();
     let panel: serde_json::Value =
       serde_json::from_str(&build_extension_panel_json(&dir)).unwrap();
@@ -2383,16 +4014,20 @@ mod tests {
     assert_eq!(item["defaultTitle"], "Sample Popup");
     assert_eq!(item["enabled"], true);
     assert_eq!(item["hasContentScripts"], true);
-    // Background/homepage are re-derived from the manifest so the popup
-    // panel can warn + offer fallbacks even for legacy metas.
+    // Background/homepage are re-derived from the manifest so the native
+    // broker can load the background and the popup panel can warn + offer
+    // fallbacks even for legacy metas.
     assert_eq!(item["hasBackground"], true);
     assert_eq!(item["backgroundKind"], "service_worker");
+    assert_eq!(item["backgroundScripts"], serde_json::json!(["bg.js"]));
+    assert!(item["backgroundPage"].is_null());
+    assert_eq!(item["backgroundType"], "module");
+    assert!(item["backgroundPersistent"].is_null());
     assert_eq!(item["homepageUrl"], "https://example.com/sample-ext");
-    assert!(item["warnings"]
-      .as_array()
-      .unwrap()
-      .iter()
-      .any(|w| w == "background_unsupported"));
+    // Legacy warning code is rewritten to the current subset code.
+    let warnings = item["warnings"].as_array().unwrap();
+    assert!(warnings.iter().any(|w| w == BACKGROUND_WARNING));
+    assert!(!warnings.iter().any(|w| w == LEGACY_BACKGROUND_WARNING));
     assert_eq!(item["messages"]["appName"], "Sample Ext");
     assert!(extensions_root_path(&dir).ends_with("browser-extensions"));
     let _ = std::fs::remove_dir_all(&dir);
@@ -2421,8 +4056,78 @@ mod tests {
     assert_eq!(panel.as_array().unwrap()[0]["enabled"], false);
     assert_eq!(panel.as_array().unwrap()[0]["hasBackground"], false);
     assert!(panel.as_array().unwrap()[0]["backgroundKind"].is_null());
+    assert_eq!(
+      panel.as_array().unwrap()[0]["backgroundScripts"],
+      serde_json::json!([])
+    );
+    assert!(panel.as_array().unwrap()[0]["backgroundPage"].is_null());
+    assert!(panel.as_array().unwrap()[0]["backgroundType"].is_null());
+    assert!(panel.as_array().unwrap()[0]["backgroundPersistent"].is_null());
     assert!(panel.as_array().unwrap()[0]["homepageUrl"].is_null());
     let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn parses_background_declarations() {
+    let mv3 = serde_json::json!({
+      "background": { "service_worker": "/sw.js", "type": "module" }
+    });
+    let info = parse_background(&mv3).unwrap();
+    assert_eq!(info.kind, "service_worker");
+    assert_eq!(info.scripts, vec!["sw.js".to_string()]);
+    assert_eq!(info.page, None);
+    assert_eq!(info.background_type.as_deref(), Some("module"));
+    assert_eq!(info.persistent, None);
+    assert_eq!(parse_background_kind(&mv3), Some("service_worker"));
+
+    let mv2_scripts = serde_json::json!({
+      "background": {
+        "scripts": ["a.js", "lib/b.js", "../evil.js", "https://example.com/x.js"],
+        "persistent": false
+      }
+    });
+    let info = parse_background(&mv2_scripts).unwrap();
+    assert_eq!(info.kind, "scripts");
+    // Traversal / absolute URLs never reach the native broker as entries.
+    assert_eq!(info.scripts, vec!["a.js".to_string(), "lib/b.js".to_string()]);
+    assert_eq!(info.persistent, Some(false));
+
+    let mv2_page = serde_json::json!({
+      "background": { "page": "background.html", "persistent": true }
+    });
+    let info = parse_background(&mv2_page).unwrap();
+    assert_eq!(info.kind, "page");
+    assert!(info.scripts.is_empty());
+    assert_eq!(info.page.as_deref(), Some("background.html"));
+    assert_eq!(info.persistent, Some(true));
+
+    // No / empty / malformed background declarations.
+    assert_eq!(parse_background(&serde_json::json!({})), None);
+    assert_eq!(parse_background(&serde_json::json!({ "background": {} })), None);
+    assert_eq!(
+      parse_background(&serde_json::json!({ "background": "bg.js" })),
+      None
+    );
+    // Unknown type values are dropped, kind still reported.
+    let odd = serde_json::json!({
+      "background": { "service_worker": "bg.js", "type": "weird" }
+    });
+    assert_eq!(parse_background(&odd).unwrap().background_type, None);
+
+    // Warning normalization: legacy code rewritten, dropped when the
+    // extension has no background, other warnings preserved.
+    let legacy = vec![
+      LEGACY_BACKGROUND_WARNING.to_string(),
+      "missing_file:x.js".to_string(),
+    ];
+    assert_eq!(
+      normalize_warnings(&legacy, true),
+      vec!["missing_file:x.js".to_string(), BACKGROUND_WARNING.to_string()]
+    );
+    assert_eq!(
+      normalize_warnings(&legacy, false),
+      vec!["missing_file:x.js".to_string()]
+    );
   }
 
   #[test]
