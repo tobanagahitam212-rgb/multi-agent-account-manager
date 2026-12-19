@@ -790,6 +790,9 @@ pub(super) fn is_negative_approval_decision(raw: &str) -> bool {
     || clean.contains("取消")
     || clean.contains("不允许")
     || clean.contains("不批准")
+    || low.contains("tolak")
+    || low.contains("batal")
+    || low.contains("jangan izinkan")
 }
 
 fn pick_protocol_auto_approve_decision(
@@ -833,6 +836,10 @@ fn pick_protocol_auto_approve_decision(
       || raw.contains("不批准")
       || raw.contains("禁止")
       || raw.contains("取消")
+      || low.contains("tolak")
+      || low.contains("batal")
+      || low.contains("jangan izinkan")
+      || low.contains("tidak sekarang")
   };
   if let Some(opt) = approval.options.iter().find(|o| {
     if o.destructive || is_negative_text(&o.label) || is_negative_text(&o.decision) {
@@ -845,6 +852,10 @@ fn pick_protocol_auto_approve_decision(
       || lbl.contains("always")
       || lbl.contains("forever")
       || lbl.contains("permanent")
+      || lbl.contains("selalu izinkan")
+      || lbl.contains("selalu setujui")
+      || lbl.contains("izinkan selalu")
+      || lbl.contains("jangan tanya lagi")
   }) {
     return Some(opt.decision.clone());
   }
@@ -886,6 +897,9 @@ fn pick_protocol_auto_approve_decision(
       || lbl_low == "yes"
       || lbl_low == "ok"
       || lbl_low == "continue"
+      || lbl_low.starts_with("izinkan")
+      || lbl_low.starts_with("setujui")
+      || matches!(lbl_low.as_str(), "terima" | "lanjutkan" | "konfirmasi")
   }) {
     return Some(opt.decision.clone());
   }

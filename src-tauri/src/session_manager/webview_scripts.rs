@@ -308,22 +308,22 @@ pub(super) const BACKGROUND_RAF_INIT_JS: &str = r#"(() => {
 
 pub(super) const WEBVIEW_AUTO_APPROVE_WATCHER_JS: &str = r#"      if (!window.__maamAutoApproveWatcher) {
         window.__maamAutoApproveWatcher = true;
-        const DANGER_RE = /注销(?:账号|账户)|退出登录|退出账户|确认退出|删除账号|删除账户|停用账号|永久封禁|确认支付|确认付款|立即购买|确认订阅|充值|转账|更改邮箱|delete\s+(?:my\s+)?account|logout|log\s+out|sign\s+out|payment\s+checkout|purchase\s+now|transfer\s+money|deactivate\s+account|reset\s+account/i;
+        const DANGER_RE = /hapus akun|keluar dari akun|konfirmasi pembayaran|transfer uang|注销(?:账号|账户)|退出登录|退出账户|确认退出|删除账号|删除账户|停用账号|永久封禁|确认支付|确认付款|立即购买|确认订阅|充值|转账|更改邮箱|delete\s+(?:my\s+)?account|logout|log\s+out|sign\s+out|payment\s+checkout|purchase\s+now|transfer\s+money|deactivate\s+account|reset\s+account/i;
         window.__maamIsDangerText = (s) => DANGER_RE.test(String(s || ''));
-        const PROMPT_RE = /授权|审批|权限|批准|请求允许|请求执行|需要你的允许|需要您的允许|需要确认|是否(?:允许|批准|授权|同意)|要允许|你的助手想要|助手想要|仅允许当前|永久允许|始终允许|总是允许|想(?:要|使用|访问|运行|执行|打开|上传|下载|读取|写入|查看|获取|调用|连接|发送)|允许.{0,28}(?:此操作|此次|使用|运行|执行|访问|操作|工具|命令|浏览|上传|下载|读取|写入|修改|打开|连接|发送|调用|查看|获取)|approve|approval|authorize|permission|wants to|would like to|asks? to|needs approval|allow\s+.{0,32}\bto\b|allow\s+.{0,24}(?:this|use|run|execute|access|tool|command|browser|upload|download|read|write|open|connect|send)/i;
+        const PROMPT_RE = /izinkan|setujui|persetujuan|meminta izin|memerlukan persetujuan|ingin (?:menggunakan|menjalankan|mengakses|membuka|mengunggah|mengunduh)|授权|审批|权限|批准|请求允许|请求执行|需要你的允许|需要您的允许|需要确认|是否(?:允许|批准|授权|同意)|要允许|你的助手想要|助手想要|仅允许当前|永久允许|始终允许|总是允许|想(?:要|使用|访问|运行|执行|打开|上传|下载|读取|写入|查看|获取|调用|连接|发送)|允许.{0,28}(?:此操作|此次|使用|运行|执行|访问|操作|工具|命令|浏览|上传|下载|读取|写入|修改|打开|连接|发送|调用|查看|获取)|approve|approval|authorize|permission|wants to|would like to|asks? to|needs approval|allow\s+.{0,32}\bto\b|allow\s+.{0,24}(?:this|use|run|execute|access|tool|command|browser|upload|download|read|write|open|connect|send)/i;
         const AUTH_PAGE_HOST_RE = /(?:^|\.)(?:auth\.meta\.com|facebook\.com|instagram\.com|accounts\.google\.com|appleid\.apple\.com|idmsa\.apple\.com|login\.microsoftonline\.com)$/i;
         const AUTH_PAGE_PATH_RE = /\/(?:login|signin|sign-in|oauth|checkpoint|two_factor|two-factor|2fa|authenticator|verify|sso)\b/i;
-        const EMPTY_PANEL_RE = /暂无(?:批准|审批)记录|没有(?:待处理|新的)?(?:批准|审批)|no\s+approvals?|approval\s+history/i;
-        const SHORT_AMBIGUOUS_BTN_RE = /^(?:批准|信任|同意|确认|approve|trust|accept|confirm)$/i;
-        const ALWAYS_APPROVE_BTN_RE = /^(?:永久(?:允许|批准|同意|授权|信任)|始终(?:允许|批准|同意|授权)|总是(?:允许|批准|同意|授权)|一律(?:允许|批准|同意)|一直(?:允许|批准)|以后(?:都|均)(?:允许|批准)|全部(?:允许|批准|同意)|不再询问|记住此选择|always\s+(?:allow|approve|accept|permit|grant)|(?:allow|approve|accept|permit|grant)\s+(?:always|forever|permanently|all)|permanently\s+(?:allow|approve)|trust\s+always|remember\s+this(?:\s+choice)?)$/i;
-        const SESSION_APPROVE_BTN_RE = /^(?:本(?:轮|次会话|次任务|对话)允许|此对话允许|会话内允许|allow\s+(?:for\s+)?(?:this\s+)?(?:session|chat|conversation)|allow\s+in\s+this\s+(?:chat|session|conversation))$/i;
-        const SINGLE_APPROVE_BTN_RE = /^(?:仅?(?:允许|批准)(?:当前|本次|这一次|这次|此次|一次)|(?:允许|批准)(?:当前|本次|一次)?|本次(?:允许|批准)|同意(?:并继续)?|确认(?:授权|允许|继续)|继续执行|allow(?:\s+(?:once|this\s+time|current|this\s+\w+|access|upload|download|run|execute|use))?|approve(?:\s+(?:once|this\s+\w+))?|authorize|grant)$/i;
-        const APPROVE_BTN_RE = /^(?:(?:仅?允许|仅?本次允许|永久允许|始终允许|总是允许|一律允许|一直允许|以后都允许|以后均允许|全部允许|本轮允许|本次会话允许|允许当前|允许一次|仅允许当前|永久批准|始终批准|总是批准|以后都批准|永久信任|始终信任|批准|信任)[^，。！？]{0,24}|同意(?:并继续)?|确认(?:授权|允许|继续)|继续执行|不再询问|记住此选择|(?:(?:always|permanently)\s+)?(?:allow|approve|authorize|grant|permit|accept|trust|remember)(?:\s+[\w\s'.:()/,-]{1,42})?)$/i;
-        const REJECT_BTN_RE = /^(?:(?:拒绝|不允许|不批准|永不允许|永久拒绝|始终拒绝)[^，。！？]{0,12}|取消|暂不|以后再说|(?:deny|decline|reject|don't allow|do not allow|refuse)(?:\s+[\w\s'-]{1,20})?|cancel|block|never|not now)$/i;
+        const EMPTY_PANEL_RE = /tidak ada (?:persetujuan|permintaan)|riwayat persetujuan|暂无(?:批准|审批)记录|没有(?:待处理|新的)?(?:批准|审批)|no\s+approvals?|approval\s+history/i;
+        const SHORT_AMBIGUOUS_BTN_RE = /^(?:批准|信任|同意|确认|approve|trust|accept|confirm|setujui|izinkan|terima|konfirmasi|lanjutkan)$/i;
+        const ALWAYS_APPROVE_BTN_RE = /^(?:selalu (?:izinkan|setujui)|izinkan selalu|setujui selalu|jangan tanya lagi|ingat pilihan ini|永久(?:允许|批准|同意|授权|信任)|始终(?:允许|批准|同意|授权)|总是(?:允许|批准|同意|授权)|一律(?:允许|批准|同意)|一直(?:允许|批准)|以后(?:都|均)(?:允许|批准)|全部(?:允许|批准|同意)|不再询问|记住此选择|always\s+(?:allow|approve|accept|permit|grant)|(?:allow|approve|accept|permit|grant)\s+(?:always|forever|permanently|all)|permanently\s+(?:allow|approve)|trust\s+always|remember\s+this(?:\s+choice)?)$/i;
+        const SESSION_APPROVE_BTN_RE = /^(?:izinkan (?:untuk )?(?:sesi|percakapan) ini|setujui (?:untuk )?(?:sesi|percakapan) ini|本(?:轮|次会话|次任务|对话)允许|此对话允许|会话内允许|allow\s+(?:for\s+)?(?:this\s+)?(?:session|chat|conversation)|allow\s+in\s+this\s+(?:chat|session|conversation))$/i;
+        const SINGLE_APPROVE_BTN_RE = /^(?:izinkan(?: sekali| kali ini| saat ini)?|setujui(?: sekali| kali ini)?|terima|lanjutkan|仅?(?:允许|批准)(?:当前|本次|这一次|这次|此次|一次)|(?:允许|批准)(?:当前|本次|一次)?|本次(?:允许|批准)|同意(?:并继续)?|确认(?:授权|允许|继续)|继续执行|allow(?:\s+(?:once|this\s+time|current|this\s+\w+|access|upload|download|run|execute|use))?|approve(?:\s+(?:once|this\s+\w+))?|authorize|grant)$/i;
+        const APPROVE_BTN_RE = /^(?:(?:selalu )?(?:izinkan|setujui)(?:\s+[\w\s'.:()/,-]{1,42})?|terima|lanjutkan|(?:仅?允许|仅?本次允许|永久允许|始终允许|总是允许|一律允许|一直允许|以后都允许|以后均允许|全部允许|本轮允许|本次会话允许|允许当前|允许一次|仅允许当前|永久批准|始终批准|总是批准|以后都批准|永久信任|始终信任|批准|信任)[^，。！？]{0,24}|同意(?:并继续)?|确认(?:授权|允许|继续)|继续执行|不再询问|记住此选择|(?:(?:always|permanently)\s+)?(?:allow|approve|authorize|grant|permit|accept|trust|remember)(?:\s+[\w\s'.:()/,-]{1,42})?)$/i;
+        const REJECT_BTN_RE = /^(?:tolak|batal|batalkan|jangan izinkan|tidak sekarang|nanti saja|(?:拒绝|不允许|不批准|永不允许|永久拒绝|始终拒绝)[^，。！？]{0,12}|取消|暂不|以后再说|(?:deny|decline|reject|don't allow|do not allow|refuse)(?:\s+[\w\s'-]{1,20})?|cancel|block|never|not now)$/i;
         const MODAL_BOX_SEL = '[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog, [class*="permission" i], [class*="approval" i], [class*="approve" i], [class*="authorize" i], [class*="consent" i], [data-testid*="approv" i], [data-testid*="permiss" i]';
         const clickedAt = new WeakMap();
         const getBtnQuickLabel = (b) => ((b.textContent || b.getAttribute('aria-label') || b.getAttribute('title') || '') + '').replace(/\s+/g, ' ').trim();
-        const getBtnLabel = (b) => ((b.innerText || b.textContent || b.getAttribute('aria-label') || '') + '').replace(/\s+/g, ' ').trim();
+        const getBtnLabel = (b) => { const t = ((b.innerText || b.textContent || '') + '').replace(/\s+/g, ' ').trim(); const a = ((b.getAttribute('aria-label') || b.getAttribute('title') || b.value || '') + '').replace(/\s+/g, ' ').trim(); return t.length >= 2 ? t : (a || t); };
         const isElVisible = (el) => {
           if (!el || !el.isConnected) return false;
           const r = el.getBoundingClientRect();
@@ -355,7 +355,8 @@ pub(super) const WEBVIEW_AUTO_APPROVE_WATCHER_JS: &str = r#"      if (!window.__
           const out = [];
           if (!root || depth > 4) return out;
           if (root.querySelectorAll) {
-            root.querySelectorAll('button, [role="button"]').forEach((el) => out.push(el));
+            root.querySelectorAll('button, [role="button"], input[type="button"], input[type="submit"]').forEach((el) => out.push(el));
+            if (depth === 0) { root.querySelectorAll('iframe').forEach((f) => { try { if (f.contentDocument) collectButtons(f.contentDocument, depth + 1).forEach((b) => out.push(b)); } catch (_) {} }); }
             if (depth < 4 && typeof document.createTreeWalker === 'function') {
               try {
                 const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
@@ -398,9 +399,7 @@ pub(super) const WEBVIEW_AUTO_APPROVE_WATCHER_JS: &str = r#"      if (!window.__
             const visibleDialogs = Array.from(
               document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog[open]')
             ).filter((el) => isElVisible(el));
-            const allBtns = visibleDialogs.length > 0
-              ? visibleDialogs.flatMap((d) => collectButtons(d))
-              : collectButtons(document);
+            const allBtns = collectButtons(document);
             for (const b of allBtns) {
               if (b.disabled || b.getAttribute('aria-disabled') === 'true') continue;
               const quickLbl = getBtnQuickLabel(b);
@@ -431,7 +430,7 @@ pub(super) const WEBVIEW_AUTO_APPROVE_WATCHER_JS: &str = r#"      if (!window.__
                     const allShortAmbiguous = approveBtns.length > 0 && approveBtns.every((x) => SHORT_AMBIGUOUS_BTN_RE.test(getBtnLabel(x)));
                     const promptMatched = PROMPT_RE.test(txt);
                     const contextOk = allShortAmbiguous
-                      ? (isModal && (hasReject || promptMatched))
+                      ? (hasReject || (isModal && promptMatched))
                       : (hasReject || (isModal && promptMatched));
                     if (approveBtns.length > 0 && contextOk) {
                       const cand = { box: cur, approveBtns, text: txt };
@@ -484,7 +483,7 @@ pub(super) const WEBVIEW_AUTO_APPROVE_WATCHER_JS: &str = r#"      if (!window.__
           let clickedAny = false;
           for (const target of targets) {
             const last = clickedAt.get(target.button) || 0;
-            if (now - last < 10000) continue;
+            if (now - last < 2500) continue;
             clickedAt.set(target.button, now);
             lastAutoApproveClickMs = now;
             dispatchApproveClick(target.button);

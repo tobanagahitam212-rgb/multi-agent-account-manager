@@ -1374,6 +1374,7 @@ impl SessionManager {
               &user_section,
               &uploads_only,
               &cu_settings,
+              self.auto_approve.load(std::sync::atomic::Ordering::SeqCst),
               &mcp_servers,
               include_desktop_tools,
               move |step, max_steps, action, partial| {

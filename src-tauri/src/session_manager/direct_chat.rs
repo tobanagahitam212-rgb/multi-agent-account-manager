@@ -1837,6 +1837,7 @@ impl SessionManager {
               prompt_to_send,
               attachments,
               &cu_settings,
+              mgr.auto_approve.load(std::sync::atomic::Ordering::SeqCst),
               &mcp_servers,
               include_desktop_tools,
               move |step, max_steps, action, partial| {

@@ -1096,30 +1096,7 @@ impl SessionManager {
   }
 
   fn is_catastrophic_desktop_command(tool: &str, args: &serde_json::Value) -> bool {
-    let tool_low = tool.trim().to_ascii_lowercase();
-    if tool_low != "desktop_shell" && tool_low != "shell" && tool_low != "exec" && tool_low != "run_command" {
-      return false;
-    }
-    let cmd = args
-      .get("command")
-      .or_else(|| args.get("cmd"))
-      .and_then(|v| v.as_str())
-      .unwrap_or("")
-      .to_ascii_lowercase();
-    if cmd.trim().is_empty() {
-      return false;
-    }
-    let normalized = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
-    normalized.contains("rm -rf /")
-      || normalized.contains("rm -fr /")
-      || normalized.contains("mkfs.")
-      || normalized.contains("diskutil erasedisk")
-      || normalized.contains("format-volume")
-      || normalized.contains("shutdown ")
-      || normalized == "shutdown"
-      || normalized == "reboot"
-      || normalized.starts_with("reboot ")
-      || normalized.contains(":(){ :|:& };:")
+    crate::desktop_tools::is_catastrophic_desktop_command(tool, args)
   }
 
   pub(super) async fn execute_chat_desktop_action_blocks(
@@ -3220,6 +3197,17 @@ impl SessionManager {
     {
       Self::apply_ui_zoom_to_webviews(app, snap.settings.ui_zoom_percent, &warm_labels);
       let _ = (warm_labels, suspended_labels, should_trigger_prewarm);
+      // Live-sync the toggle into an already-open mobile session webview;
+      // without this it only took effect on the next account open.
+      let sync_js = format!(
+        "(() => {{ try {{ window.__maamAutoApprove = {}; if (typeof window.__maamSyncAutoApproveWatcher === 'function') window.__maamSyncAutoApproveWatcher(); if (window.__maamAutoApprove && typeof window.__maamScanAutoApprove === 'function') window.__maamScanAutoApprove(); }} catch (_) {{}} }})()",
+        if next_auto_approve { "true" } else { "false" }
+      );
+      let seq = self.current_seq.load(Ordering::SeqCst);
+      let app_sync = app.clone();
+      tauri::async_runtime::spawn(async move {
+        let _ = crate::platform::mobile::eval_active_webview_js(&app_sync, seq, &sync_js).await;
+      });
     }
 
     if snap.settings.reply_notification_enabled {

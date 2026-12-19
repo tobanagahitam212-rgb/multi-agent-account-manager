@@ -895,6 +895,10 @@ impl SessionManager {
     self.inner.lock().await.store.settings.computer_use.clone()
   }
 
+  pub fn auto_approve_enabled(&self) -> bool {
+    self.auto_approve.load(std::sync::atomic::Ordering::SeqCst)
+  }
+
   #[cfg(desktop)]
   pub fn get_local_mcp_status(&self) -> crate::storage::LocalMcpStatus {
     self.local_mcp.status()

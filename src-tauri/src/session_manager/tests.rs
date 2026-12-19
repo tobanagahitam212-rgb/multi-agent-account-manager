@@ -2452,6 +2452,10 @@
     assert!(WEBVIEW_AUTO_APPROVE_WATCHER_JS.contains("EMPTY_PANEL_RE"));
     assert!(!WEBVIEW_AUTO_APPROVE_WATCHER_JS.contains("querySelectorAll('*')"));
     assert!(!WEBVIEW_AUTO_APPROVE_WATCHER_JS.contains("'style'"));
+    // Indonesian approval labels must be recognised by the watcher.
+    assert!(WEBVIEW_AUTO_APPROVE_WATCHER_JS.contains("setujui"));
+    assert!(WEBVIEW_AUTO_APPROVE_WATCHER_JS.contains("izinkan"));
+    assert!(WEBVIEW_AUTO_APPROVE_WATCHER_JS.contains("tolak"));
   }
 
   #[test]
@@ -2488,6 +2492,40 @@
     assert_eq!(
       pick_protocol_auto_approve_decision(&ProviderId::hark(), &req_neg).as_deref(),
       Some("允许")
+    );
+    // Indonesian labels: always-allow wins, negative Indonesian is excluded.
+    let req_id = DirectApprovalRequest {
+      provider: "muse".to_string(),
+      approval_id: "ap-id".to_string(),
+      conversation_id: None,
+      dispatch_id: None,
+      display_hint: None,
+      message_revision: None,
+      allow_always_scope: None,
+      input_mode: None,
+      input_placeholder: None,
+      summary: "Izinkan Muse menjalankan perintah?".to_string(),
+      options: vec![
+        DirectApprovalOption {
+          label: "Jangan izinkan".to_string(),
+          decision: "deny".to_string(),
+          destructive: true,
+        },
+        DirectApprovalOption {
+          label: "Izinkan sekali".to_string(),
+          decision: "allow_once".to_string(),
+          destructive: false,
+        },
+        DirectApprovalOption {
+          label: "Selalu izinkan".to_string(),
+          decision: "allow_always".to_string(),
+          destructive: false,
+        },
+      ],
+    };
+    assert_eq!(
+      pick_protocol_auto_approve_decision(&ProviderId::muse(), &req_id).as_deref(),
+      Some("allow_always")
     );
   }
 
