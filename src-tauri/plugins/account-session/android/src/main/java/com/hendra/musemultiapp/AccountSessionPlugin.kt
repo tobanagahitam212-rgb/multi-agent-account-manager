@@ -1,5 +1,7 @@
 package com.hendra.musemultiapp
 
+import com.hendra.musemultiapp.session.BuildConfig
+
 import android.app.Activity
 import android.content.ClipData
 import android.content.ClipDescription
@@ -491,6 +493,22 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                         extensionPanelJson = args.extensionPanelJson,
                         extensionsRoot = args.extensionsRoot,
                     )
+
+                    // GeckoView spike build only: route the account browser
+                    // to GeckoAccountActivity. Reflection keeps the light
+                    // build free of any GeckoView compile/runtime reference.
+                    if (BuildConfig.GECKO_ENABLED) {
+                        val geckoClass = Class.forName("com.hendra.musemultiapp.GeckoAccountActivity")
+                        val intent = Intent(activity, geckoClass).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                            putExtra("gecko_uuid", args.uuid)
+                            putExtra("gecko_entry_url", args.entryUrl)
+                            putExtra("gecko_alias", args.alias)
+                        }
+                        activity.startActivity(intent)
+                        invoke.resolve(JSObject())
+                        return@runOnUiThread
+                    }
 
                     val existing = AccountSessionCoordinator.beginSession(spec)
                     if (!AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) {
