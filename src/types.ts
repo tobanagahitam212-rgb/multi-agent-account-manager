@@ -61,6 +61,27 @@ export interface BrowserBridgeStatus {
   extensionDir: string | null;
 }
 
+export interface BrowserExtensionContentScript {
+  matches: string[];
+  js: string[];
+  css: string[];
+  runAt: string;
+  allFrames: boolean;
+}
+
+export interface BrowserExtensionMeta {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  enabled: boolean;
+  manifestVersion: number;
+  contentScripts: BrowserExtensionContentScript[];
+  iconDataUrl: string | null;
+  warnings: string[];
+  installedAtMs: number;
+}
+
 export interface BrowserBridgeUpdateResponse {
   snapshot: ManagerSnapshot;
   status: BrowserBridgeStatus;

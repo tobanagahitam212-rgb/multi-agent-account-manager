@@ -78,6 +78,7 @@ import type {
   AppearanceDensity,
   BrowserBridgeStatus,
   BrowserBridgeUpdateResponse,
+  BrowserExtensionMeta,
   CachedMediaPayload,
   CommunityQrInfo,
   ComputerUseApprovalMode,
@@ -542,6 +543,14 @@ type ModalMode =
     }
   | { kind: "delete-group"; group: GroupChatRecord }
   | { kind: "notes-mobile"; query: string }
+  | {
+      kind: "browser-extensions";
+      items: BrowserExtensionMeta[] | null;
+      urlDraft: string;
+      busy?: boolean;
+      error?: string;
+      notice?: string;
+    }
   | {
       kind: "note-editor";
       noteId: string | null;
@@ -1959,6 +1968,7 @@ const ICON_TEMPLATE = `<svg width="13" height="13" viewBox="0 0 24 24" fill="non
 const ICON_HISTORY = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>`;
 const ICON_BRAIN = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/><path d="M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4"/><path d="M17.599 6.5a3 3 0 0 0 .399-1.375"/><path d="M6.003 5.125A3 3 0 0 0 6.401 6.5"/><path d="M3.477 10.896a4 4 0 0 1 .585-.396"/><path d="M19.938 10.5a4 4 0 0 1 .585.396"/><path d="M6 18a4 4 0 0 1-1.967-.516"/><path d="M19.967 17.484A4 4 0 0 1 18 18"/></svg>`;
 const ICON_AUTO_APPROVE = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-3.6 8-10V5l-8-3-8 3v7c0 6.4 8 10 8 10z"/><polyline points="9 11.5 11 13.5 15 9.5"/></svg>`;
+const ICON_PUZZLE = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3v3.5a2.5 2.5 0 1 0 2.5 2.5H20v5h-3.5a2.5 2.5 0 1 0-2.5 2.5V20h-5v-3.5a2.5 2.5 0 1 0-2.5-2.5H3v-5h3.5A2.5 2.5 0 1 0 9 6.5V3z"/></svg>`;
 const ICON_AUTO_DETECT = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.5" y2="16.5"/><path d="M11 8v3l2 2"/></svg>`;
 const ICON_NOTEBOOK_SM = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><line x1="8" y1="7" x2="15" y2="7"/></svg>`;
 
@@ -7967,6 +7977,54 @@ function formatGroupPickerHint(
   return t("支持网页账号与 API / CLI 混合协同（已选 {0}/30）。", selectedCount);
 }
 
+// ---- Browser extensions (Chrome subset) ----
+function browserExtensionWarningText(code: string): string {
+  if (code === "background_unsupported") {
+    return t("该扩展包含 background service worker/页面，WebView 不支持，该部分不会运行");
+  }
+  if (code === "no_content_scripts") {
+    return t("该扩展没有 content script，在应用内浏览器中不会产生效果");
+  }
+  if (code.startsWith("script_too_large:")) {
+    return t("文件过大已跳过：{0}", code.slice("script_too_large:".length));
+  }
+  if (code.startsWith("missing_file:")) {
+    return t("manifest 引用的文件不存在：{0}", code.slice("missing_file:".length));
+  }
+  return code;
+}
+
+async function refreshBrowserExtensions(): Promise<void> {
+  try {
+    const items = await invoke<BrowserExtensionMeta[]>("list_browser_extensions");
+    if (modal.kind === "browser-extensions") {
+      modal.items = items;
+      render();
+    }
+  } catch (err) {
+    if (modal.kind === "browser-extensions") {
+      modal.error = tBackend(String(err));
+      render();
+    }
+  }
+}
+
+async function openBrowserExtensionsModal(): Promise<void> {
+  if (modal.kind !== "none") return;
+  await setModal({ kind: "browser-extensions", items: null, urlDraft: "" });
+  await refreshBrowserExtensions();
+}
+
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
 function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
   const platform = state.platform;
   if (modal.kind === "none") {
@@ -11220,6 +11278,83 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       </div>
     `;
   }
+  if (modal.kind === "browser-extensions") {
+    const ext = modal;
+    const busy = Boolean(ext.busy);
+    const items = ext.items;
+    return `
+      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
+        <div class="modal-card group-knowledge-modal-card">
+          <div class="ext-form-head">
+            <div class="modal-title">${tHtml("浏览器扩展")}</div>
+          </div>
+          <div class="modal-hint">${tHtml("仅支持 content script（JS/CSS 注入页面）与 chrome.storage.local、chrome.runtime.getURL/sendMessage 等基础 API。WebView 不支持 background service worker、扩展弹窗、devtools 与完整 Chrome API。更改将在页面重新加载后生效。")}</div>
+          ${
+            ext.error
+              ? `<div class="modal-hint error-hint">${escapeHtml(ext.error)}</div>`
+              : ""
+          }
+          ${
+            ext.notice
+              ? `<div class="modal-hint">${escapeHtml(ext.notice)}</div>`
+              : ""
+          }
+          <div class="tpl-list browser-ext-list">
+            ${
+              items === null
+                ? `<div class="modal-hint">${tHtml("正在加载…")}</div>`
+                : items.length === 0
+                  ? `<div class="modal-hint">${tHtml("尚未安装任何扩展")}</div>`
+                  : items
+                      .map(
+                        (item) => `
+                  <div class="tpl-item browser-ext-item">
+                    ${
+                      item.iconDataUrl
+                        ? `<img class="browser-ext-icon" src="${escapeHtml(item.iconDataUrl)}" alt="" />`
+                        : `<span class="browser-ext-icon browser-ext-icon-fallback">${ICON_PUZZLE}</span>`
+                    }
+                    <div class="tpl-item-main">
+                      <div class="tpl-item-head">
+                        <span class="tpl-title">${escapeHtml(item.name)}</span>
+                        <span class="wx-chat-time">${escapeHtml(t("版本 {0}", item.version))}</span>
+                      </div>
+                      ${
+                        item.description
+                          ? `<div class="tpl-preview">${escapeHtml(item.description)}</div>`
+                          : ""
+                      }
+                      <div class="tpl-preview">${escapeHtml(t("{0} 个内容脚本", item.contentScripts.length))}</div>
+                      ${(item.warnings ?? [])
+                        .map(
+                          (code) =>
+                            `<div class="tpl-preview browser-ext-warning">${escapeHtml(browserExtensionWarningText(code))}</div>`
+                        )
+                        .join("")}
+                    </div>
+                    <input type="checkbox" class="setting-checkbox" data-browser-ext-toggle="${escapeHtml(item.id)}" ${item.enabled ? "checked" : ""} ${busy ? "disabled" : ""} aria-label="${tHtml("启用扩展")}" />
+                    <button class="mini-btn" type="button" data-browser-ext-delete="${escapeHtml(item.id)}" ${busy ? "disabled" : ""}>${tHtml("删除")}</button>
+                  </div>
+                `
+                      )
+                      .join("")
+            }
+          </div>
+          <div class="browser-ext-install">
+            <label class="btn ${busy ? "disabled" : ""}" for="browser-ext-file-input">${tHtml("从 .zip 文件安装")}</label>
+            <input id="browser-ext-file-input" type="file" accept=".zip,application/zip" hidden ${busy ? "disabled" : ""} />
+            <div class="browser-ext-url-row">
+              <input id="browser-ext-url-input" class="modal-input" placeholder="${tHtml("输入 https://…/extension.zip")}" value="${escapeHtml(ext.urlDraft)}" ${busy ? "disabled" : ""} />
+              <button id="browser-ext-url-btn" class="btn primary" type="button" ${busy ? "disabled" : ""}>${busy ? tHtml("正在处理…") : tHtml("从 URL 安装")}</button>
+            </div>
+          </div>
+          <div class="modal-footer">
+            <button id="modal-cancel-btn" class="btn" type="button">${tHtml("关闭")}</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
   if (modal.kind === "notes-mobile") {
     const nm = modal;
     const notes = state.notes ?? [];
@@ -12906,6 +13041,14 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
             </span>
             <input id="me-auto-approve-checkbox" class="setting-checkbox" type="checkbox" ${state.settings.autoApprove ? "checked" : ""} aria-label="${tHtml("自动审批")}" />
           </div>
+          <button id="open-browser-extensions-btn" class="me-cell" type="button">
+            <span class="me-cell-icon">${ICON_PUZZLE}</span>
+            <span class="me-cell-main">
+              <span class="me-cell-label">${tHtml("浏览器扩展")}</span>
+              <span class="me-cell-sub">${tHtml("为应用内浏览器安装 Chrome 扩展 (.zip)")}</span>
+            </span>
+            <span class="me-cell-arrow">›</span>
+          </button>
         </div>
 
         <div class="me-section-title">${tHtml("偏好与系统")}</div>
@@ -26505,6 +26648,118 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelector("#open-notes-mobile-btn")?.addEventListener("click", () => {
     if (modal.kind !== "none") return;
     void setModal({ kind: "notes-mobile", query: "" });
+  });
+  document.querySelector("#open-browser-extensions-btn")?.addEventListener("click", () => {
+    void openBrowserExtensionsModal();
+  });
+  document.querySelector<HTMLInputElement>("#browser-ext-url-input")?.addEventListener("input", (ev) => {
+    if (modal.kind === "browser-extensions") {
+      modal.urlDraft = (ev.currentTarget as HTMLInputElement).value;
+    }
+  });
+  document.querySelector<HTMLInputElement>("#browser-ext-file-input")?.addEventListener("change", async (ev) => {
+    const input = ev.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = "";
+    if (!file || modal.kind !== "browser-extensions" || modal.busy) return;
+    if (file.size > 20 * 1024 * 1024) {
+      modal.error = t("文件过大（最大 20 MB）");
+      render();
+      return;
+    }
+    modal.busy = true;
+    modal.error = undefined;
+    modal.notice = undefined;
+    render();
+    try {
+      const base64Data = arrayBufferToBase64(await file.arrayBuffer());
+      const meta = await invoke<BrowserExtensionMeta>("install_browser_extension_zip", {
+        fileName: file.name,
+        base64Data,
+      });
+      if (modal.kind === "browser-extensions") {
+        modal.notice = t("安装成功：{0}", meta.name);
+      }
+      await refreshBrowserExtensions();
+    } catch (err) {
+      if (modal.kind === "browser-extensions") {
+        modal.error = tBackend(String(err));
+      }
+    } finally {
+      if (modal.kind === "browser-extensions") {
+        modal.busy = false;
+        render();
+      }
+    }
+  });
+  document.querySelector("#browser-ext-url-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "browser-extensions" || modal.busy) return;
+    const url = modal.urlDraft.trim();
+    if (!url.toLowerCase().startsWith("https://")) {
+      modal.error = t("请输入 https URL");
+      render();
+      return;
+    }
+    modal.busy = true;
+    modal.error = undefined;
+    modal.notice = undefined;
+    render();
+    try {
+      const meta = await invoke<BrowserExtensionMeta>("install_browser_extension_url", { url });
+      if (modal.kind === "browser-extensions") {
+        modal.notice = t("安装成功：{0}", meta.name);
+        modal.urlDraft = "";
+      }
+      await refreshBrowserExtensions();
+    } catch (err) {
+      if (modal.kind === "browser-extensions") {
+        modal.error = tBackend(String(err));
+      }
+    } finally {
+      if (modal.kind === "browser-extensions") {
+        modal.busy = false;
+        render();
+      }
+    }
+  });
+  document.querySelectorAll<HTMLInputElement>("[data-browser-ext-toggle]").forEach((input) => {
+    input.addEventListener("change", async () => {
+      const id = input.dataset.browserExtToggle;
+      if (!id || modal.kind !== "browser-extensions") return;
+      try {
+        await invoke("set_browser_extension_enabled", { id, enabled: input.checked });
+        await refreshBrowserExtensions();
+      } catch (err) {
+        if (modal.kind === "browser-extensions") {
+          modal.error = tBackend(String(err));
+          render();
+        }
+      }
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-browser-ext-delete]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.dataset.browserExtDelete;
+      if (!id || modal.kind !== "browser-extensions" || modal.busy) return;
+      const item = (modal.items ?? []).find((entry) => entry.id === id);
+      if (!window.confirm(t("确认删除扩展「{0}」？", item?.name ?? id))) return;
+      modal.busy = true;
+      modal.error = undefined;
+      render();
+      try {
+        await invoke("delete_browser_extension", { id });
+        await refreshBrowserExtensions();
+      } catch (err) {
+        if (modal.kind === "browser-extensions") {
+          modal.error = tBackend(String(err));
+        }
+      } finally {
+        if (modal.kind === "browser-extensions") {
+          modal.busy = false;
+          render();
+        }
+      }
+    });
   });
   document.querySelector("#notes-new-btn")?.addEventListener("click", () => {
     void setModal({

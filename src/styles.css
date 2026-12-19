@@ -15414,3 +15414,49 @@ body.wx-split-dragging {
   gap: 8px;
   font-size: 12px;
 }
+
+/* Browser extensions (Chrome subset) */
+.browser-ext-list {
+  max-height: 300px;
+  margin-top: 10px;
+}
+.browser-ext-item {
+  align-items: flex-start;
+}
+.browser-ext-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: 8px;
+  object-fit: contain;
+  flex: none;
+}
+.browser-ext-icon-fallback {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+}
+.browser-ext-warning {
+  color: #d97706;
+}
+.browser-ext-install {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+.browser-ext-install .btn {
+  text-align: center;
+  cursor: pointer;
+}
+.browser-ext-url-row {
+  display: flex;
+  gap: 8px;
+}
+.browser-ext-url-row .modal-input {
+  flex: 1;
+  min-width: 0;
+}
+.browser-ext-url-row .btn {
+  flex: none;
+}
