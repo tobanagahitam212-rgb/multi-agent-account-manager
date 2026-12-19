@@ -57,27 +57,63 @@ function interpolate(message: string, values: MessageValue[]): string {
   );
 }
 
-export function t(source: string, ...values: MessageValue[]): string {
+const CJK_RE = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/;
+const CJK_ALL_RE = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/g;
+
+// Last-resort guard: Mandarin UI was removed, so an untranslated backend or
+// remote string must never render raw Han characters in id/en mode. Known
+// strings are translated via the tables below; anything unknown keeps its
+// non-Han parts (codes, numbers, names) or falls back to a localized generic.
+export function stripHan(value: string, generic: string): string {
+  if (!CJK_RE.test(value) && !value.includes("Diehao")) return value;
+  const cleaned = value
+    .replaceAll("叠号", "Muse Multi App")
+    .replaceAll("Diehao", "Muse Multi App")
+    .replace(CJK_ALL_RE, "")
+    .replace(/[「」『』【】]/g, "")
+    .replace(/（/g, "(")
+    .replace(/）/g, ")")
+    .replace(/：/g, ": ")
+    .replace(/[，。、；！？]/g, " ")
+    .replace(/\(\s*\)/g, "")
+    .replace(/\s+/g, " ")
+    .replace(/^[\s·\-–—:：/|]+/, "")
+    .replace(/[\s·\-–—:：/|]+$/, "")
+    .trim();
+  return /[A-Za-z0-9]/.test(cleaned) ? cleaned : generic;
+}
+
+function genericLabel(): string {
+  return "Muse Multi App";
+}
+
+function genericError(): string {
+  return language === "id"
+    ? "Terjadi kesalahan, coba lagi"
+    : "Something went wrong, please try again";
+}
+
+function resolveMessage(source: string): string {
   const table = translations[language];
-  const message = Object.hasOwn(table, source)
-    ? table[source]
-    : language === "id" && Object.hasOwn(englishTable, source)
-      ? englishTable[source]
-      : source;
-  return interpolate(message, values);
+  if (Object.hasOwn(table, source)) return table[source];
+  if (language === "id" && Object.hasOwn(englishTable, source)) return englishTable[source];
+  if (!CJK_RE.test(source)) return source;
+  const backend = translateBackend(source.trim());
+  return backend ?? stripHan(source, genericLabel());
+}
+
+export function t(source: string, ...values: MessageValue[]): string {
+  return interpolate(resolveMessage(source), values);
 }
 
 export function tHtml(source: string, ...values: MessageValue[]): string {
   const table = translations[language];
-  const message = Object.hasOwn(table, source)
-    ? escapeHtml(table[source])
-    : language === "id" && Object.hasOwn(englishTable, source)
-      ? escapeHtml(englishTable[source])
-      : source;
+  const known =
+    Object.hasOwn(table, source) ||
+    (language === "id" && Object.hasOwn(englishTable, source));
+  const message = known ? escapeHtml(resolveMessage(source)) : resolveMessage(source);
   return interpolate(message, values);
 }
-
-const CJK_RE = /[\u4e00-\u9fff]/;
 
 const BACKEND_EXACT_EN: Readonly<Record<string, string>> = {
   "每日上限": "Daily limit",
@@ -408,23 +444,171 @@ const BACKEND_EXACT_EN: Readonly<Record<string, string>> = {
   "控制队列：空闲": "Control Queue: Idle",
   "控制队列：执行中 {0} ({1}) · 排队 {2}": "Control Queue: Running {0} ({1}) · Waiting {2}",
   "刷新队列": "Refresh Queue",
+  "思考中…": "Thinking…",
+  "思考中": "Thinking",
+  "等待授权…": "Waiting for approval…",
+  "收到远程指令，正在处理…": "Remote instruction received, working…",
+  "远程已拒绝，继续处理…": "Remote declined, continuing…",
+  "远程已授权，继续执行…": "Remote approved, continuing…",
+  "已发送至远程电脑执行…": "Sent to remote computer…",
+  "已拒绝，继续处理…": "Declined, continuing…",
+  "已授权，继续执行…": "Approved, continuing…",
+  "已拒绝，等待回复…": "Declined, waiting for reply…",
+  "已拦截空转": "Idle loop blocked",
+  "已手动停止": "Stopped manually",
+  "已手动停止生成": "Generation stopped manually",
+  "已手动停止接力": "Relay stopped manually",
+  "方案初稿": "Initial draft",
+  "交叉评审": "Cross review",
+  "综合定稿": "Final synthesis",
+  "指挥拆解": "Commander breakdown",
+  "已读取笔记，继续回复…": "Notes read, continuing reply…",
+  "请先完成前序评审阶段": "Finish the previous review stage first",
+  "仅账号管理页可以登录叠号账号": "Only Account Manager can sign in to a Muse Multi App account",
+  "仅账号管理页可以退出叠号账号": "Only Account Manager can sign out of a Muse Multi App account",
+  "请先登录叠号账号": "Please sign in to your Muse Multi App account first",
+  "浏览器扩展未响应（请确认已更新并重新加载「叠号浏览器伴侣」扩展）": "Browser extension did not respond (update and reload the Muse Multi App companion extension)",
+  "等待系统浏览器 Gemini 登录超时，请重新点击登录或手动粘贴 Cookie": "Gemini system-browser sign-in timed out. Try again or paste cookies manually.",
+  "系统通知权限未授予，请在系统设置中允许「叠号」发送通知": "Allow notifications for Muse Multi App in your system settings.",
+  "叠号 · 通知测试": "Muse Multi App · Test notification",
+};
+
+// Indonesian first for the backend strings users hit most; the rest fall
+// back to BACKEND_EXACT_EN (English, never raw Mandarin).
+const BACKEND_EXACT_ID: Readonly<Record<string, string>> = {
+  "每日上限": "Batas harian",
+  "每月上限": "Batas bulanan",
+  "周限额": "Batas mingguan",
+  "5小时限额": "Batas 5 jam",
+  "5小时": "5 jam",
+  "每日": "Harian",
+  "月上限": "Bulanan",
+  "额外": "Ekstra",
+  "额外的使用额度": "Kuota penggunaan ekstra",
+  "额外额度": "Kuota ekstra",
+  "基础额度": "Kuota dasar",
+  "免费额度": "Kuota gratis",
+  "订阅版": "Berlangganan",
+  "赠送版": "Komplimenter",
+  "免费版": "Gratis",
+  "无限额度": "Tanpa batas",
+  "额度充足": "Kuota cukup",
+  "额度偏低": "Kuota rendah",
+  "额度已用尽": "Kuota habis",
+  "已用尽": "Habis",
+  "已满": "Penuh",
+  "用尽": "Habis",
+  "已限额": "Kena batas",
+  "从不过期": "Tidak pernah kedaluwarsa",
+  "正在同步额度…": "Menyinkronkan kuota…",
+  "协议已连接": "Terhubung",
+  "Dot 已连接": "Dot terhubung",
+  "ChatGPT 订阅": "Paket ChatGPT",
+  "Hark 额度": "Kuota Hark",
+  "Hark 用量": "Pemakaian Hark",
+  "小豆额度": "Kuota Xiaodou",
+  "即将重置": "Segera reset",
+  "正常": "Normal",
+  "可用": "Tersedia",
+  "套餐": "Paket",
+  "今日": "Hari ini",
+  "周": "Mingguan",
+  "云端连接测试通过": "Koneksi cloud terverifikasi",
+  "WebDAV 连接测试通过": "Koneksi WebDAV terverifikasi",
+  "已手动加密上传至云端": "Terunggah terenkripsi ke cloud",
+  "已从云端拉取并合并": "Ditarik dan digabung dari cloud",
+  "自动静默同步完成": "Sinkronisasi otomatis selesai",
+  "登录态变更已自动同步至云端": "Perubahan sesi tersinkron ke cloud",
+  "自动同步已关闭": "Sinkronisasi otomatis mati",
+  "云端尚无备份，变更后将自动创建": "Belum ada backup cloud; dibuat otomatis setelah ada perubahan",
+  "登录失败": "Gagal masuk",
+  "注册失败": "Gagal daftar",
+  "用户名已存在": "Nama pengguna sudah ada",
+  "用户名或密码错误": "Nama pengguna atau kata sandi salah",
+  "缺少访问令牌": "Token akses tidak ada",
+  "服务繁忙": "Server sibuk",
+  "服务内部繁忙": "Server sibuk",
+  "查询失败": "Gagal mengambil data",
+  "Cue 会话有效": "Sesi Cue aktif",
+  "Cue 用户登录态无效": "Sesi Cue tidak valid",
+  "Cue 未返回有效回复": "Cue tidak mengembalikan balasan valid",
+  "ChatGPT Dot 鉴权已过期，请重新登录": "Autentikasi ChatGPT Dot kedaluwarsa, silakan masuk lagi",
+  "ChatGPT 当前未登录，请重新授权登录": "ChatGPT belum masuk, silakan otorisasi lagi",
+  "Hark 会话无效": "Sesi Hark tidak valid",
+  "Hark 未登录": "Hark belum masuk",
+  "Hark 登录已过期": "Sesi Hark kedaluwarsa",
+  "Muse 会话未登录": "Muse belum masuk",
+  "Muse 登录已过期": "Sesi Muse kedaluwarsa",
+  "小豆登录态已失效，请重新登录或导入 Cookie": "Sesi Xiaodou kedaluwarsa, masuk lagi atau impor cookie",
+  "小豆未返回有效文本内容": "Xiaodou mengembalikan teks kosong",
+  "小豆流式回复失败": "Balasan streaming Xiaodou gagal",
+  "缺少 Hark 登录 Cookie": "Cookie login Hark tidak ada",
+  "缺少小豆（豆包）登录 Cookie": "Cookie login Xiaodou (Doubao) tidak ada",
+  "当前没有需要切换的账号": "Tidak ada akun yang perlu diganti",
+  "无效的缓存文件名": "Nama file cache tidak valid",
+  "缓存媒体文件不存在": "File media cache tidak ditemukan",
+  "实时消息已是最新": "Pesan real-time sudah terbaru",
+  "已退出自建同步账号": "Keluar dari sinkronisasi mandiri",
+  "自建同步登录已失效，请重新登录": "Sesi sinkronisasi mandiri kedaluwarsa, silakan masuk lagi",
+  "请先登录或注册自建同步账号": "Masuk atau daftar akun sinkronisasi mandiri dulu",
+  "请先登录自建同步账号": "Masuk akun sinkronisasi mandiri dulu",
+  "正在连接下载服务器...": "Menghubungkan ke server unduhan…",
+  "正在下载安装包...": "Mengunduh installer…",
+  "正在校验安装包完整性...": "Memverifikasi installer…",
+  "已有更新任务正在进行中": "Tugas update sedang berjalan",
+  "当前仓库尚未发布任何 GitHub Release 版本。": "Belum ada GitHub Release yang diterbitkan.",
+  "已下载更新包并打开文件": "Update terunduh dan dibuka",
+  "请填写 GitHub Token": "Isi GitHub Token",
+  "GitHub Token 无效或已过期": "GitHub Token tidak valid atau kedaluwarsa",
+  "拉取订阅超时，请检查网络连接或代理设置": "Ambil langganan timeout, cek jaringan atau proxy",
+  "网页会话收到新回复": "Balasan baru di sesi web",
+  "同步时上轮回复未完成": "Balasan sebelumnya belum selesai saat sinkronisasi",
+  "思考中…": "Berpikir…",
+  "思考中": "Berpikir",
+  "等待授权…": "Menunggu persetujuan…",
+  "收到远程指令，正在处理…": "Instruksi jarak jauh diterima, sedang diproses…",
+  "远程已拒绝，继续处理…": "Ditolak jarak jauh, lanjut memproses…",
+  "远程已授权，继续执行…": "Disetujui jarak jauh, lanjut…",
+  "已发送至远程电脑执行…": "Dikirim ke komputer jarak jauh…",
+  "已拒绝，继续处理…": "Ditolak, lanjut memproses…",
+  "已授权，继续执行…": "Disetujui, lanjut…",
+  "已拒绝，等待回复…": "Ditolak, menunggu balasan…",
+  "已拦截空转": "Loop kosong diblokir",
+  "已手动停止": "Dihentikan manual",
+  "已手动停止生成": "Generasi dihentikan manual",
+  "已手动停止接力": "Relay dihentikan manual",
+  "方案初稿": "Draf awal",
+  "交叉评审": "Review silang",
+  "综合定稿": "Sintesis akhir",
+  "指挥拆解": "Pemecahan tugas komandan",
+  "已读取笔记，继续回复…": "Catatan dibaca, lanjut membalas…",
+  "请先完成前序评审阶段": "Selesaikan tahap review sebelumnya dulu",
+  "仅账号管理页可以登录叠号账号": "Hanya Pengelola Akun yang bisa masuk akun Muse Multi App",
+  "仅账号管理页可以退出叠号账号": "Hanya Pengelola Akun yang bisa keluar akun Muse Multi App",
+  "请先登录叠号账号": "Masuk akun Muse Multi App dulu",
+  "浏览器扩展未响应（请确认已更新并重新加载「叠号浏览器伴侣」扩展）": "Ekstensi browser tidak merespons (perbarui dan muat ulang ekstensi pendamping Muse Multi App)",
+  "等待系统浏览器 Gemini 登录超时，请重新点击登录或手动粘贴 Cookie": "Login Gemini lewat browser sistem timeout, coba lagi atau tempel cookie manual",
+  "系统通知权限未授予，请在系统设置中允许「叠号」发送通知": "Izinkan notifikasi Muse Multi App di pengaturan sistem.",
+  "叠号 · 通知测试": "Muse Multi App · Tes notifikasi",
+  "控制队列：空闲": "Antrean kontrol: kosong",
+  "刷新队列": "Muat ulang antrean",
 };
 
 const BACKEND_PATTERN_RULES: ReadonlyArray<readonly [RegExp, (...args: string[]) => string]> = [
-  [/^(.+?)\s*·\s*每日$/, (_, p) => `${tBackend(p)} · Daily`],
-  [/^(.+?)\s*·\s*每月$/, (_, p) => `${tBackend(p)} · Monthly`],
-  [/^(?:已使用|已用)\s*(\d+(?:\.\d+)?)%$/, (_, pct) => `Used ${pct}%`],
-  [/^已用\s*(.+?)\s*\/\s*(.+)$/, (_, u, total) => `Used ${u} / ${total}`],
-  [/^(\d+(?:\.\d+)?)%（剩余\s*(.+?)）$/, (_, pct, rem) => `${pct}% (${rem} left)`],
-  [/^剩余\s*(\d+(?:\.\d+)?)%$/, (_, pct) => `${pct}% left`],
-  [/^剩余(?:额度)?\s*(.+)$/, (_, rem) => `${rem} left`],
+  [/^(.+?)\s*·\s*每日$/, (_, p) => `${tBackend(p)} · ${language === "id" ? "Harian" : "Daily"}`],
+  [/^(.+?)\s*·\s*每月$/, (_, p) => `${tBackend(p)} · ${language === "id" ? "Bulanan" : "Monthly"}`],
+  [/^(?:已使用|已用)\s*(\d+(?:\.\d+)?)%$/, (_, pct) => `${language === "id" ? "Terpakai" : "Used"} ${pct}%`],
+  [/^已用\s*(.+?)\s*\/\s*(.+)$/, (_, u, total) => `${language === "id" ? "Terpakai" : "Used"} ${u} / ${total}`],
+  [/^(\d+(?:\.\d+)?)%（剩余\s*(.+?)）$/, (_, pct, rem) => `${pct}% (${rem} ${language === "id" ? "tersisa" : "left"})`],
+  [/^剩余\s*(\d+(?:\.\d+)?)%$/, (_, pct) => `${pct}% ${language === "id" ? "tersisa" : "left"}`],
+  [/^剩余(?:额度)?\s*(.+)$/, (_, rem) => `${rem} ${language === "id" ? "tersisa" : "left"}`],
   [/^余\s*(.+?)\s*积分$/, (_, rem) => `${rem} credits left`],
   [/^余\s*(.+)$/, (_, rem) => `${rem} left`],
   [/^(.+?)\s*积分$/, (_, n) => `${n} credits`],
   [/^Credits 余额\s*(.+)$/, (_, bal) => `Credits: ${bal}`],
   [/^当前\s*(.+?)\s*\/\s*(.+)$/, (_, cur, max) => `${cur} / ${max}`],
-  [/^今天\s*(.+?)\s*重置$/, (_, tm) => `Resets today ${tm}`],
-  [/^明天\s*(.+?)\s*重置$/, (_, tm) => `Resets tomorrow ${tm}`],
+  [/^今天\s*(.+?)\s*重置$/, (_, tm) => language === "id" ? `Reset hari ini ${tm}` : `Resets today ${tm}`],
+  [/^明天\s*(.+?)\s*重置$/, (_, tm) => language === "id" ? `Reset besok ${tm}` : `Resets tomorrow ${tm}`],
   [/^(?:将在\s*)?(\d{4})年(\d{1,2})月(\d{1,2})日(?:\s*([0-9:]+))?\s*重置$/, (_, y, m, d, tm) => (tm ? `Resets ${y}-${m}-${d} ${tm}` : `Resets ${y}-${m}-${d}`)],
   [/^(?:将在\s*)?(\d{1,2})月(\d{1,2})日(?:\s*([0-9:]+))?\s*重置$/, (_, m, d, tm) => (tm ? `Resets ${m}/${d} ${tm}` : `Resets ${m}/${d}`)],
   [/^(?:每周限额将在|周限额重置时间[:：]?|将在)\s*(.+?)\s*重置$/, (_, val) => `Resets ${val}`],
@@ -436,7 +620,7 @@ const BACKEND_PATTERN_RULES: ReadonlyArray<readonly [RegExp, (...args: string[])
   [/^(.+?)\s*重置$/, (_, tm) => `Resets ${tm}`],
   [/^周期[:：]\s*(.+)$/, (_, period) => `Period: ${period}`],
   [/^有效期至\s*(.+)$/, (_, d) => `Valid until ${d}`],
-  [/^(.+?)额度$/, (_, name) => `${tBackend(name)} quota`],
+  [/^(.+?)额度$/, (_, name) => `${tBackend(name)} ${language === "id" ? "kuota" : "quota"}`],
   [/^已开启自动同步（每\s*(\d+)\s*分钟\s*\/\s*登录变更即时触发）$/, (_, mins) => `Auto sync on (every ${mins} min / instant on sign-in)`],
   [/^已开启自动同步（每\s*(\d+)\s*分钟）$/, (_, mins) => `Auto sync on (every ${mins} min)`],
   [/^(启动|恢复)检查：本地已是最新$/, (_, phase) => `${phase === "启动" ? "Startup" : "Resume"} check: up to date`],
@@ -528,18 +712,19 @@ const BACKEND_PATTERN_RULES: ReadonlyArray<readonly [RegExp, (...args: string[])
   [/^读取缓存媒体失败[:：]\s*(.*)$/, (_, err) => `Failed to read cached media: ${tBackend(err)}`],
   [/^保存文件失败[:：]\s*(.*)$/, (_, err) => `Failed to save file: ${tBackend(err)}`],
   [/^指挥派单\s*·\s*R(\d+)$/, (_, r) => `Commander Dispatch · R${r}`],
+  [/^重新汇总\s*·\s*R(\d+)$/, (_, r) => (language === "id" ? `Ringkasan ulang · R${r}` : `Re-summarize · R${r}`)],
+  [/^模板·(.+?)\s+(\d+)\/(\d+)$/, (_, name, a, b) => `${language === "id" ? "Template" : "Template"} · ${stripHan(name, genericLabel())} ${a}/${b}`],
   [/^已将\s*(\d+)\s*个账号切换为原生轻量模式$/, (_, n) => `Switched ${n} accounts to native lightweight mode`],
   [/^已将\s*(\d+)\s*个账号切回网页端模式$/, (_, n) => `Switched ${n} accounts back to web view mode`],
 ];
 
-export function tBackend(source: string): string {
-  if (!source || !CJK_RE.test(source)) {
-    return source;
-  }
-  const trimmed = source.trim();
+function translateBackend(trimmed: string): string | null {
   const table = translations[language];
   if (Object.hasOwn(table, trimmed)) {
     return table[trimmed];
+  }
+  if (language === "id" && Object.hasOwn(BACKEND_EXACT_ID, trimmed)) {
+    return BACKEND_EXACT_ID[trimmed];
   }
   if (Object.hasOwn(englishTable, trimmed)) {
     return englishTable[trimmed];
@@ -550,10 +735,20 @@ export function tBackend(source: string): string {
   for (const [re, formatter] of BACKEND_PATTERN_RULES) {
     const match = trimmed.match(re);
     if (match) {
-      return formatter(...match);
+      const formatted = formatter(...match);
+      // Pattern captures can still carry Han (names, nested backend text).
+      return CJK_RE.test(formatted) ? stripHan(formatted, genericError()) : formatted;
     }
   }
-  return source;
+  return null;
+}
+
+export function tBackend(source: string): string {
+  if (!source) return source;
+  if (!CJK_RE.test(source)) {
+    return source.replaceAll("Diehao", "Muse Multi App");
+  }
+  return translateBackend(source.trim()) ?? stripHan(source, genericError());
 }
 
 export function tError(err: unknown): string {

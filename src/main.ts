@@ -561,6 +561,7 @@ type ModalMode =
       latitudeDraft: string;
       longitudeDraft: string;
       accuracyDraft: string;
+      mockStatus?: string;
       busy?: boolean;
       error?: string;
       notice?: string;
@@ -898,7 +899,7 @@ async function extractPdfTextFromBytes(bytes: Uint8Array): Promise<string> {
             .replace(/\s+/g, " ")
             .trim();
           if (line) {
-            const part = `--- 第 ${pageNum} 页 ---\n${line}`;
+            const part = `${t("--- 第 {0} 页 ---", pageNum)}\n${line}`;
             chunks.push(part);
             totalLen += part.length;
             if (totalLen >= 50_000) break;
@@ -908,7 +909,7 @@ async function extractPdfTextFromBytes(bytes: Uint8Array): Promise<string> {
         }
       }
       if (pdf.numPages > maxPages && chunks.length > 0) {
-        chunks.push(`...（PDF 共 ${pdf.numPages} 页，已提取前 ${maxPages} 页）`);
+        chunks.push(t("…（PDF 共 {0} 页，已提取前 {1} 页）", pdf.numPages, maxPages));
       }
       return chunks.join("\n\n").slice(0, 50_000);
     } finally {
@@ -1791,6 +1792,15 @@ const GROUP_SKILL_PRESETS: Array<Omit<GroupSharedSkill, "id" | "enabled">> = [
   },
 ];
 
+// Preset skills saved before localization stored the Chinese source text;
+// translate those exact known strings at render time, leave user text alone.
+function localizePresetSkillText(value: string): string {
+  const known = GROUP_SKILL_PRESETS.some(
+    (preset) => value === preset.name || value === preset.description || value === preset.content
+  );
+  return known ? t(value) : value;
+}
+
 const BUILTIN_BRAIN_AGENT_ID = "00000000-0000-4000-8000-000000000b01";
 const MOBILE_BRAIN_AGENT_ID = "00000000-0000-4000-8000-000000000b02";
 
@@ -2050,9 +2060,35 @@ function fakeLocationTimezone(fl: FakeLocationSettings): string {
   if (fl.timezone) return fl.timezone;
   return FAKE_LOCATION_PRESETS.find((x) => x.label === fl.label)?.timezone ?? "America/Toronto";
 }
+const FAKE_LOCATION_LOCALE_BY_TIMEZONE: Record<string, string> = {
+  "America/Toronto": "en-CA", "America/Vancouver": "en-CA",
+  "America/Mexico_City": "es-MX", "America/Sao_Paulo": "pt-BR",
+  "America/Argentina/Buenos_Aires": "es-AR", "America/Santiago": "es-CL",
+  "America/Bogota": "es-CO", "America/Lima": "es-PE",
+  "Europe/London": "en-GB", "Europe/Paris": "fr-FR", "Europe/Berlin": "de-DE",
+  "Europe/Zurich": "de-DE", "Europe/Amsterdam": "nl-NL", "Europe/Madrid": "es-ES",
+  "Europe/Rome": "it-IT", "Europe/Stockholm": "sv-SE", "Europe/Warsaw": "pl-PL",
+  "Europe/Istanbul": "tr-TR", "Europe/Moscow": "ru-RU",
+  "Asia/Dubai": "ar-AE", "Asia/Riyadh": "ar-SA", "Asia/Jerusalem": "he-IL",
+  "Asia/Kolkata": "en-IN", "Asia/Karachi": "ur-PK", "Asia/Dhaka": "bn-BD",
+  "Asia/Bangkok": "th-TH", "Asia/Jakarta": "id-ID", "Asia/Kuala_Lumpur": "ms-MY",
+  "Asia/Singapore": "en-SG", "Asia/Ho_Chi_Minh": "vi-VN", "Asia/Manila": "en-PH",
+  "Asia/Hong_Kong": "zh-HK", "Asia/Taipei": "zh-TW", "Asia/Shanghai": "zh-CN",
+  "Asia/Seoul": "ko-KR", "Asia/Tokyo": "ja-JP",
+  "Africa/Cairo": "ar-EG", "Africa/Lagos": "en-NG", "Africa/Accra": "en-GH",
+  "Africa/Casablanca": "ar-MA", "Africa/Nairobi": "en-KE",
+  "Africa/Johannesburg": "en-ZA",
+  "Australia/Sydney": "en-AU", "Australia/Melbourne": "en-AU", "Australia/Perth": "en-AU",
+  "Pacific/Auckland": "en-NZ",
+};
+function fakeLocationLocale(label: string, timezone: string): string {
+  if (label === "Montreal") return "fr-CA";
+  return FAKE_LOCATION_LOCALE_BY_TIMEZONE[timezone] ?? "en-US";
+}
 function currentFakeLocation(): FakeLocationSettings {
-  const fl = snapshot?.settings.fakeLocation ?? { enabled: false, label: "Toronto", latitudeE6: 43653200, longitudeE6: -79383200, accuracyM: 25, timezone: "America/Toronto" };
-  return { ...fl, timezone: fakeLocationTimezone(fl) };
+  const fl = snapshot?.settings.fakeLocation ?? { enabled: false, label: "Toronto", latitudeE6: 43653200, longitudeE6: -79383200, accuracyM: 25, timezone: "America/Toronto", locale: "en-CA" };
+  const timezone = fakeLocationTimezone(fl);
+  return { ...fl, timezone, locale: fl.locale || fakeLocationLocale(fl.label, timezone) };
 }
 function suggestedProxyNodesForFakeLocation(label: string, timezone: string): string[] {
   const preset = FAKE_LOCATION_PRESETS.find((x) => x.label === label);
@@ -2080,7 +2116,7 @@ function suggestedProxyNodesForFakeLocation(label: string, timezone: string): st
 }
 function fakeLocationSummary(): string {
   const fl = currentFakeLocation();
-  return `${fl.label} (${(fl.latitudeE6 / 1e6).toFixed(4)}, ${(fl.longitudeE6 / 1e6).toFixed(4)})`;
+  return `${fl.label} (${(fl.latitudeE6 / 1e6).toFixed(4)}, ${(fl.longitudeE6 / 1e6).toFixed(4)}) · ${fl.timezone} · ${fl.locale}`;
 }
 const ICON_AUTO_DETECT = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.5" y2="16.5"/><path d="M11 8v3l2 2"/></svg>`;
 const ICON_NOTEBOOK_SM = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><line x1="8" y1="7" x2="15" y2="7"/></svg>`;
@@ -5775,7 +5811,7 @@ function renderDesktopDetailDrawer(
           ? `<div class="wx-task-deliverables">${(card.deliverables ?? [])
               .map(
                 (d) =>
-                  `<button class="wx-deliv-pill" data-copy-deliverable="${escapeHtml(d.pathOrUrl)}" title="${escapeHtml(`${d.pathOrUrl}（点击复制路径/链接）`)}" type="button">${d.kind === "image" ? "🖼" : d.kind === "url" ? "🔗" : "📄"} ${escapeHtml(d.label || d.pathOrUrl)}</button>`
+                  `<button class="wx-deliv-pill" data-copy-deliverable="${escapeHtml(d.pathOrUrl)}" title="${escapeHtml(t("{0}（点击复制路径/链接）", d.pathOrUrl))}" type="button">${d.kind === "image" ? "🖼" : d.kind === "url" ? "🔗" : "📄"} ${escapeHtml(d.label || d.pathOrUrl)}</button>`
               )
               .join("")}</div>`
           : "";
@@ -5795,7 +5831,7 @@ function renderDesktopDetailDrawer(
               ${card.stepLabel ? `<span>· ${escapeHtml(card.stepLabel)}</span>` : ""}
               ${card.hopCount > 0 ? `<span>· ${tHtml("{0}跳", card.hopCount)}</span>` : ""}
             </div>
-            ${card.lastError ? `<div class="wx-task-card-err">${escapeHtml(card.lastError)}</div>` : ""}
+            ${card.lastError ? `<div class="wx-task-card-err">${escapeHtml(tBackend(card.lastError))}</div>` : ""}
             ${delivHtml}
             <div class="wx-task-card-ops">
               ${card.rootUserMsgId ? `<button class="mini-btn" data-save-task-template-id="${escapeHtml(card.id)}" type="button" title="${tHtml("将该任务接力链路保存为模板")}">${tHtml("存为模板")}</button>` : ""}
@@ -8095,6 +8131,9 @@ function browserExtensionWarningText(code: string): string {
   if (code === "background_unsupported") {
     return t("该扩展包含 background service worker/页面，WebView 不支持，该部分不会运行");
   }
+  if (code === "popup_unsupported") {
+    return t("Popup ekstensi tidak didukung WebView, bagian itu tidak akan tampil");
+  }
   if (code === "no_content_scripts") {
     return t("该扩展没有 content script，在应用内浏览器中不会产生效果");
   }
@@ -8949,7 +8988,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <select id="modal-translation-lang" class="modal-input setting-select" ${saving ? "disabled" : ""}>
             <option value="id" ${modal.translationTargetLang === "id" ? "selected" : ""}>Bahasa Indonesia (id)</option>
             <option value="en" ${modal.translationTargetLang === "en" ? "selected" : ""}>English (en)</option>
-            <option value="ja" ${modal.translationTargetLang === "ja" ? "selected" : ""}>日本語 (ja)</option>
+            <option value="ja" ${modal.translationTargetLang === "ja" ? "selected" : ""}>${tHtml("日本語")} (ja)</option>
             <option value="ko" ${modal.translationTargetLang === "ko" ? "selected" : ""}>한국어 (ko)</option>
             <option value="es" ${modal.translationTargetLang === "es" ? "selected" : ""}>Español (es)</option>
           </select>
@@ -8959,7 +8998,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <select id="modal-translation-secondary-lang" class="modal-input setting-select" ${saving ? "disabled" : ""}>
             <option value="en" ${modal.translationSecondaryLang === "en" ? "selected" : ""}>English (en)</option>
             <option value="id" ${modal.translationSecondaryLang === "id" ? "selected" : ""}>Bahasa Indonesia (id)</option>
-            <option value="ja" ${modal.translationSecondaryLang === "ja" ? "selected" : ""}>日本語 (ja)</option>
+            <option value="ja" ${modal.translationSecondaryLang === "ja" ? "selected" : ""}>${tHtml("日本語")} (ja)</option>
             <option value="ko" ${modal.translationSecondaryLang === "ko" ? "selected" : ""}>한국어 (ko)</option>
             <option value="es" ${modal.translationSecondaryLang === "es" ? "selected" : ""}>Español (es)</option>
           </select>
@@ -9665,7 +9704,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   }
                 `
             }
-            ${testRes ? `<div id="proxy-test-result" class="proxy-test-box ${testRes.ok ? "ok" : "err"}">${escapeHtml(testRes.message)}</div>` : ""}
+            ${testRes ? `<div id="proxy-test-result" class="proxy-test-box ${testRes.ok ? "ok" : "err"}">${escapeHtml(tBackend(testRes.message))}</div>` : ""}
             <div class="modal-hint">${
               selectedPool
                 ? tHtml("固定节点后该账号优先走所选节点；若全部池节点挂掉则拦截直连。点击「测速查IP」可实时验证命中节点与出口 IP。")
@@ -9931,7 +9970,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       `;
     } else if (kModal.tab === "skills") {
       const presetsHtml = GROUP_SKILL_PRESETS.map((p, idx) => {
-        const added = kModal.skillsDraft.some((s) => s.name === p.name);
+        const added = kModal.skillsDraft.some((s) => s.name === p.name || s.name === t(p.name));
         return `<button class="skill-preset-chip" data-add-skill-preset="${idx}" type="button" title="${escapeHtml(t(p.description))}" ${saving || added ? "disabled" : ""}>${added ? "✓" : "+"} ${escapeHtml(t(p.name))}</button>`;
       }).join("");
 
@@ -9945,14 +9984,14 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                 <div class="skill-card-head">
                   <label class="skill-toggle-label">
                     <input type="checkbox" data-toggle-skill-id="${escapeHtml(s.id)}" ${s.enabled ? "checked" : ""} ${saving ? "disabled" : ""} />
-                    <span class="skill-card-name">${escapeHtml(s.name)}</span>
+                    <span class="skill-card-name">${escapeHtml(localizePresetSkillText(s.name))}</span>
                   </label>
                   <div class="skill-card-ops">
                     <button class="mini-btn" data-edit-skill-id="${escapeHtml(s.id)}" type="button" ${saving ? "disabled" : ""}>${tHtml("编辑")}</button>
                     <button class="mini-btn danger-text" data-delete-skill-id="${escapeHtml(s.id)}" type="button" ${saving ? "disabled" : ""}>${tHtml("删除")}</button>
                   </div>
                 </div>
-                <div class="skill-card-desc">${escapeHtml(s.description || s.content)}</div>
+                <div class="skill-card-desc">${escapeHtml(localizePresetSkillText(s.description || s.content))}</div>
               </div>
             `
               )
@@ -10518,7 +10557,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <button id="mcp-local-regen-btn" class="mini-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("重置密钥")}</button>
           <button id="mcp-local-copy-cfg-btn" class="mini-btn" type="button">${tHtml("复制 Claude / Codex 配置")}</button>
         </div>
-        ${localMcpSt?.lastError ? `<div class="mcp-test-err">${escapeHtml(localMcpSt.lastError)}</div>` : ""}
+        ${localMcpSt?.lastError ? `<div class="mcp-test-err">${escapeHtml(tBackend(localMcpSt.lastError))}</div>` : ""}
       </div>
 
       <div class="mcp-section-box">
@@ -10683,7 +10722,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <button id="gw-regen-key-btn" class="mini-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("重置密钥")}</button>
           <button id="gw-copy-curl-btn" class="mini-btn" type="button">${tHtml("复制 curl 示例")}</button>
         </div>
-        ${gwSt?.lastError ? `<div class="mcp-test-err">${escapeHtml(gwSt.lastError)}</div>` : ""}
+        ${gwSt?.lastError ? `<div class="mcp-test-err">${escapeHtml(tBackend(gwSt.lastError))}</div>` : ""}
       </div>
 
       <div class="mcp-section-box">
@@ -11011,7 +11050,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             : /\btimeout\b(?!\s*=)|超时/i.test(result.message)
               ? t("超时")
               : t("失败");
-      return `<span class="pool-sub-latency err" title="${escapeHtml(result.message)}">${shortErr}</span>`;
+      return `<span class="pool-sub-latency err" title="${escapeHtml(tBackend(result.message))}">${shortErr}</span>`;
     };
 
     const relayPool = ppModal.relayPoolIdDraft
@@ -11179,7 +11218,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                               ${ppModal.testResults
                                 .map(
                                   (r) =>
-                                    `<div class="pool-test-item ${r.ok ? "ok" : "err"}"><span class="pool-test-url">${escapeHtml(r.proxy)}</span><span>${r.ok ? `${r.latencyMs}ms` : escapeHtml(r.message)}</span></div>`
+                                    `<div class="pool-test-item ${r.ok ? "ok" : "err"}"><span class="pool-test-url">${escapeHtml(r.proxy)}</span><span>${r.ok ? `${r.latencyMs}ms` : escapeHtml(tBackend(r.message))}</span></div>`
                                 )
                                 .join("")}
                             </div>`
@@ -11402,14 +11441,15 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <div class="modal-title">${tHtml("浏览器扩展")}</div>
           </div>
           <div class="modal-hint">${tHtml("仅支持 content script（JS/CSS 注入页面）与 chrome.storage.local、chrome.runtime.getURL/sendMessage 等基础 API。WebView 不支持 background service worker、扩展弹窗、devtools 与完整 Chrome API。更改将在页面重新加载后生效。")}</div>
+          <div class="modal-hint">${tHtml("Ekstensi hanya berjalan di situs yang cocok dengan pola matches di manifest-nya (mis. *://*/* atau *://*.claude.ai/*). Ekstensi khusus situs lain tidak akan berpengaruh di halaman akun.")}</div>
           ${
             ext.error
-              ? `<div class="modal-hint error-hint">${escapeHtml(ext.error)}</div>`
+              ? `<div class="modal-hint error-hint">${escapeHtml(tBackend(ext.error))}</div>`
               : ""
           }
           ${
             ext.notice
-              ? `<div class="modal-hint">${escapeHtml(ext.notice)}</div>`
+              ? `<div class="modal-hint">${escapeHtml(tBackend(ext.notice))}</div>`
               : ""
           }
           <div class="tpl-list browser-ext-list">
@@ -11438,6 +11478,16 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                           : ""
                       }
                       <div class="tpl-preview">${escapeHtml(t("{0} 个内容脚本", item.contentScripts.length))}</div>
+                      ${
+                        item.contentScripts.length > 0
+                          ? `<div class="tpl-preview">${escapeHtml(t("Berjalan di: {0}", [...new Set(item.contentScripts.flatMap((cs) => cs.matches))].slice(0, 3).join(", ")))}</div>`
+                          : ""
+                      }
+                      ${
+                        item.sourceUrl
+                          ? `<div class="tpl-preview">${escapeHtml(item.sourceUrl.includes("chromewebstore.google.com") ? t("Sumber: Chrome Web Store") : item.sourceUrl)}</div>`
+                          : ""
+                      }
                       ${(item.warnings ?? [])
                         .map(
                           (code) =>
@@ -11446,6 +11496,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                         .join("")}
                     </div>
                     <input type="checkbox" class="setting-checkbox" data-browser-ext-toggle="${escapeHtml(item.id)}" ${item.enabled ? "checked" : ""} ${busy ? "disabled" : ""} aria-label="${tHtml("启用扩展")}" />
+                    ${item.sourceUrl ? `<button class="mini-btn" type="button" data-browser-ext-update="${escapeHtml(item.sourceUrl)}" ${busy ? "disabled" : ""}>${tHtml("Perbarui")}</button>` : ""}
                     <button class="mini-btn" type="button" data-browser-ext-delete="${escapeHtml(item.id)}" ${busy ? "disabled" : ""}>${tHtml("删除")}</button>
                   </div>
                 `
@@ -11454,10 +11505,15 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             }
           </div>
           <div class="browser-ext-install">
-            <label class="btn ${busy ? "disabled" : ""}" for="browser-ext-file-input">${tHtml("从 .zip 文件安装")}</label>
-            <input id="browser-ext-file-input" type="file" accept=".zip,application/zip" hidden ${busy ? "disabled" : ""} />
+            <label class="btn ${busy ? "disabled" : ""}" for="browser-ext-file-input">${tHtml("Pasang dari file .zip / .crx")}</label>
+            <!-- No accept filter on purpose: Android's SAF picker greys out
+                 .zip/.crx files whose MIME type is application/octet-stream
+                 (common for downloads from WhatsApp/Drive/Chrome), which made
+                 the file unselectable on phones. The Rust side sniffs the
+                 package magic bytes and rejects non-extensions. -->
+            <input id="browser-ext-file-input" type="file" accept="*/*" hidden ${busy ? "disabled" : ""} />
             <div class="browser-ext-url-row">
-              <input id="browser-ext-url-input" class="modal-input" placeholder="${tHtml("输入 https://…/extension.zip")}" value="${escapeHtml(ext.urlDraft)}" ${busy ? "disabled" : ""} />
+              <input id="browser-ext-url-input" class="modal-input" placeholder="${tHtml("Tempel URL Chrome Web Store, ID ekstensi, atau URL https .zip/.crx")}" value="${escapeHtml(ext.urlDraft)}" ${busy ? "disabled" : ""} />
               <button id="browser-ext-url-btn" class="btn primary" type="button" ${busy ? "disabled" : ""}>${busy ? tHtml("正在处理…") : tHtml("从 URL 安装")}</button>
             </div>
           </div>
@@ -11478,8 +11534,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <div class="modal-title">${tHtml("虚拟定位")}</div>
           </div>
           <div class="modal-hint">${tHtml("虚拟定位说明")}</div>
-          ${fl.error ? `<div class="modal-hint error-hint">${escapeHtml(fl.error)}</div>` : ""}
-          ${fl.notice ? `<div class="modal-hint">${escapeHtml(fl.notice)}</div>` : ""}
+          ${fl.error ? `<div class="modal-hint error-hint">${escapeHtml(tBackend(fl.error))}</div>` : ""}
+          ${fl.notice ? `<div class="modal-hint">${escapeHtml(tBackend(fl.notice))}</div>` : ""}
           <label class="ai-note-toggle-row ${fl.enabled ? "is-on" : ""}">
             <span class="ai-note-toggle-text">
               <strong>${tHtml("启用虚拟定位")}</strong>
@@ -11503,6 +11559,13 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           </label>
           <div class="modal-hint">${escapeHtml(t("定位一致性摘要", fl.label, fl.latitudeDraft, fl.longitudeDraft, fl.timezoneDraft))}</div>
           ${(() => { const suggested = suggestedProxyNodesForFakeLocation(fl.label, fl.timezoneDraft); return suggested.length > 0 ? `<div class="modal-hint">${escapeHtml(t("推荐代理节点"))}: ${escapeHtml(suggested.join("；"))}</div>` : `<div class="modal-hint">${tHtml("代理 IP 提醒")}</div>`; })()}
+          <div class="modal-hint">${escapeHtml(t("Bahasa browser mengikuti kota: {0}", fakeLocationLocale(fl.label, fl.timezoneDraft)))}</div>
+          <div class="modal-hint">${tHtml("Panduan mock location Android")}</div>
+          ${fl.mockStatus ? `<div class="modal-hint">${escapeHtml(fl.mockStatus)}</div>` : ""}
+          <div class="sync-inline-row">
+            <button id="fake-location-dev-settings-btn" class="btn" type="button" ${busy ? "disabled" : ""}>${tHtml("Buka Pengaturan Developer")}</button>
+            <button id="fake-location-mock-check-btn" class="btn" type="button" ${busy ? "disabled" : ""}>${tHtml("Cek & terapkan mock GPS")}</button>
+          </div>
           <button id="fake-location-apply-tz-btn" class="btn" type="button" ${busy ? "disabled" : ""}>${tHtml("同步时区到所有账号")}</button>
           <div class="modal-footer">
             <button id="modal-cancel-btn" class="btn" type="button" ${busy ? "disabled" : ""}>${tHtml("关闭")}</button>
@@ -15719,7 +15782,7 @@ function renderGroupMessagesHtml(
                           ? `<span class="group-status-pill err">${unconfirmed ? tHtml("提交待确认") : tHtml("发送受阻")}</span>`
                           : "";
             const stagePill = msg.stageLabel
-              ? `<span class="group-stage-pill">${escapeHtml(msg.stageLabel)}</span>`
+              ? `<span class="group-stage-pill">${escapeHtml(tBackend(msg.stageLabel))}</span>`
               : "";
 
             const mediaItems = msg.media ?? [];
@@ -24849,7 +24912,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const idx = Number(btn.dataset.addSkillPreset ?? "-1");
       const preset = GROUP_SKILL_PRESETS[idx];
       if (!preset) return;
-      if (modal.skillsDraft.some((s) => s.name === preset.name)) return;
+      if (modal.skillsDraft.some((s) => s.name === preset.name || s.name === t(preset.name))) return;
       if (modal.skillsDraft.length >= 30) {
         modal.error = t("单个群聊最多支持 30 个共享技能");
         render();
@@ -24857,9 +24920,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
       modal.skillsDraft.push({
         id: `skill_${Date.now()}_${idx}`,
-        name: preset.name,
-        description: preset.description,
-        content: preset.content,
+        name: t(preset.name),
+        description: t(preset.description),
+        content: t(preset.content),
         enabled: true,
       });
       modal.error = undefined;
@@ -25923,7 +25986,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const base = modal.gwStatus?.baseUrl || `http://127.0.0.1:${modal.gwPortDraft || 19735}/v1`;
     const key = modal.gwStatus?.apiKey || state.settings.localGateway?.apiKey || "YOUR_API_KEY";
     const poolAlias = state.settings.localGateway?.pools.find((p) => p.enabled)?.modelAlias || "muse-pool";
-    const snippet = `curl ${base}/chat/completions \\\n  -H "Authorization: Bearer ${key}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"${poolAlias}","stream":true,"messages":[{"role":"user","content":"你好，请简短自我介绍"}]}'`;
+    const snippet = `curl ${base}/chat/completions \\\n  -H "Authorization: Bearer ${key}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"${poolAlias}","stream":true,"messages":[{"role":"user","content":"${t("你好，请简短自我介绍")}"}]}'`;
     void copyTextWithFlash(snippet, ev.currentTarget as HTMLButtonElement);
     showInlineNotice(t("已复制 curl 调用示例"));
   });
@@ -26886,6 +26949,38 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         render();
       }
     });
+    document.querySelector("#fake-location-dev-settings-btn")?.addEventListener("click", async () => {
+      if (modal.kind !== "fake-location" || modal.busy) return;
+      try {
+        const opened = await invoke<boolean>("open_developer_settings");
+        if (modal.kind === "fake-location") {
+          modal.mockStatus = opened ? t("Pengaturan developer dibuka. Aktifkan Opsi Developer, lalu pilih Muse Multi App sebagai aplikasi mock location.") : t("Pengaturan developer hanya tersedia di Android.");
+          render();
+        }
+      } catch (err) {
+        if (modal.kind === "fake-location") { modal.mockStatus = String(err); render(); }
+      }
+    });
+    document.querySelector("#fake-location-mock-check-btn")?.addEventListener("click", async () => {
+      if (modal.kind !== "fake-location" || modal.busy) return;
+      modal.busy = true;
+      render();
+      try {
+        type MockStatus = { developerOptionsEnabled: boolean; mockActive: boolean; providers: string[]; error?: string | null; supported: boolean };
+        const status = await invoke<MockStatus>("apply_mock_location");
+        if (modal.kind === "fake-location") {
+          modal.busy = false;
+          modal.mockStatus = !status.supported
+            ? t("Mock GPS sistem hanya tersedia di Android. Di platform ini yang berlaku override browser.")
+            : status.mockActive
+              ? t("Mock GPS aktif di provider: {0}. GPS sistem Android sekarang membaca koordinat pilihanmu.", status.providers.join(", "))
+              : t("Mock GPS belum aktif. Opsi Developer: {0}. Pilih Muse Multi App sebagai aplikasi mock location, lalu simpan Ganti Lokasi lagi. {1}", status.developerOptionsEnabled ? t("aktif") : t("nonaktif"), status.error ?? "");
+          render();
+        }
+      } catch (err) {
+        if (modal.kind === "fake-location") { modal.busy = false; modal.mockStatus = String(err); render(); }
+      }
+    });
     document.querySelector("#fake-location-apply-tz-btn")?.addEventListener("click", async () => {
       if (modal.kind !== "fake-location" || modal.busy) return;
       modal.busy = true;
@@ -26953,6 +27048,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           longitudeE6: Math.round(longitude * 1e6),
           accuracyM: Math.round(accuracy),
           timezone: modal.timezoneDraft,
+          locale: fakeLocationLocale(modal.label, modal.timezoneDraft),
         },
       });
       if (modal.kind === "fake-location") {
@@ -26982,13 +27078,50 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     modal.notice = undefined;
     render();
     try {
-      const base64Data = arrayBufferToBase64(await file.arrayBuffer());
-      const meta = await invoke<BrowserExtensionMeta>("install_browser_extension_zip", {
-        fileName: file.name,
-        base64Data,
-      });
+      // Stream the picked file in slices instead of one giant base64 IPC
+      // payload: on Android the file comes from a content:// URI and a
+      // whole-file ArrayBuffer + binary string + base64 + JSON chain is
+      // where installs used to die. 384 KiB is a multiple of 3, so each
+      // slice base64-encodes cleanly on its own.
+      const CHUNK_BYTES = 384 * 1024;
+      const uploadId =
+        typeof crypto !== "undefined" && "randomUUID" in crypto
+          ? crypto.randomUUID()
+          : `upload-${Date.now()}-${Math.floor(Math.random() * 1e9)}`;
+      let meta: BrowserExtensionMeta | null = null;
+      let offset = 0;
+      do {
+        const slice = file.slice(offset, Math.min(offset + CHUNK_BYTES, file.size));
+        let buffer: ArrayBuffer;
+        try {
+          buffer = await slice.arrayBuffer();
+        } catch {
+          throw new Error(
+            t("File tidak bisa dibaca dari pemilih file. Coba salin file ke folder Download lalu pilih lagi.")
+          );
+        }
+        const isLast = offset + buffer.byteLength >= file.size;
+        meta = await invoke<BrowserExtensionMeta | null>("install_browser_extension_chunk", {
+          uploadId,
+          fileName: file.name || "extension.zip",
+          offset,
+          chunkBase64: arrayBufferToBase64(buffer),
+          isLast,
+        });
+        offset += buffer.byteLength;
+        if (!isLast && modal.kind === "browser-extensions") {
+          modal.notice = t("Mengunggah file… {0}%", Math.round((offset / Math.max(file.size, 1)) * 100));
+          render();
+        }
+      } while (offset < file.size);
+      if (!meta) {
+        throw new Error(t("Instalasi tidak selesai, coba pilih file lagi."));
+      }
       if (modal.kind === "browser-extensions") {
-        modal.notice = t("安装成功：{0}", meta.name);
+        modal.notice =
+          meta.contentScripts.length > 0
+            ? t("Berhasil dipasang: {0}. Buka halaman akun untuk menjalankannya.", meta.name)
+            : t("安装成功：{0}", meta.name);
       }
       await refreshBrowserExtensions();
     } catch (err) {
@@ -27002,14 +27135,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
     }
   });
-  document.querySelector("#browser-ext-url-btn")?.addEventListener("click", async () => {
+  const installBrowserExtensionFromUrl = async (url: string): Promise<void> => {
     if (modal.kind !== "browser-extensions" || modal.busy) return;
-    const url = modal.urlDraft.trim();
-    if (!url.toLowerCase().startsWith("https://")) {
-      modal.error = t("请输入 https URL");
-      render();
-      return;
-    }
     modal.busy = true;
     modal.error = undefined;
     modal.notice = undefined;
@@ -27017,7 +27144,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     try {
       const meta = await invoke<BrowserExtensionMeta>("install_browser_extension_url", { url });
       if (modal.kind === "browser-extensions") {
-        modal.notice = t("安装成功：{0}", meta.name);
+        modal.notice =
+          meta.contentScripts.length > 0
+            ? t("Berhasil dipasang: {0}. Buka halaman akun untuk menjalankannya.", meta.name)
+            : t("安装成功：{0}", meta.name);
         modal.urlDraft = "";
       }
       await refreshBrowserExtensions();
@@ -27031,6 +27161,25 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         render();
       }
     }
+  };
+  document.querySelector("#browser-ext-url-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "browser-extensions" || modal.busy) return;
+    const url = modal.urlDraft.trim();
+    // Chrome Web Store page URL, bare 32-char extension id (a-p), or a
+    // direct https .zip/.crx URL; the Rust side resolves all three.
+    if (!/^https:\/\//i.test(url) && !/^[a-p]{32}$/.test(url)) {
+      modal.error = t("Masukkan URL Chrome Web Store, ID ekstensi (32 huruf a-p), atau URL https");
+      render();
+      return;
+    }
+    await installBrowserExtensionFromUrl(url);
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-browser-ext-update]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const url = btn.dataset.browserExtUpdate;
+      if (!url) return;
+      await installBrowserExtensionFromUrl(url);
+    });
   });
   document.querySelectorAll<HTMLInputElement>("[data-browser-ext-toggle]").forEach((input) => {
     input.addEventListener("change", async () => {
@@ -29003,7 +29152,7 @@ function renderImChannelsSettingsCard(
                       : ""
                   }
                 </div>
-                ${st?.lastError ? `<div class="modal-hint error-hint">${escapeHtml(st.lastError)}</div>` : ""}
+                ${st?.lastError ? `<div class="modal-hint error-hint">${escapeHtml(tBackend(st.lastError))}</div>` : ""}
               </div>
             `;
           })

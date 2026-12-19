@@ -63,6 +63,9 @@ export interface BrowserBridgeStatus {
 
 export interface BrowserExtensionContentScript {
   matches: string[];
+  excludeMatches?: string[];
+  includeGlobs?: string[];
+  excludeGlobs?: string[];
   js: string[];
   css: string[];
   runAt: string;
@@ -80,6 +83,8 @@ export interface BrowserExtensionMeta {
   iconDataUrl: string | null;
   warnings: string[];
   installedAtMs: number;
+  chromeId?: string | null;
+  sourceUrl?: string | null;
 }
 
 export interface BrowserBridgeUpdateResponse {
@@ -343,6 +348,7 @@ export interface FakeLocationSettings {
   longitudeE6: number;
   accuracyM: number;
   timezone?: string;
+  locale?: string;
 }
 
 export interface AppSettings {
