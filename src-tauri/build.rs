@@ -119,6 +119,8 @@ const APP_COMMANDS: &[&str] = &[
   "open_developer_settings",
   "get_mock_location_status",
   "apply_mock_location",
+  "set_mock_movement",
+  "move_mock_step",
   "export_sync_bundle",
   "import_sync_bundle",
   "start_lan_sync_share",
