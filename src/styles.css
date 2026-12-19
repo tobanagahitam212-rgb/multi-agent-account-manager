@@ -16221,3 +16221,11 @@ select.modal-input { appearance: auto; }
   min-height: var(--ui-touch-h);
 }
 #fake-location-apply-tz-btn { min-height: var(--ui-touch-h); }
+
+/* Fake GPS joystick (movement pad in Ganti Lokasi dialog) */
+.fake-joystick-row { display: flex; gap: 14px; align-items: center; margin: 6px 0 10px; }
+.fake-joystick { display: grid; grid-template-columns: repeat(3, 44px); grid-template-rows: repeat(3, 44px); gap: 4px; flex: none; }
+.fake-joystick-btn { border: 1px solid var(--border); background: var(--surface, transparent); color: inherit; border-radius: 10px; font-size: 18px; line-height: 1; cursor: pointer; }
+.fake-joystick-btn:active { transform: scale(0.96); }
+.fake-joystick-stop { font-size: 13px; }
+.fake-joystick-speed { flex: 1; min-width: 0; }

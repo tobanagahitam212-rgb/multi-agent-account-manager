@@ -15,7 +15,11 @@ function localizeProviderShortName(prov: Pick<ProviderInfo, "shortName"> | null 
 
 function localizeAccountAlias(alias: string | null | undefined): string {
   const clean = (alias ?? "").trim();
-  return clean === "已登录账号" ? t("已登录账号") : (alias ?? "");
+  // Backend placeholder aliases are stored in Mandarin for legacy
+  // comparison logic; they must never be shown raw in ID/EN UI
+  // (Hendra's phone test showed "待登录账号" in the account toolbar).
+  if (clean === "已登录账号" || clean === "待登录账号") return t(clean);
+  return alias ?? "";
 }
 
 function trackFeature(feature: string): void {
@@ -565,6 +569,7 @@ type ModalMode =
       mapCenterLat?: number;
       mapCenterLng?: number;
       mockActive?: boolean;
+      moveSpeedDraft?: string;
       tilesOffline?: boolean;
       mockStatus?: string;
       busy?: boolean;
@@ -11642,6 +11647,28 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <div class="fake-map-actions">
             <button id="fake-location-start-btn" class="btn primary fake-map-start" type="button" ${busy ? "disabled" : ""}>${busy ? tHtml("正在处理…") : currentFakeLocation().enabled ? tHtml("Terapkan titik ini") : tHtml("Mulai Mock GPS")}</button>
             <button id="fake-location-stop-btn" class="btn danger-outline fake-map-stop" type="button" ${busy || (!fl.enabled && !currentFakeLocation().enabled) ? "disabled" : ""}>${tHtml("Berhenti Mock GPS")}</button>
+          </div>
+          <div class="modal-hint">${tHtml("Joystick gerak (seperti aplikasi fake GPS): mulai Mock GPS dulu, lalu pilih arah dan kecepatan. Posisi bergerak nyata tiap detik; tombol tengah berhenti.")}</div>
+          <div class="fake-joystick-row">
+            <div class="fake-joystick" role="group" aria-label="${tHtml("Joystick gerak Fake GPS")}">
+              <span></span>
+              <button class="fake-joystick-btn" type="button" data-fake-move-bearing="0" aria-label="${tHtml("Bergerak ke utara")}" ${busy ? "disabled" : ""}>↑</button>
+              <span></span>
+              <button class="fake-joystick-btn" type="button" data-fake-move-bearing="270" aria-label="${tHtml("Bergerak ke barat")}" ${busy ? "disabled" : ""}>←</button>
+              <button class="fake-joystick-btn fake-joystick-stop" type="button" data-fake-move-stop="1" aria-label="${tHtml("Berhenti bergerak")}" ${busy ? "disabled" : ""}>■</button>
+              <button class="fake-joystick-btn" type="button" data-fake-move-bearing="90" aria-label="${tHtml("Bergerak ke timur")}" ${busy ? "disabled" : ""}>→</button>
+              <span></span>
+              <button class="fake-joystick-btn" type="button" data-fake-move-bearing="180" aria-label="${tHtml("Bergerak ke selatan")}" ${busy ? "disabled" : ""}>↓</button>
+              <span></span>
+            </div>
+            <label class="modal-field fake-joystick-speed"><span>${tHtml("Kecepatan gerak")}</span>
+              <select id="fake-location-move-speed" class="modal-input" ${busy ? "disabled" : ""}>
+                <option value="1.4" ${(fl.moveSpeedDraft ?? "1.4") === "1.4" ? "selected" : ""}>${tHtml("Jalan (1,4 m/dtk)")}</option>
+                <option value="3" ${fl.moveSpeedDraft === "3" ? "selected" : ""}>${tHtml("Lari (3 m/dtk)")}</option>
+                <option value="6" ${fl.moveSpeedDraft === "6" ? "selected" : ""}>${tHtml("Sepeda (6 m/dtk)")}</option>
+                <option value="14" ${fl.moveSpeedDraft === "14" ? "selected" : ""}>${tHtml("Mobil (14 m/dtk)")}</option>
+              </select>
+            </label>
           </div>
           <div class="modal-hint">${tHtml("选择城市")}</div>
           <input id="fake-location-search" class="modal-input" placeholder="${tHtml("搜索城市")}" value="${escapeHtml(fl.searchDraft ?? "")}" autocomplete="off" ${busy ? "disabled" : ""} />
@@ -27455,6 +27482,31 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       } catch (err) {
         if (modal.kind === "fake-location") { modal.mockStatus = String(err); render(); }
       }
+    });
+    document.querySelectorAll("[data-fake-move-bearing], [data-fake-move-stop]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        if (modal.kind !== "fake-location") return;
+        const el = btn as HTMLElement;
+        const stop = el.dataset.fakeMoveStop === "1";
+        const bearingDeg = Number(el.dataset.fakeMoveBearing ?? "0");
+        const speedMps = stop ? 0 : Number((document.querySelector("#fake-location-move-speed") as HTMLSelectElement | null)?.value ?? "1.4");
+        modal.moveSpeedDraft = String(speedMps === 0 ? (modal.moveSpeedDraft ?? "1.4") : speedMps);
+        try {
+          type MockStatus = { mockActive: boolean; moving?: boolean; speedMps?: number; bearingDeg?: number; latitude?: number; longitude?: number; supported: boolean; error?: string | null };
+          const status = await invoke<MockStatus>("set_mock_movement", { speedMps, bearingDeg });
+          modal.mockActive = status.mockActive;
+          modal.mockStatus = !status.supported
+            ? t("Gerakan mock GPS hanya tersedia di Android.")
+            : status.error
+              ? status.error
+              : stop
+                ? t("Gerakan berhenti. Mock GPS tetap aktif di titik terakhir.")
+                : t("Bergerak {0} m/dtk ke arah {1}°. Posisi sekarang {2}, {3}.", String(status.speedMps ?? speedMps), String(Math.round(status.bearingDeg ?? bearingDeg)), String(status.latitude ?? ""), String(status.longitude ?? ""));
+        } catch (err) {
+          modal.mockStatus = String(err);
+        }
+        if (modal.kind === "fake-location") render();
+      });
     });
     document.querySelector("#fake-location-mock-check-btn")?.addEventListener("click", async () => {
       if (modal.kind !== "fake-location" || modal.busy) return;
