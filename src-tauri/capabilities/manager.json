@@ -176,6 +176,8 @@
     "allow-stop-group-relay",
     "allow-open-developer-settings",
     "allow-get-mock-location-status",
-    "allow-apply-mock-location"
+    "allow-apply-mock-location",
+    "allow-set-mock-movement",
+    "allow-move-mock-step"
   ]
 }
