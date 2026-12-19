@@ -18,10 +18,16 @@ pub fn build_fake_location_js(settings: &FakeLocationSettings) -> String {
   let lng = settings.longitude_e6 as f64 / 1_000_000.0;
   let tz_json = serde_json::to_string(&settings.timezone)
     .unwrap_or_else(|_| "\"America/Toronto\"".to_string());
+  let locale = if settings.locale.trim().is_empty() {
+    crate::storage::locale_for_fake_location(&settings.label, &settings.timezone).to_string()
+  } else {
+    settings.locale.trim().to_string()
+  };
+  let locale_json = serde_json::to_string(&locale).unwrap_or_else(|_| "\"en-US\"".to_string());
   format!(
     r#"(() => {{
   try {{
-    const cfg = {{ enabled: {enabled}, latitude: {lat}, longitude: {lng}, accuracy: {accuracy}, timezone: {tz_json} }};
+    const cfg = {{ enabled: {enabled}, latitude: {lat}, longitude: {lng}, accuracy: {accuracy}, timezone: {tz_json}, locale: {locale_json} }};
     window.__maamFakeLocation = cfg;
 
     // ---- timezone override (reversible) ----
@@ -56,8 +62,10 @@ pub fn build_fake_location_js(settings: &FakeLocationSettings) -> String {
         }};
         const WrappedDTF = function DateTimeFormat(locales, options) {{
           const nextOpts = withTz(options);
-          if (new.target) return new OrigDTF(locales, nextOpts);
-          return OrigDTF(locales, nextOpts);
+          const loc = window.__maamFakeLocation && window.__maamFakeLocation.locale;
+          const useLocales = (locales === undefined || locales === null || (Array.isArray(locales) && locales.length === 0)) && loc ? loc : locales;
+          if (new.target) return new OrigDTF(useLocales, nextOpts);
+          return OrigDTF(useLocales, nextOpts);
         }};
         WrappedDTF.prototype = OrigDTF.prototype;
         if (OrigDTF.supportedLocalesOf) WrappedDTF.supportedLocalesOf = OrigDTF.supportedLocalesOf.bind(OrigDTF);
@@ -88,11 +96,65 @@ pub fn build_fake_location_js(settings: &FakeLocationSettings) -> String {
         }};
         Date.prototype.getTimezoneOffset = function () {{ return offsetMinutesWest(this.getTime()); }};
         const wrapLocale = (origFn) => function (locales, options) {{
-          return origFn.call(this, locales, withTz(options));
+          const loc = window.__maamFakeLocation && window.__maamFakeLocation.locale;
+          const useLocales = (locales === undefined || locales === null || (Array.isArray(locales) && locales.length === 0)) && loc ? loc : locales;
+          return origFn.call(this, useLocales, withTz(options));
         }};
         Date.prototype.toLocaleString = wrapLocale(tzOrig.toLocaleString);
         Date.prototype.toLocaleDateString = wrapLocale(tzOrig.toLocaleDateString);
         Date.prototype.toLocaleTimeString = wrapLocale(tzOrig.toLocaleTimeString);
+      }}
+    }}
+
+    // ---- language / Intl locale override (reversible) ----
+    if (!window.__maamFakeLocationLangOriginal) {{
+      const langDesc = Object.getOwnPropertyDescriptor(Navigator.prototype, 'language');
+      const langsDesc = Object.getOwnPropertyDescriptor(Navigator.prototype, 'languages');
+      window.__maamFakeLocationLangOriginal = {{
+        language: navigator.language,
+        languages: navigator.languages ? Array.from(navigator.languages) : [navigator.language],
+        langDesc, langsDesc,
+        intl: {{}},
+      }};
+      for (const name of ['NumberFormat', 'Collator', 'PluralRules', 'RelativeTimeFormat', 'ListFormat', 'DisplayNames', 'Segmenter']) {{
+        if (window.Intl && window.Intl[name]) window.__maamFakeLocationLangOriginal.intl[name] = window.Intl[name];
+      }}
+    }}
+    const langOrig = window.__maamFakeLocationLangOriginal;
+    const restoreLanguage = () => {{
+      try {{
+        if (langOrig.langDesc) Object.defineProperty(Navigator.prototype, 'language', langOrig.langDesc);
+        if (langOrig.langsDesc) Object.defineProperty(Navigator.prototype, 'languages', langOrig.langsDesc);
+      }} catch (_) {{}}
+      for (const name of Object.keys(langOrig.intl)) {{
+        try {{ Object.defineProperty(window.Intl, name, {{ configurable: true, writable: true, value: langOrig.intl[name] }}); }} catch (_) {{}}
+      }}
+      window.__maamFakeLocationLangInstalled = false;
+    }};
+    if (!cfg.enabled || !cfg.locale) {{
+      restoreLanguage();
+    }} else {{
+      const languages = [cfg.locale];
+      const base = cfg.locale.split('-')[0];
+      if (base && base !== cfg.locale) languages.push(base);
+      try {{
+        Object.defineProperty(Navigator.prototype, 'language', {{ configurable: true, get() {{ return (window.__maamFakeLocation && window.__maamFakeLocation.locale) || langOrig.language; }} }});
+        Object.defineProperty(Navigator.prototype, 'languages', {{ configurable: true, get() {{ const loc = window.__maamFakeLocation && window.__maamFakeLocation.locale; return loc ? [loc, loc.split('-')[0]].filter((v, i, a) => a.indexOf(v) === i) : langOrig.languages; }} }});
+      }} catch (_) {{}}
+      if (!window.__maamFakeLocationLangInstalled) {{
+        window.__maamFakeLocationLangInstalled = true;
+        for (const name of Object.keys(langOrig.intl)) {{
+          const Orig = langOrig.intl[name];
+          const Wrapped = function (locales, options) {{
+            const loc = (window.__maamFakeLocation && window.__maamFakeLocation.locale) || locales;
+            const useLocales = locales === undefined || locales === null || (Array.isArray(locales) && locales.length === 0) ? loc : locales;
+            if (new.target) return new Orig(useLocales, options);
+            return Orig(useLocales, options);
+          }};
+          Wrapped.prototype = Orig.prototype;
+          if (Orig.supportedLocalesOf) Wrapped.supportedLocalesOf = Orig.supportedLocalesOf.bind(Orig);
+          try {{ Object.defineProperty(window.Intl, name, {{ configurable: true, writable: true, value: Wrapped }}); }} catch (_) {{}}
+        }}
       }}
     }}
 
@@ -162,5 +224,6 @@ pub fn build_fake_location_js(settings: &FakeLocationSettings) -> String {
     lng = lng,
     accuracy = settings.accuracy_m,
     tz_json = tz_json,
+    locale_json = locale_json,
   )
 }

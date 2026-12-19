@@ -2,9 +2,10 @@
 //!
 //! Android WebView (and desktop WKWebView/WebView2) cannot load native Chrome
 //! extensions, so this module implements the part that can run honestly inside
-//! a WebView: unpacked `.zip` extensions whose **content scripts** (JS/CSS)
-//! are injected into account pages, plus a small `chrome.*` shim
-//! (`runtime.id/getURL/sendMessage/onMessage`, `storage.local`).
+//! a WebView: `.zip`/`.crx` (CRX2/CRX3, incl. Chrome Web Store downloads)
+//! extensions whose **content scripts** (JS/CSS) are injected into account
+//! pages, plus a small `chrome.*` shim
+//! (`runtime.id/getURL/sendMessage/onMessage`, `storage.local`, `i18n`).
 //!
 //! Not supported (WebView limitation, surfaced in the UI): background
 //! service workers/pages, extension popups/options pages, devtools panels,
@@ -37,6 +38,12 @@ const MAX_RESOURCE_TOTAL_BYTES: usize = 2 * 1024 * 1024;
 pub struct BrowserExtensionContentScript {
   pub matches: Vec<String>,
   #[serde(default)]
+  pub exclude_matches: Vec<String>,
+  #[serde(default)]
+  pub include_globs: Vec<String>,
+  #[serde(default)]
+  pub exclude_globs: Vec<String>,
+  #[serde(default)]
   pub js: Vec<String>,
   #[serde(default)]
   pub css: Vec<String>,
@@ -66,6 +73,14 @@ pub struct BrowserExtensionMeta {
   pub warnings: Vec<String>,
   #[serde(default)]
   pub installed_at_ms: u64,
+  /// Real Chrome extension id (32 chars a-p) when installed from a `.crx`
+  /// package or the Chrome Web Store; `None` for plain `.zip` installs.
+  #[serde(default)]
+  pub chrome_id: Option<String>,
+  /// Where the package came from (Web Store page or direct https URL),
+  /// used by the UI's update button. `None` for file installs.
+  #[serde(default)]
+  pub source_url: Option<String>,
 }
 
 fn extensions_root(app_data_dir: &Path) -> PathBuf {
@@ -198,16 +213,28 @@ fn resolve_msg(value: &str, locales: &HashMap<String, serde_json::Value>, defaul
   else {
     return value.to_string();
   };
-  let mut candidates: Vec<&str> = Vec::new();
+  // Locale folder names in the wild vary in case (`en_US`, `en_us`, `EN`),
+  // so `locales` is keyed by lowercase and candidates are normalized too.
+  let mut candidates: Vec<String> = Vec::new();
+  let push_candidate = |loc: &str, candidates: &mut Vec<String>| {
+    let normalized = loc.replace('-', "_").to_ascii_lowercase();
+    if !candidates.contains(&normalized) {
+      candidates.push(normalized.clone());
+    }
+    if let Some((lang, _)) = normalized.split_once('_') {
+      let lang = lang.to_string();
+      if !candidates.contains(&lang) {
+        candidates.push(lang);
+      }
+    }
+  };
   if let Some(loc) = default_locale {
-    candidates.push(loc);
+    push_candidate(loc, &mut candidates);
   }
   for loc in ["en", "en_US", "id"] {
-    if !candidates.contains(&loc) {
-      candidates.push(loc);
-    }
+    push_candidate(loc, &mut candidates);
   }
-  for loc in candidates {
+  for loc in &candidates {
     if let Some(messages) = locales.get(loc) {
       if let Some(msg) = messages
         .get(key)
@@ -234,7 +261,10 @@ fn parse_content_scripts(manifest: &serde_json::Value) -> Vec<BrowserExtensionCo
         .map(|arr| {
           arr
             .iter()
-            .filter_map(|v| v.as_str().map(|s| s.trim_start_matches('/').to_string()))
+            .filter_map(|v| {
+              v.as_str()
+                .map(|s| s.trim_start_matches('/').replace('\\', "/"))
+            })
             .collect()
         })
         .unwrap_or_default()
@@ -251,6 +281,9 @@ fn parse_content_scripts(manifest: &serde_json::Value) -> Vec<BrowserExtensionCo
       .to_string();
     out.push(BrowserExtensionContentScript {
       matches,
+      exclude_matches: strings("exclude_matches"),
+      include_globs: strings("include_globs"),
+      exclude_globs: strings("exclude_globs"),
       js: strings("js"),
       css: strings("css"),
       run_at,
@@ -303,24 +336,316 @@ fn pick_icon_path(manifest: &serde_json::Value) -> Option<String> {
     })
 }
 
-/// Install (or replace) an extension from raw `.zip` bytes.
-/// `file_name` is only used as a fallback display name.
-pub fn install_extension_zip_bytes(
+/// Chrome extension ids are 32 chars from `a`..=`p` (nibbles of a hash).
+pub fn is_chrome_extension_id(value: &str) -> bool {
+  value.len() == 32 && value.chars().all(|c| ('a'..='p').contains(&c))
+}
+
+fn chrome_id_from_hash_bytes(hash: &[u8]) -> Option<String> {
+  if hash.len() < 16 {
+    return None;
+  }
+  let mut id = String::with_capacity(32);
+  for byte in &hash[..16] {
+    id.push((b'a' + (byte >> 4)) as char);
+    id.push((b'a' + (byte & 0x0f)) as char);
+  }
+  Some(id)
+}
+
+/// Read one protobuf varint; returns (value, next_offset).
+fn read_protobuf_varint(data: &[u8], mut offset: usize) -> Option<(u64, usize)> {
+  let mut value: u64 = 0;
+  let mut shift = 0u32;
+  loop {
+    let byte = *data.get(offset)?;
+    offset += 1;
+    if shift >= 64 {
+      return None;
+    }
+    value |= ((byte & 0x7f) as u64) << shift;
+    if byte & 0x80 == 0 {
+      return Some((value, offset));
+    }
+    shift += 7;
+  }
+}
+
+/// Find a length-delimited protobuf field by number (first occurrence).
+fn protobuf_bytes_field(data: &[u8], wanted_field: u64) -> Option<&[u8]> {
+  let mut offset = 0usize;
+  while offset < data.len() {
+    let (tag, next) = read_protobuf_varint(data, offset)?;
+    offset = next;
+    let field = tag >> 3;
+    match tag & 0x07 {
+      0 => {
+        let (_, next) = read_protobuf_varint(data, offset)?;
+        offset = next;
+      }
+      1 => offset = offset.checked_add(8)?,
+      2 => {
+        let (len, next) = read_protobuf_varint(data, offset)?;
+        let start = next;
+        let end = start.checked_add(len as usize)?;
+        let slice = data.get(start..end)?;
+        if field == wanted_field {
+          return Some(slice);
+        }
+        offset = end;
+      }
+      5 => offset = offset.checked_add(4)?,
+      _ => return None,
+    }
+    if offset > data.len() {
+      return None;
+    }
+  }
+  None
+}
+
+pub struct CrxPackage {
+  /// Offset of the embedded ZIP archive inside the package bytes.
+  pub zip_offset: usize,
+  pub chrome_id: Option<String>,
+}
+
+/// Parse a `.crx` header (CRX2 or CRX3). Returns `Ok(None)` when the bytes
+/// are not a CRX package at all (caller then treats them as a plain zip).
+pub fn parse_crx_package(bytes: &[u8]) -> Result<Option<CrxPackage>, String> {
+  if bytes.len() < 16 || &bytes[..4] != b"Cr24" {
+    return Ok(None);
+  }
+  let read_u32 = |offset: usize| -> Option<u32> {
+    bytes
+      .get(offset..offset + 4)
+      .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+  };
+  let version = read_u32(4).unwrap_or(0);
+  let (zip_offset, chrome_id) = match version {
+    2 => {
+      // Header: magic, version, public key length, signature length,
+      // then public key + signature, then the zip.
+      let pubkey_len = read_u32(8).unwrap_or(0) as usize;
+      let sig_len = read_u32(12).unwrap_or(0) as usize;
+      let pubkey_start = 16usize;
+      let pubkey_end = pubkey_start
+        .checked_add(pubkey_len)
+        .ok_or_else(|| "Header .crx rusak".to_string())?;
+      let offset = pubkey_end
+        .checked_add(sig_len)
+        .ok_or_else(|| "Header .crx rusak".to_string())?;
+      let chrome_id = bytes.get(pubkey_start..pubkey_end).and_then(|pubkey| {
+        let digest = Sha256::digest(pubkey);
+        chrome_id_from_hash_bytes(&digest)
+      });
+      (offset, chrome_id)
+    }
+    3 => {
+      // Header: magic, version, header length, then a protobuf
+      // CrxFileHeader, then the zip. Field 10000 is `signed_header_data`
+      // (a SignedData message whose field 1 is the 16-byte crx_id).
+      let header_len = read_u32(8).unwrap_or(0) as usize;
+      let header_start = 12usize;
+      let header_end = header_start
+        .checked_add(header_len)
+        .ok_or_else(|| "Header .crx rusak".to_string())?;
+      let header = bytes
+        .get(header_start..header_end)
+        .ok_or_else(|| "Header .crx rusak (terpotong)".to_string())?;
+      let chrome_id = protobuf_bytes_field(header, 10000)
+        .and_then(|signed| protobuf_bytes_field(signed, 1))
+        .and_then(chrome_id_from_hash_bytes);
+      (header_end, chrome_id)
+    }
+    other => {
+      return Err(format!(
+        "Versi paket .crx {other} tidak didukung (hanya CRX2/CRX3)"
+      ));
+    }
+  };
+  if zip_offset >= bytes.len() || bytes.get(zip_offset..zip_offset + 2) != Some(b"PK".as_slice()) {
+    return Err("Paket .crx rusak: arsip ZIP di dalamnya tidak ditemukan".to_string());
+  }
+  Ok(Some(CrxPackage {
+    zip_offset,
+    chrome_id,
+  }))
+}
+
+/// Some hand-packed extensions ship a manifest with `//` comments or
+/// trailing commas (Chrome's own parser tolerates both in practice).
+/// Strip those outside string literals so serde_json can read it.
+fn sanitize_manifest_json(raw: &str) -> String {
+  let chars: Vec<char> = raw.chars().collect();
+  let mut out = String::with_capacity(raw.len());
+  let mut i = 0usize;
+  let mut in_string = false;
+  while i < chars.len() {
+    let c = chars[i];
+    if in_string {
+      out.push(c);
+      if c == '\\' && i + 1 < chars.len() {
+        out.push(chars[i + 1]);
+        i += 2;
+        continue;
+      }
+      if c == '"' {
+        in_string = false;
+      }
+      i += 1;
+      continue;
+    }
+    match c {
+      '"' => {
+        in_string = true;
+        out.push(c);
+        i += 1;
+      }
+      '/' if chars.get(i + 1) == Some(&'/') => {
+        while i < chars.len() && chars[i] != '\n' {
+          i += 1;
+        }
+      }
+      '/' if chars.get(i + 1) == Some(&'*') => {
+        i += 2;
+        while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+          i += 1;
+        }
+        i = (i + 2).min(chars.len());
+      }
+      ',' => {
+        // Drop trailing commas before `}` or `]`.
+        let mut j = i + 1;
+        while j < chars.len() && chars[j].is_whitespace() {
+          j += 1;
+        }
+        if j < chars.len() && (chars[j] == '}' || chars[j] == ']') {
+          i += 1;
+        } else {
+          out.push(c);
+          i += 1;
+        }
+      }
+      _ => {
+        out.push(c);
+        i += 1;
+      }
+    }
+  }
+  out
+}
+
+fn parse_manifest_json(bytes: &[u8]) -> Result<serde_json::Value, String> {
+  let text = String::from_utf8_lossy(bytes);
+  let text = text.trim_start_matches('\u{feff}');
+  if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
+    return Ok(value);
+  }
+  serde_json::from_str::<serde_json::Value>(&sanitize_manifest_json(text))
+    .map_err(|e| format!("manifest.json tidak valid: {e}"))
+}
+
+/// Extract a Chrome Web Store extension id from a store page URL
+/// (`chromewebstore.google.com/detail/<slug>/<id>` or the legacy
+/// `chrome.google.com/webstore/detail/...`), an update-endpoint URL, or a
+/// bare 32-char id. Returns `None` for anything else.
+pub fn parse_web_store_id(input: &str) -> Option<String> {
+  let trimmed = input.trim();
+  if is_chrome_extension_id(trimmed) {
+    return Some(trimmed.to_string());
+  }
+  let parsed = url::Url::parse(trimmed).ok()?;
+  let host = parsed.host_str()?.to_ascii_lowercase();
+  if host == "chromewebstore.google.com" || host == "chrome.google.com" {
+    let segments: Vec<&str> = parsed
+      .path_segments()
+      .map(|segments| segments.collect())
+      .unwrap_or_default();
+    if segments.first() == Some(&"detail")
+      || (segments.first() == Some(&"webstore") && segments.get(1) == Some(&"detail"))
+    {
+      if let Some(id) = segments.iter().rev().find(|s| is_chrome_extension_id(s)) {
+        return Some((*id).to_string());
+      }
+    }
+    return None;
+  }
+  if host == "clients2.google.com" {
+    // Update endpoint URL pasted directly: x=id%3D<id>%26uc
+    for (key, value) in parsed.query_pairs() {
+      if key == "x" {
+        for part in value.split('&') {
+          if let Some(id) = part.strip_prefix("id=") {
+            if is_chrome_extension_id(id) {
+              return Some(id.to_string());
+            }
+          }
+        }
+      }
+    }
+  }
+  None
+}
+
+/// Official Google update endpoint that serves the signed `.crx` package
+/// for a Web Store extension id (same one Chrome itself uses).
+pub fn web_store_crx_url(chrome_id: &str) -> String {
+  format!(
+    "https://clients2.google.com/service/update2/crx?response=redirect\
+     &prodversion=144.0.0.0&acceptformat=crx2,crx3\
+     &x=id%3D{chrome_id}%26installsource%3Dondemand%26uc"
+  )
+}
+
+/// Install (or replace) an extension from raw `.zip` or `.crx` bytes.
+/// `file_name` is only used as a fallback display name. The package format
+/// is sniffed from the magic bytes, not the file name, because Android's
+/// file picker often hands over files with a wrong/missing MIME type and
+/// users rename `.crx` downloads to `.zip` (and vice versa).
+pub fn install_extension_package_bytes(
   app_data_dir: &Path,
   file_name: &str,
   bytes: &[u8],
+  source_url: Option<&str>,
 ) -> Result<BrowserExtensionMeta, String> {
   if bytes.is_empty() {
-    return Err("File .zip kosong".to_string());
+    return Err("File ekstensi kosong".to_string());
   }
   if bytes.len() > MAX_ZIP_BYTES {
     return Err(format!(
-      "File .zip terlalu besar (maks {} MB)",
+      "File ekstensi terlalu besar (maks {} MB)",
       MAX_ZIP_BYTES / 1024 / 1024
     ));
   }
-  let mut archive = zip::ZipArchive::new(Cursor::new(bytes.to_vec()))
-    .map_err(|e| format!("File bukan .zip yang valid: {e}"))?;
+  let (zip_bytes, chrome_id) = match parse_crx_package(bytes)? {
+    Some(crx) => (&bytes[crx.zip_offset..], crx.chrome_id),
+    None => {
+      if bytes.len() < 4 || &bytes[..2] != b"PK" {
+        let looks_html = bytes
+          .iter()
+          .take(256)
+          .filter(|b| !b.is_ascii_whitespace())
+          .take(1)
+          .any(|b| *b == b'<');
+        if looks_html {
+          return Err(
+            "Server mengembalikan halaman HTML, bukan paket ekstensi (.zip/.crx). \
+             Periksa URL-nya, atau tempel URL halaman Chrome Web Store-nya."
+              .to_string(),
+          );
+        }
+        return Err(
+          "File bukan paket ekstensi yang valid: pilih file .zip atau .crx \
+           yang berisi manifest.json"
+            .to_string(),
+        );
+      }
+      (bytes, None)
+    }
+  };
+  let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes.to_vec()))
+    .map_err(|e| format!("Paket ekstensi rusak (arsip ZIP tidak valid): {e}"))?;
   if archive.len() > MAX_FILES {
     return Err(format!("Terlalu banyak file di dalam .zip (maks {MAX_FILES})"));
   }
@@ -404,8 +729,7 @@ pub fn install_extension_zip_bytes(
 
   let manifest_bytes = read_entry(&mut archive, "manifest.json")
     .ok_or_else(|| "Gagal membaca manifest.json".to_string())?;
-  let manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes)
-    .map_err(|e| format!("manifest.json tidak valid: {e}"))?;
+  let manifest: serde_json::Value = parse_manifest_json(&manifest_bytes)?;
   let manifest_version = manifest
     .get("manifest_version")
     .and_then(|v| v.as_u64())
@@ -431,7 +755,7 @@ pub fn install_extension_zip_bytes(
         if file == "messages.json" {
           if let Some(raw) = read_entry(&mut archive, rel) {
             if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&raw) {
-              locales.insert(locale.to_string(), parsed);
+              locales.insert(locale.replace('-', "_").to_ascii_lowercase(), parsed);
             }
           }
         }
@@ -479,6 +803,17 @@ pub fn install_extension_zip_bytes(
     .unwrap_or(false);
   if has_background {
     warnings.push("background_unsupported".to_string());
+  }
+  let has_popup = ["action", "browser_action", "page_action"]
+    .iter()
+    .any(|key| {
+      manifest
+        .get(key)
+        .and_then(|a| a.get("default_popup"))
+        .is_some()
+    });
+  if has_popup {
+    warnings.push("popup_unsupported".to_string());
   }
   if content_scripts.is_empty() {
     warnings.push("no_content_scripts".to_string());
@@ -587,6 +922,8 @@ pub fn install_extension_zip_bytes(
     icon_data_url,
     warnings,
     installed_at_ms: now_ms(),
+    chrome_id,
+    source_url: source_url.map(|u| u.to_string()),
   };
   if let Err(err) = write_meta(&tmp_dir, &meta) {
     let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -612,46 +949,135 @@ pub fn install_extension_zip_base64(
   // Reject oversized payloads before allocating the decoded buffer.
   if payload.len() > (MAX_ZIP_BYTES / 3 + 1) * 4 + 1024 {
     return Err(format!(
-      "File .zip terlalu besar (maks {} MB)",
+      "File ekstensi terlalu besar (maks {} MB)",
       MAX_ZIP_BYTES / 1024 / 1024
     ));
   }
   let bytes = base64::engine::general_purpose::STANDARD
     .decode(payload)
     .map_err(|e| format!("Data file tidak valid (base64): {e}"))?;
-  install_extension_zip_bytes(app_data_dir, file_name, &bytes)
+  install_extension_package_bytes(app_data_dir, file_name, &bytes, None)
 }
 
-pub async fn install_extension_from_url(
+/// Chunked file install used by the Android file picker flow.
+///
+/// Sending a whole extension as one base64 string through the Tauri IPC
+/// bridge means several multi-megabyte copies in the manager WebView
+/// (ArrayBuffer + binary string + base64 + JSON), which is exactly where
+/// installs from a phone used to die silently. The frontend now streams
+/// the picked file in ~384 KB slices; each chunk is appended to a temp
+/// file here and the last chunk triggers the real install.
+///
+/// `offset` is the byte offset of this chunk in the original file; it must
+/// match the temp file length, so a dropped/reordered chunk fails loudly
+/// instead of producing a corrupt package. Returns `Ok(None)` for
+/// intermediate chunks and the installed meta for the final chunk.
+pub fn append_extension_upload_chunk(
   app_data_dir: &Path,
-  url: &str,
-) -> Result<BrowserExtensionMeta, String> {
-  let parsed = url::Url::parse(url.trim()).map_err(|_| "URL tidak valid".to_string())?;
-  if parsed.scheme() != "https" {
-    return Err("Hanya URL https yang diizinkan".to_string());
+  upload_id: &str,
+  file_name: &str,
+  offset: u64,
+  chunk_base64: &str,
+  is_last: bool,
+) -> Result<Option<BrowserExtensionMeta>, String> {
+  let valid_id = (8..=64).contains(&upload_id.len())
+    && upload_id
+      .chars()
+      .all(|c| c.is_ascii_alphanumeric() || c == '-');
+  if !valid_id {
+    return Err("ID unggahan tidak valid".to_string());
   }
-  if parsed.host_str().map(|h| h.is_empty()).unwrap_or(true) {
-    return Err("URL tidak valid".to_string());
+  // One chunk may decode to at most 1 MiB; the frontend sends 384 KiB.
+  if chunk_base64.len() > 1024 * 1024 * 4 / 3 + 1024 {
+    return Err("Potongan file terlalu besar".to_string());
   }
-  let file_name = parsed
-    .path_segments()
-    .and_then(|mut segments| segments.next_back())
-    .filter(|s| !s.is_empty())
-    .unwrap_or("extension.zip")
-    .to_string();
+  let chunk = base64::engine::general_purpose::STANDARD
+    .decode(chunk_base64.trim())
+    .map_err(|e| format!("Data file tidak valid (base64): {e}"))?;
 
+  let root = extensions_root(app_data_dir);
+  let uploads = root.join(".uploads");
+  std::fs::create_dir_all(&uploads)
+    .map_err(|e| format!("Gagal menyiapkan folder unggahan: {e}"))?;
+  // Best-effort cleanup of abandoned uploads older than an hour.
+  if let Ok(entries) = std::fs::read_dir(&uploads) {
+    for entry in entries.flatten() {
+      let stale = entry
+        .metadata()
+        .and_then(|m| m.modified())
+        .map(|t| t.elapsed().map(|d| d.as_secs() > 3600).unwrap_or(false))
+        .unwrap_or(false);
+      if stale {
+        let _ = std::fs::remove_file(entry.path());
+      }
+    }
+  }
+  let part_path = uploads.join(format!("{upload_id}.part"));
+  if offset == 0 {
+    let _ = std::fs::remove_file(&part_path);
+  }
+  let current_len = std::fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+  if current_len != offset {
+    let _ = std::fs::remove_file(&part_path);
+    return Err(
+      "Urutan potongan file tidak sesuai, unggahan dibatalkan. Coba pilih file lagi."
+        .to_string(),
+    );
+  }
+  if offset + chunk.len() as u64 > MAX_ZIP_BYTES as u64 {
+    let _ = std::fs::remove_file(&part_path);
+    return Err(format!(
+      "File ekstensi terlalu besar (maks {} MB)",
+      MAX_ZIP_BYTES / 1024 / 1024
+    ));
+  }
+  {
+    use std::io::Write as _;
+    let mut file = std::fs::OpenOptions::new()
+      .create(true)
+      .append(true)
+      .open(&part_path)
+      .map_err(|e| format!("Gagal menulis file sementara: {e}"))?;
+    file
+      .write_all(&chunk)
+      .map_err(|e| format!("Gagal menulis file sementara: {e}"))?;
+  }
+  if !is_last {
+    return Ok(None);
+  }
+  let bytes = std::fs::read(&part_path)
+    .map_err(|e| format!("Gagal membaca file yang diunggah: {e}"))?;
+  let _ = std::fs::remove_file(&part_path);
+  install_extension_package_bytes(app_data_dir, file_name, &bytes, None).map(Some)
+}
+
+async fn download_package_bytes(url: &str) -> Result<Vec<u8>, String> {
   let client = crate::platform::new_reqwest_client_builder()
-    .timeout(std::time::Duration::from_secs(60))
-    .redirect(reqwest::redirect::Policy::limited(5))
+    .timeout(std::time::Duration::from_secs(90))
+    .redirect(reqwest::redirect::Policy::limited(8))
+    .user_agent(
+      "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 \
+       (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
+    )
     .build()
     .map_err(|e| format!("Gagal menyiapkan unduhan: {e}"))?;
   let mut resp = client
-    .get(parsed)
+    .get(url)
+    .header(reqwest::header::ACCEPT, "application/x-chrome-extension,application/zip,*/*")
     .send()
     .await
     .map_err(|e| format!("Gagal mengunduh ekstensi: {e}"))?;
   if resp.url().scheme() != "https" {
     return Err("URL diarahkan ke non-https, instalasi dibatalkan".to_string());
+  }
+  if resp.status().as_u16() == 204 {
+    // The Google update endpoint answers 204 when it has no package for
+    // the id (unknown id, delisted, or needs a newer Chrome version).
+    return Err(
+      "Google tidak menyediakan paket untuk ekstensi ini (ID tidak ditemukan, \
+       sudah dihapus dari Chrome Web Store, atau butuh versi Chrome lebih baru)"
+        .to_string(),
+    );
   }
   if !resp.status().is_success() {
     return Err(format!("Unduhan gagal: HTTP {}", resp.status().as_u16()));
@@ -659,7 +1085,7 @@ pub async fn install_extension_from_url(
   if let Some(len) = resp.content_length() {
     if len > MAX_ZIP_BYTES as u64 {
       return Err(format!(
-        "File .zip terlalu besar (maks {} MB)",
+        "File ekstensi terlalu besar (maks {} MB)",
         MAX_ZIP_BYTES / 1024 / 1024
       ));
     }
@@ -672,13 +1098,67 @@ pub async fn install_extension_from_url(
   {
     if bytes.len() + chunk.len() > MAX_ZIP_BYTES {
       return Err(format!(
-        "File .zip terlalu besar (maks {} MB)",
+        "File ekstensi terlalu besar (maks {} MB)",
         MAX_ZIP_BYTES / 1024 / 1024
       ));
     }
     bytes.extend_from_slice(&chunk);
   }
-  install_extension_zip_bytes(app_data_dir, &file_name, &bytes)
+  if bytes.is_empty() {
+    return Err("Unduhan kosong, server tidak mengirim paket ekstensi".to_string());
+  }
+  Ok(bytes)
+}
+
+/// Install from a URL. Accepts:
+/// - a Chrome Web Store page URL (or bare extension id): the signed `.crx`
+///   is downloaded from Google's official update endpoint;
+/// - a direct https URL to a `.zip`/`.crx` package.
+pub async fn install_extension_from_url(
+  app_data_dir: &Path,
+  url: &str,
+) -> Result<BrowserExtensionMeta, String> {
+  let trimmed = url.trim();
+  if let Some(chrome_id) = parse_web_store_id(trimmed) {
+    let bytes = download_package_bytes(&web_store_crx_url(&chrome_id)).await?;
+    // Verify Google actually sent the package we asked for.
+    if let Some(crx) = parse_crx_package(&bytes)? {
+      if let Some(sent_id) = crx.chrome_id {
+        if sent_id != chrome_id {
+          return Err(format!(
+            "Paket yang diunduh tidak cocok dengan ID yang diminta ({sent_id} != {chrome_id})"
+          ));
+        }
+      }
+    }
+    let source_url = format!("https://chromewebstore.google.com/detail/{chrome_id}");
+    return install_extension_package_bytes(
+      app_data_dir,
+      &format!("{chrome_id}.crx"),
+      &bytes,
+      Some(&source_url),
+    );
+  }
+
+  let parsed = url::Url::parse(trimmed).map_err(|_| {
+    "URL tidak valid. Tempel URL halaman Chrome Web Store, ID ekstensi, \
+     atau URL https langsung ke file .zip/.crx"
+      .to_string()
+  })?;
+  if parsed.scheme() != "https" {
+    return Err("Hanya URL https yang diizinkan".to_string());
+  }
+  if parsed.host_str().map(|h| h.is_empty()).unwrap_or(true) {
+    return Err("URL tidak valid".to_string());
+  }
+  let file_name = parsed
+    .path_segments()
+    .and_then(|mut segments| segments.next_back())
+    .filter(|s| !s.is_empty())
+    .unwrap_or("extension.zip")
+    .to_string();
+  let bytes = download_package_bytes(trimmed).await?;
+  install_extension_package_bytes(app_data_dir, &file_name, &bytes, Some(trimmed))
 }
 
 /// Read a file inside an extension dir, refusing paths that escape it.
@@ -757,10 +1237,106 @@ fn collect_resources(dir: &Path, budget: &mut usize) -> HashMap<String, String> 
 /// Build the JS that injects every enabled extension's content scripts into a
 /// page. Returns an empty string when nothing is enabled.
 ///
-/// Desktop: used as a webview `initialization_script`, so `document_start`
-/// really runs before page scripts. Mobile: evaluated from `onPageFinished`
-/// by the account-session plugin, so `document_start` is best-effort and in
-/// practice runs right after the page finished loading.
+/// Desktop: used as a webview `initialization_script`. Android: registered
+/// with `WebViewCompat.addDocumentStartJavaScript` (plus an `onPageFinished`
+/// re-evaluation fallback for parked/restored pages). iOS: an
+/// atDocumentStart `WKUserScript`. So `document_start` really runs before
+/// page scripts on every platform that supports document-start injection;
+/// on older Android WebViews without it, the `onPageFinished` fallback
+/// still runs the scripts right after load.
+
+/// Flatten `_locales/<locale>/messages.json` into `{ key: message }` for
+/// the `chrome.i18n.getMessage` shim. Named placeholders (`$NAME$`) are
+/// pre-substituted with their `content` (usually `$1`, `$2`, ...) so the
+/// runtime only has to handle positional substitutions.
+fn load_i18n_messages(dir: &Path) -> HashMap<String, String> {
+  let manifest = read_extension_file(dir, "manifest.json")
+    .and_then(|raw| parse_manifest_json(&raw).ok());
+  let default_locale = manifest
+    .as_ref()
+    .and_then(|m| m.get("default_locale"))
+    .and_then(|v| v.as_str())
+    .map(|s| s.replace('-', "_").to_ascii_lowercase());
+  let locales_dir = dir.join("_locales");
+  let Ok(entries) = std::fs::read_dir(&locales_dir) else {
+    return HashMap::new();
+  };
+  // Prefer default_locale, then English, then Indonesian, then anything.
+  let mut candidates: Vec<(i32, PathBuf)> = Vec::new();
+  for entry in entries.flatten() {
+    let path = entry.path();
+    if !path.is_dir() {
+      continue;
+    }
+    let name = entry
+      .file_name()
+      .to_string_lossy()
+      .replace('-', "_")
+      .to_ascii_lowercase();
+    let rank = if Some(&name) == default_locale.as_ref() {
+      0
+    } else if name == "en" || name.starts_with("en_") {
+      1
+    } else if name == "id" || name.starts_with("id_") {
+      2
+    } else {
+      3
+    };
+    candidates.push((rank, path.join("messages.json")));
+  }
+  candidates.sort_by_key(|(rank, _)| *rank);
+  for (_, messages_path) in candidates {
+    let Ok(raw) = std::fs::read(&messages_path) else {
+      continue;
+    };
+    if raw.len() > 256 * 1024 {
+      continue;
+    }
+    let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+      continue;
+    };
+    let Some(obj) = parsed.as_object() else {
+      continue;
+    };
+    let mut out = HashMap::new();
+    let mut total = 0usize;
+    for (key, value) in obj {
+      let Some(message) = value.get("message").and_then(|m| m.as_str()) else {
+        continue;
+      };
+      let mut text = message.to_string();
+      if let Some(placeholders) = value.get("placeholders").and_then(|v| v.as_object()) {
+        for (name, spec) in placeholders {
+          if let Some(content) = spec.get("content").and_then(|c| c.as_str()) {
+            // Placeholder names are case-insensitive in Chrome.
+            let needle = format!("${}$", name.to_ascii_lowercase());
+            let mut replaced = String::with_capacity(text.len());
+            let lower = text.to_ascii_lowercase();
+            let mut start = 0usize;
+            while let Some(pos) = lower[start..].find(&needle) {
+              let abs = start + pos;
+              replaced.push_str(&text[start..abs]);
+              replaced.push_str(content);
+              start = abs + needle.len();
+            }
+            replaced.push_str(&text[start..]);
+            text = replaced;
+          }
+        }
+      }
+      total += key.len() + text.len();
+      if total > 128 * 1024 {
+        break;
+      }
+      out.insert(key.clone(), text);
+    }
+    if !out.is_empty() {
+      return out;
+    }
+  }
+  HashMap::new()
+}
+
 pub fn build_extension_runtime_js(app_data_dir: &Path) -> String {
   let root = extensions_root(app_data_dir);
   let mut payload: Vec<serde_json::Value> = Vec::new();
@@ -805,9 +1381,31 @@ pub fn build_extension_runtime_js(app_data_dir: &Path) -> String {
       if js_files.is_empty() && css_files.is_empty() {
         continue;
       }
+      // Content hash: the runtime's already-injected guard keys on this,
+      // so reinstalling/updating an extension re-runs its new code on an
+      // already-open (parked) account page instead of being skipped.
+      let mut hasher = Sha256::new();
+      hasher.update(meta.version.as_bytes());
+      for pattern in &script.matches {
+        hasher.update(pattern.as_bytes());
+        hasher.update(b"\0");
+      }
+      for file in js_files.iter().chain(css_files.iter()) {
+        if let Some(code) = file.get("code").and_then(|c| c.as_str()) {
+          hasher.update(code.as_bytes());
+          hasher.update(b"\0");
+        }
+      }
+      let digest = hasher.finalize();
+      let hash: String = digest[..6].iter().map(|b| format!("{b:02x}")).collect();
       scripts.push(serde_json::json!({
         "matches": script.matches,
+        "excludeMatches": script.exclude_matches,
+        "includeGlobs": script.include_globs,
+        "excludeGlobs": script.exclude_globs,
         "runAt": script.run_at,
+        "allFrames": script.all_frames,
+        "hash": hash,
         "js": js_files,
         "css": css_files,
       }));
@@ -818,11 +1416,13 @@ pub fn build_extension_runtime_js(app_data_dir: &Path) -> String {
     let resources = collect_resources(&dir, &mut resource_budget);
     payload.push(serde_json::json!({
       "id": meta.id,
+      "chromeId": meta.chrome_id,
       "name": meta.name,
       "version": meta.version,
       "manifestVersion": meta.manifest_version,
       "scripts": scripts,
       "resources": resources,
+      "messages": load_i18n_messages(&dir),
     }));
   }
 
@@ -835,17 +1435,17 @@ pub fn build_extension_runtime_js(app_data_dir: &Path) -> String {
   EXTENSION_RUNTIME_JS.replace("__MAAM_EXT_DATA__", &data)
 }
 
-/// Merge the extension runtime into the mobile `desktop_bridge_script`
-/// channel so extensions are delivered even when no remote-control host is
-/// online. Returns `None` only when there is nothing to inject at all.
+/// Extension runtime for the mobile account WebView, delivered on its own
+/// channel (`extension_script`) so Android can register it as a
+/// document-start script and iOS as an atDocumentStart user script.
+/// `None` when no enabled extension has content scripts.
 #[cfg(mobile)]
-pub fn merge_into_bridge_script(bridge: Option<String>, app_data_dir: &Path) -> Option<String> {
+pub fn extension_script_option(app_data_dir: &Path) -> Option<String> {
   let ext_js = build_extension_runtime_js(app_data_dir);
-  match (bridge, ext_js.is_empty()) {
-    (Some(bridge), false) => Some(format!("{bridge}\n{ext_js}")),
-    (Some(bridge), true) => Some(bridge),
-    (None, false) => Some(ext_js),
-    (None, true) => None,
+  if ext_js.is_empty() {
+    None
+  } else {
+    Some(ext_js)
   }
 }
 
@@ -854,7 +1454,49 @@ const EXTENSION_RUNTIME_JS: &str = r#"
   const EXTS = __MAAM_EXT_DATA__;
   if (!Array.isArray(EXTS) || EXTS.length === 0) return;
   const root = window.__maamBrowserExtensions ||
-    (window.__maamBrowserExtensions = { injected: Object.create(null), listeners: Object.create(null) });
+    (window.__maamBrowserExtensions = {
+      injected: Object.create(null),
+      listeners: Object.create(null),
+      currentChrome: null,
+      originalChrome: undefined,
+      chromeHooked: false,
+      historyHooked: false,
+      onUrlChange: null,
+    });
+
+  // Many content scripts read `window.chrome` instead of the bare `chrome`
+  // global. Expose the currently-executing extension's shim there without
+  // permanently clobbering a page-provided `window.chrome`: outside
+  // extension execution the getter returns the original value.
+  if (!root.chromeHooked) {
+    root.chromeHooked = true;
+    try {
+      const descriptor = Object.getOwnPropertyDescriptor(window, 'chrome');
+      if (!descriptor || descriptor.configurable) {
+        root.originalChrome = window.chrome;
+        Object.defineProperty(window, 'chrome', {
+          configurable: true,
+          enumerable: true,
+          get() {
+            return root.currentChrome || root.originalChrome;
+          },
+          set(value) {
+            root.originalChrome = value;
+          },
+        });
+      }
+    } catch (_) {}
+  }
+
+  function withChrome(shim, fn) {
+    const previous = root.currentChrome;
+    root.currentChrome = shim;
+    try {
+      return fn();
+    } finally {
+      root.currentChrome = previous;
+    }
+  }
 
   function globToRegExp(glob) {
     const escaped = String(glob).replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
@@ -892,6 +1534,23 @@ const EXTENSION_RUNTIME_JS: &str = r#"
     } catch (_) {
       return false;
     }
+  }
+
+  function scriptMatchesUrl(script, url) {
+    if (!script.matches.some((pattern) => matchPattern(pattern, url))) return false;
+    if ((script.excludeMatches || []).some((pattern) => matchPattern(pattern, url))) {
+      return false;
+    }
+    const href = url.href;
+    const includeGlobs = script.includeGlobs || [];
+    if (includeGlobs.length > 0 &&
+        !includeGlobs.some((glob) => globToRegExp(glob).test(href))) {
+      return false;
+    }
+    if ((script.excludeGlobs || []).some((glob) => globToRegExp(glob).test(href))) {
+      return false;
+    }
+    return true;
   }
 
   function makeStorageArea(extId, area) {
@@ -952,14 +1611,31 @@ const EXTENSION_RUNTIME_JS: &str = r#"
         try { size = (localStorage.getItem(ns) || '').length; } catch (_) {}
         return finish(size, callback);
       },
+      setAccessLevel(options, callback) {
+        return finish(undefined, callback);
+      },
+    };
+  }
+
+  function makeEvent() {
+    const fns = [];
+    return {
+      addListener(fn) { if (typeof fn === 'function' && !fns.includes(fn)) fns.push(fn); },
+      removeListener(fn) {
+        const idx = fns.indexOf(fn);
+        if (idx >= 0) fns.splice(idx, 1);
+      },
+      hasListener(fn) { return fns.includes(fn); },
+      hasListeners() { return fns.length > 0; },
     };
   }
 
   function makeChrome(ext) {
     const listeners = root.listeners[ext.id] || (root.listeners[ext.id] = []);
     const local = makeStorageArea(ext.id, 'local');
+    const runtimeId = ext.chromeId || ext.id;
     const runtime = {
-      id: ext.id,
+      id: runtimeId,
       lastError: null,
       getURL(path) {
         const clean = String(path || '').replace(/^\/+/, '');
@@ -980,7 +1656,8 @@ const EXTENSION_RUNTIME_JS: &str = r#"
         if (typeof args[args.length - 1] === 'function') callback = args.pop();
         // sendMessage(message[, cb]) or sendMessage(extensionId, message[, cb])
         const message = args.length > 1 ? args[1] : args[0];
-        const sender = { id: ext.id, url: location.href };
+        const sender = { id: runtimeId, url: location.href };
+        const shim = this && this.__maamShim ? this.__maamShim : null;
         return new Promise((resolve) => {
           let settled = false;
           const done = (value) => {
@@ -992,7 +1669,8 @@ const EXTENSION_RUNTIME_JS: &str = r#"
           let keepOpen = false;
           for (const listener of listeners.slice()) {
             try {
-              const returned = listener(message, sender, done);
+              const invoke = () => listener(message, sender, done);
+              const returned = shim ? withChrome(shim, invoke) : invoke();
               if (returned === true) keepOpen = true;
               if (returned && typeof returned.then === 'function') {
                 keepOpen = true;
@@ -1013,42 +1691,89 @@ const EXTENSION_RUNTIME_JS: &str = r#"
           if (idx >= 0) listeners.splice(idx, 1);
         },
         hasListener(fn) { return listeners.includes(fn); },
+        hasListeners() { return listeners.length > 0; },
       },
-      onInstalled: { addListener() {}, removeListener() {}, hasListener() { return false; } },
-      onStartup: { addListener() {}, removeListener() {}, hasListener() { return false; } },
+      // No background worker exists to connect to or receive these; the
+      // stubs keep top-level registration code from crashing the script.
+      onMessageExternal: makeEvent(),
+      onConnect: makeEvent(),
+      onConnectExternal: makeEvent(),
+      onInstalled: makeEvent(),
+      onStartup: makeEvent(),
       connect() {
-        throw new Error('chrome.runtime.connect is not supported in the Muse Multi App WebView subset');
+        throw new Error('chrome.runtime.connect is not supported in the Muse Multi App WebView subset (no background worker)');
       },
     };
-    return {
+    const messages = ext.messages || {};
+    const shim = {
       runtime,
       storage: {
         local,
-        // Subset: sync storage shares the local implementation.
+        // Subset: sync/session storage share the local implementation
+        // (per account-page origin, via localStorage).
         sync: local,
-        onChanged: { addListener() {}, removeListener() {}, hasListener() { return false; } },
+        session: makeStorageArea(ext.id, 'session'),
+        onChanged: makeEvent(),
       },
       i18n: {
-        getMessage() { return ''; },
+        getMessage(key, substitutions) {
+          const template = messages[key];
+          if (typeof template !== 'string') return '';
+          const subs = substitutions == null
+            ? []
+            : Array.isArray(substitutions) ? substitutions : [substitutions];
+          return template.replace(/\$(?:\$|([1-9]))/g, (whole, index) => {
+            if (whole === '$$') return '$';
+            const value = subs[Number(index) - 1];
+            return value == null ? '' : String(value);
+          });
+        },
         getUILanguage() { return navigator.language || 'id'; },
+        getAcceptLanguages(callback) {
+          const langs = navigator.languages ? Array.from(navigator.languages) : [navigator.language || 'id'];
+          if (typeof callback === 'function') queueMicrotask(() => callback(langs));
+          return Promise.resolve(langs);
+        },
+      },
+      extension: {
+        getURL: runtime.getURL,
+        onMessage: runtime.onMessage,
+        lastError: null,
+        inIncognitoContext: false,
       },
     };
+    runtime.__maamShim = shim;
+    return shim;
   }
 
   function runScript(ext, scriptIndex, script) {
-    const guardKey = ext.id + ':' + scriptIndex + ':' + location.href;
-    if (root.injected[guardKey]) return;
+    if (window.top !== window && !script.allFrames) return;
     let url;
     try { url = new URL(location.href); } catch (_) { return; }
-    if (!script.matches.some((pattern) => matchPattern(pattern, url))) return;
+    if (!scriptMatchesUrl(script, url)) return;
+    // Keyed by content hash so an updated/reinstalled extension runs its
+    // new code even on an already-open page, while the same code never
+    // runs twice for the same URL in one document.
+    const guardKey = ext.id + ':' + (script.hash || scriptIndex) + ':' + location.href;
+    if (root.injected[guardKey]) return;
     root.injected[guardKey] = true;
 
     for (const css of script.css || []) {
       try {
+        const marker = ext.id + ':' + (script.hash || scriptIndex) + ':' + css.path;
+        if (document.querySelector('style[data-maam-extension-css="' + marker + '"]')) continue;
         const style = document.createElement('style');
         style.setAttribute('data-maam-extension', ext.id);
+        style.setAttribute('data-maam-extension-css', marker);
         style.textContent = css.code;
-        (document.head || document.documentElement).appendChild(style);
+        const parent = document.head || document.documentElement;
+        if (parent) {
+          parent.appendChild(style);
+        } else {
+          document.addEventListener('DOMContentLoaded', () => {
+            (document.head || document.documentElement).appendChild(style);
+          }, { once: true });
+        }
       } catch (err) {
         console.warn('[Muse Multi App extension]', ext.name, css.path, err);
       }
@@ -1058,7 +1783,7 @@ const EXTENSION_RUNTIME_JS: &str = r#"
       try {
         const fn = new Function('chrome', 'browser',
           file.code + '\n//# sourceURL=maam-extension://' + ext.id + '/' + file.path);
-        fn(chromeShim, chromeShim);
+        withChrome(chromeShim, () => fn(chromeShim, chromeShim));
       } catch (err) {
         console.warn('[Muse Multi App extension]', ext.name, file.path, err);
       }
@@ -1092,12 +1817,264 @@ const EXTENSION_RUNTIME_JS: &str = r#"
     }
   }
 
-  for (const ext of EXTS) {
-    (ext.scripts || []).forEach((script, index) => {
-      try { schedule(ext, index, script); } catch (err) {
-        console.warn('[Muse Multi App extension]', ext.name, err);
-      }
-    });
+  function checkAll() {
+    for (const ext of EXTS) {
+      (ext.scripts || []).forEach((script, index) => {
+        try { schedule(ext, index, script); } catch (err) {
+          console.warn('[Muse Multi App extension]', ext.name, err);
+        }
+      });
+    }
   }
+
+  // Account pages are SPAs: a route change can move into (or out of) a
+  // content script's match patterns without a document reload. Re-check
+  // on history navigation; the hash+URL guard prevents double injection.
+  root.onUrlChange = checkAll;
+  if (!root.historyHooked) {
+    root.historyHooked = true;
+    try {
+      const notify = () => {
+        const handler = root.onUrlChange;
+        if (handler) queueMicrotask(handler);
+      };
+      for (const method of ['pushState', 'replaceState']) {
+        const original = history[method];
+        if (typeof original === 'function') {
+          history[method] = function () {
+            const result = original.apply(this, arguments);
+            notify();
+            return result;
+          };
+        }
+      }
+      window.addEventListener('popstate', notify);
+      window.addEventListener('hashchange', notify);
+    } catch (_) {}
+  }
+
+  checkAll();
 })();
 "#;
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use std::io::Write as _;
+
+  fn make_zip(files: &[(&str, &str)]) -> Vec<u8> {
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default();
+    for (name, content) in files {
+      writer.start_file(*name, options).unwrap();
+      writer.write_all(content.as_bytes()).unwrap();
+    }
+    writer.finish().unwrap().into_inner()
+  }
+
+  fn sample_zip() -> Vec<u8> {
+    make_zip(&[
+      (
+        "manifest.json",
+        r#"{
+          // a comment Chrome tolerates
+          "manifest_version": 3,
+          "name": "__MSG_appName__",
+          "version": "1.2.3",
+          "default_locale": "en",
+          "action": { "default_popup": "popup.html" },
+          "background": { "service_worker": "bg.js" },
+          "content_scripts": [{
+            "matches": ["*://*.claude.ai/*"],
+            "exclude_matches": ["*://claude.ai/logout*"],
+            "js": ["content.js"],
+            "css": ["content.css"],
+            "run_at": "document_start",
+          }],
+        }"#,
+      ),
+      ("content.js", "window.__sampleExt = true;"),
+      ("content.css", "body { outline: 1px solid red; }"),
+      (
+        "_locales/en/messages.json",
+        r#"{"appName": {"message": "Sample Ext"}, "greeting": {"message": "Hi $NAME$", "placeholders": {"name": {"content": "$1"}}}}"#,
+      ),
+    ])
+  }
+
+  fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+      "maam-ext-test-{tag}-{}-{}",
+      std::process::id(),
+      now_ms()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+  }
+
+  #[test]
+  fn installs_zip_with_tolerant_manifest_and_warnings() {
+    let dir = temp_dir("zip");
+    let meta = install_extension_package_bytes(&dir, "sample.zip", &sample_zip(), None).unwrap();
+    assert_eq!(meta.name, "Sample Ext");
+    assert_eq!(meta.version, "1.2.3");
+    assert_eq!(meta.content_scripts.len(), 1);
+    assert_eq!(
+      meta.content_scripts[0].exclude_matches,
+      vec!["*://claude.ai/logout*".to_string()]
+    );
+    assert!(meta.warnings.contains(&"background_unsupported".to_string()));
+    assert!(meta.warnings.contains(&"popup_unsupported".to_string()));
+    assert!(meta.chrome_id.is_none());
+    let runtime = build_extension_runtime_js(&dir);
+    assert!(runtime.contains("window.__sampleExt = true;"));
+    assert!(runtime.contains("Hi $1"));
+    assert!(runtime.contains("excludeMatches"));
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  fn wrap_crx3(zip_bytes: &[u8], crx_id: &[u8; 16]) -> Vec<u8> {
+    // SignedData { crx_id: field 1 } inside CrxFileHeader field 10000.
+    let mut signed = vec![0x0a, 16];
+    signed.extend_from_slice(crx_id);
+    let mut header = Vec::new();
+    // tag for field 10000, wire type 2: varint (10000 << 3) | 2 = 80002
+    let mut tag = 80002u64;
+    loop {
+      let mut byte = (tag & 0x7f) as u8;
+      tag >>= 7;
+      if tag > 0 {
+        byte |= 0x80;
+      }
+      header.push(byte);
+      if tag == 0 {
+        break;
+      }
+    }
+    header.push(signed.len() as u8);
+    header.extend_from_slice(&signed);
+    let mut out = Vec::new();
+    out.extend_from_slice(b"Cr24");
+    out.extend_from_slice(&3u32.to_le_bytes());
+    out.extend_from_slice(&(header.len() as u32).to_le_bytes());
+    out.extend_from_slice(&header);
+    out.extend_from_slice(zip_bytes);
+    out
+  }
+
+  #[test]
+  fn installs_crx3_and_extracts_chrome_id() {
+    let dir = temp_dir("crx3");
+    let crx_id = [0x01u8; 16]; // nibbles 0,1 -> "ab" * 16
+    let crx = wrap_crx3(&sample_zip(), &crx_id);
+    let parsed = parse_crx_package(&crx).unwrap().unwrap();
+    assert_eq!(parsed.chrome_id.as_deref(), Some("abababababababababababababababab"));
+    let meta = install_extension_package_bytes(&dir, "sample.crx", &crx, None).unwrap();
+    assert_eq!(meta.name, "Sample Ext");
+    assert_eq!(
+      meta.chrome_id.as_deref(),
+      Some("abababababababababababababababab")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn installs_crx2() {
+    let dir = temp_dir("crx2");
+    let pubkey = b"fake-public-key-bytes";
+    let sig = b"fake-signature";
+    let mut crx = Vec::new();
+    crx.extend_from_slice(b"Cr24");
+    crx.extend_from_slice(&2u32.to_le_bytes());
+    crx.extend_from_slice(&(pubkey.len() as u32).to_le_bytes());
+    crx.extend_from_slice(&(sig.len() as u32).to_le_bytes());
+    crx.extend_from_slice(pubkey);
+    crx.extend_from_slice(sig);
+    crx.extend_from_slice(&sample_zip());
+    let meta = install_extension_package_bytes(&dir, "sample.crx", &crx, None).unwrap();
+    assert_eq!(meta.name, "Sample Ext");
+    assert!(meta.chrome_id.as_ref().is_some_and(|id| is_chrome_extension_id(id)));
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn rejects_html_and_garbage() {
+    let dir = temp_dir("garbage");
+    let err = install_extension_package_bytes(&dir, "x.zip", b"<!doctype html><html></html>", None)
+      .unwrap_err();
+    assert!(err.contains("HTML"), "{err}");
+    assert!(install_extension_package_bytes(&dir, "x.zip", b"not a package", None).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn chunked_upload_installs_and_rejects_bad_offset() {
+    let dir = temp_dir("chunk");
+    let zip = sample_zip();
+    let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+    let split = zip.len() / 2;
+    let first = append_extension_upload_chunk(
+      &dir,
+      "upload-test-1234",
+      "sample.zip",
+      0,
+      &encode(&zip[..split]),
+      false,
+    )
+    .unwrap();
+    assert!(first.is_none());
+    // Wrong offset must fail and clear the partial upload.
+    assert!(append_extension_upload_chunk(
+      &dir,
+      "upload-test-1234",
+      "sample.zip",
+      999,
+      &encode(&zip[split..]),
+      true,
+    )
+    .is_err());
+    // Restart cleanly and finish.
+    append_extension_upload_chunk(&dir, "upload-test-1234", "sample.zip", 0, &encode(&zip[..split]), false)
+      .unwrap();
+    let meta = append_extension_upload_chunk(
+      &dir,
+      "upload-test-1234",
+      "sample.zip",
+      split as u64,
+      &encode(&zip[split..]),
+      true,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(meta.name, "Sample Ext");
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn parses_web_store_urls_and_ids() {
+    let id = "cjpalhdlnbpafiamejdnhcphjbkeiagm";
+    assert_eq!(parse_web_store_id(id).as_deref(), Some(id));
+    assert_eq!(
+      parse_web_store_id(&format!(
+        "https://chromewebstore.google.com/detail/ublock-origin/{id}?hl=id"
+      ))
+      .as_deref(),
+      Some(id)
+    );
+    assert_eq!(
+      parse_web_store_id(&format!(
+        "https://chrome.google.com/webstore/detail/ublock-origin/{id}"
+      ))
+      .as_deref(),
+      Some(id)
+    );
+    assert_eq!(
+      parse_web_store_id(&web_store_crx_url(id)).as_deref(),
+      Some(id)
+    );
+    assert_eq!(parse_web_store_id("https://example.com/ext.zip"), None);
+    assert_eq!(parse_web_store_id("https://chromewebstore.google.com/category/extensions"), None);
+    assert!(web_store_crx_url(id).starts_with("https://clients2.google.com/service/update2/crx?"));
+  }
+}

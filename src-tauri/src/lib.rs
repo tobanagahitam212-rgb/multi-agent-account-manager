@@ -1714,6 +1714,32 @@ async fn install_browser_extension_zip(
   chrome_extensions::install_extension_zip_base64(&mgr.app_data_dir().await, &file_name, &base64_data)
 }
 
+/// Chunked variant of `install_browser_extension_zip` used by the file
+/// picker flow (see `chrome_extensions::append_extension_upload_chunk`):
+/// one giant base64 IPC payload is unreliable in the Android WebView.
+#[tauri::command]
+async fn install_browser_extension_chunk(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  upload_id: String,
+  file_name: String,
+  offset: u64,
+  chunk_base64: String,
+  is_last: bool,
+) -> Result<Option<chrome_extensions::BrowserExtensionMeta>, String> {
+  if webview.label() != "manager" {
+    return Err("Hanya halaman utama yang dapat mengelola ekstensi browser".to_string());
+  }
+  chrome_extensions::append_extension_upload_chunk(
+    &mgr.app_data_dir().await,
+    &upload_id,
+    &file_name,
+    offset,
+    &chunk_base64,
+    is_last,
+  )
+}
+
 #[tauri::command]
 async fn install_browser_extension_url(
   mgr: State<'_, Arc<SessionManager>>,
@@ -3093,6 +3119,107 @@ async fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
   updater::open_external_url(&app, &url).await
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MockLocationStatusOut {
+  developer_options_enabled: bool,
+  mock_active: bool,
+  providers: Vec<String>,
+  error: Option<String>,
+  supported: bool,
+}
+
+#[tauri::command]
+async fn open_developer_settings(app: AppHandle, webview: tauri::Webview) -> Result<bool, String> {
+  if webview.label() != "manager" {
+    return Err("Hanya halaman pengelola yang bisa membuka pengaturan".to_string());
+  }
+  #[cfg(target_os = "android")]
+  {
+    crate::platform::mobile::open_developer_settings(&app).await
+  }
+  #[cfg(not(target_os = "android"))]
+  {
+    let _ = app;
+    Ok(false)
+  }
+}
+
+#[tauri::command]
+async fn get_mock_location_status(
+  app: AppHandle,
+  webview: tauri::Webview,
+) -> Result<MockLocationStatusOut, String> {
+  if webview.label() != "manager" {
+    return Err("Hanya halaman pengelola yang bisa memeriksa mock location".to_string());
+  }
+  #[cfg(target_os = "android")]
+  {
+    let s = crate::platform::mobile::mock_location_status(&app).await?;
+    Ok(MockLocationStatusOut {
+      developer_options_enabled: s.developer_options_enabled,
+      mock_active: s.mock_active,
+      providers: s.providers,
+      error: s.error,
+      supported: true,
+    })
+  }
+  #[cfg(not(target_os = "android"))]
+  {
+    let _ = app;
+    Ok(MockLocationStatusOut {
+      developer_options_enabled: false,
+      mock_active: false,
+      providers: Vec::new(),
+      error: None,
+      supported: false,
+    })
+  }
+}
+
+#[tauri::command]
+async fn apply_mock_location(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<MockLocationStatusOut, String> {
+  if webview.label() != "manager" {
+    return Err("Hanya halaman pengelola yang bisa menerapkan mock location".to_string());
+  }
+  let _ = mgr;
+  #[cfg(target_os = "android")]
+  {
+    let snap = mgr.get_snapshot().await;
+    let fl = snap.settings.fake_location;
+    let s = crate::platform::mobile::set_mock_location(
+      &app,
+      fl.enabled,
+      fl.latitude_e6 as f64 / 1_000_000.0,
+      fl.longitude_e6 as f64 / 1_000_000.0,
+      fl.accuracy_m as f64,
+    )
+    .await?;
+    Ok(MockLocationStatusOut {
+      developer_options_enabled: s.developer_options_enabled,
+      mock_active: s.mock_active,
+      providers: s.providers,
+      error: s.error,
+      supported: true,
+    })
+  }
+  #[cfg(not(target_os = "android"))]
+  {
+    let _ = app;
+    Ok(MockLocationStatusOut {
+      developer_options_enabled: false,
+      mock_active: false,
+      providers: Vec::new(),
+      error: None,
+      supported: false,
+    })
+  }
+}
+
 #[tauri::command]
 async fn get_community_qr(force: Option<bool>) -> Result<updater::CommunityQrInfo, String> {
   updater::fetch_community_qr(force.unwrap_or(false)).await
@@ -3286,9 +3413,9 @@ pub fn run() {
         use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
         use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
-        let toggle_item = MenuItem::with_id(app, "tray_toggle", "显示 / 隐藏窗口", true, None::<&str>)?;
+        let toggle_item = MenuItem::with_id(app, "tray_toggle", "Tampilkan / Sembunyikan Jendela", true, None::<&str>)?;
         let sep_item = PredefinedMenuItem::separator(app)?;
-        let quit_item = MenuItem::with_id(app, "tray_quit", "退出叠号", true, None::<&str>)?;
+        let quit_item = MenuItem::with_id(app, "tray_quit", "Keluar Muse Multi App", true, None::<&str>)?;
         let tray_menu = Menu::with_items(app, &[&toggle_item, &sep_item, &quit_item])?;
         let tray_icon = match app.default_window_icon().cloned() {
           Some(icon) => icon,
@@ -3297,7 +3424,7 @@ pub fn run() {
         let _tray = TrayIconBuilder::with_id("main-tray")
           .icon(tray_icon)
           .menu(&tray_menu)
-          .tooltip("叠号 · AI 助手账号切换器")
+          .tooltip("Muse Multi App")
           .show_menu_on_left_click(false)
           .on_menu_event(|app_handle, event| match event.id().as_ref() {
             "tray_toggle" => SessionManager::toggle_main_window(app_handle),
@@ -3615,6 +3742,9 @@ pub fn run() {
       get_special_thanks,
       window_control,
       open_external_url,
+      open_developer_settings,
+      get_mock_location_status,
+      apply_mock_location,
       export_sync_bundle,
       import_sync_bundle,
       start_lan_sync_share,
@@ -3643,6 +3773,7 @@ pub fn run() {
       open_browser_extension_dir,
       list_browser_extensions,
       install_browser_extension_zip,
+      install_browser_extension_chunk,
       install_browser_extension_url,
       set_browser_extension_enabled,
       delete_browser_extension,

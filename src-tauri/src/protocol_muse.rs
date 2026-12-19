@@ -6145,7 +6145,7 @@ fn side_chat_account_lock(account_uuid: &str) -> Arc<tokio::sync::Mutex<()>> {
   )
 }
 
-pub const BRAIN_SIDE_CHAT_TITLE: &str = "叠号内置大脑旁聊";
+pub const BRAIN_SIDE_CHAT_TITLE: &str = "Muse Multi App Brain Side Chat";
 
 pub async fn send_side_chat_prompt(
   account_uuid: &str,
@@ -6153,7 +6153,7 @@ pub async fn send_side_chat_prompt(
   cookie_header: &str,
   prompt: &str,
 ) -> ProtocolOutcome<ProtocolReply> {
-  send_side_chat_prompt_with_title(account_uuid, "叠号翻译旁聊", proxy_url, cookie_header, prompt)
+  send_side_chat_prompt_with_title(account_uuid, "Muse Multi App Translation Side Chat", proxy_url, cookie_header, prompt)
     .await
 }
 

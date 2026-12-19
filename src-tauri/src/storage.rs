@@ -752,6 +752,10 @@ pub struct FakeLocationSettings {
   /// browser timezone and account timezone stay one consistent place.
   #[serde(default)]
   pub timezone: String,
+  /// BCP-47 locale paired with the chosen city (navigator.language /
+  /// Intl default locale), derived from label/timezone when empty.
+  #[serde(default)]
+  pub locale: String,
 }
 fn default_fake_location_label() -> String { "Toronto".to_string() }
 fn default_fake_latitude_e6() -> i64 { 43_653_200 }
@@ -759,7 +763,7 @@ fn default_fake_longitude_e6() -> i64 { -79_383_200 }
 fn default_fake_accuracy_m() -> u32 { 25 }
 impl Default for FakeLocationSettings {
   fn default() -> Self {
-    Self { enabled: false, label: default_fake_location_label(), latitude_e6: default_fake_latitude_e6(), longitude_e6: default_fake_longitude_e6(), accuracy_m: default_fake_accuracy_m(), timezone: "America/Toronto".to_string() }
+    Self { enabled: false, label: default_fake_location_label(), latitude_e6: default_fake_latitude_e6(), longitude_e6: default_fake_longitude_e6(), accuracy_m: default_fake_accuracy_m(), timezone: "America/Toronto".to_string(), locale: "en-CA".to_string() }
   }
 }
 impl FakeLocationSettings {
@@ -843,7 +847,68 @@ impl FakeLocationSettings {
     } else if !KNOWN.contains(&self.timezone.as_str()) {
       return Err("Timezone lokasi palsu tidak dikenal".to_string());
     }
+    self.locale = self.locale.trim().to_string();
+    if self.locale.is_empty() || !self.locale.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+      self.locale = locale_for_fake_location(&self.label, &self.timezone).to_string();
+    }
     Ok(self)
+  }
+}
+
+/// Locale that matches the chosen city/country, so geolocation,
+/// timezone and navigator.language/Intl tell one consistent story.
+pub fn locale_for_fake_location(label: &str, timezone: &str) -> &'static str {
+  match label {
+    "Montreal" => return "fr-CA",
+    "Hong Kong" => return "zh-HK",
+    "Taipei" => return "zh-TW",
+    "Singapura" | "Singapore" => return "en-SG",
+    _ => {}
+  }
+  match timezone {
+    "America/Toronto" | "America/Vancouver" => "en-CA",
+    "America/Mexico_City" => "es-MX",
+    "America/Sao_Paulo" => "pt-BR",
+    "America/Argentina/Buenos_Aires" => "es-AR",
+    "America/Santiago" => "es-CL",
+    "America/Bogota" => "es-CO",
+    "America/Lima" => "es-PE",
+    "Europe/London" => "en-GB",
+    "Europe/Paris" => "fr-FR",
+    "Europe/Berlin" | "Europe/Zurich" => "de-DE",
+    "Europe/Amsterdam" => "nl-NL",
+    "Europe/Madrid" => "es-ES",
+    "Europe/Rome" => "it-IT",
+    "Europe/Stockholm" => "sv-SE",
+    "Europe/Warsaw" => "pl-PL",
+    "Europe/Istanbul" => "tr-TR",
+    "Europe/Moscow" => "ru-RU",
+    "Asia/Dubai" => "ar-AE",
+    "Asia/Riyadh" => "ar-SA",
+    "Asia/Jerusalem" => "he-IL",
+    "Asia/Kolkata" => "en-IN",
+    "Asia/Karachi" => "ur-PK",
+    "Asia/Dhaka" => "bn-BD",
+    "Asia/Bangkok" => "th-TH",
+    "Asia/Jakarta" => "id-ID",
+    "Asia/Kuala_Lumpur" => "ms-MY",
+    "Asia/Singapore" => "en-SG",
+    "Asia/Ho_Chi_Minh" => "vi-VN",
+    "Asia/Manila" => "en-PH",
+    "Asia/Hong_Kong" => "zh-HK",
+    "Asia/Taipei" => "zh-TW",
+    "Asia/Shanghai" => "zh-CN",
+    "Asia/Seoul" => "ko-KR",
+    "Asia/Tokyo" => "ja-JP",
+    "Africa/Cairo" => "ar-EG",
+    "Africa/Lagos" => "en-NG",
+    "Africa/Accra" => "en-GH",
+    "Africa/Casablanca" => "ar-MA",
+    "Africa/Nairobi" => "en-KE",
+    "Africa/Johannesburg" => "en-ZA",
+    "Australia/Sydney" | "Australia/Melbourne" | "Australia/Perth" => "en-AU",
+    "Pacific/Auckland" => "en-NZ",
+    _ => "en-US",
   }
 }
 
