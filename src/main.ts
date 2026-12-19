@@ -9399,7 +9399,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       : null;
     const cookieInfo = currentAcc ? formatCookieExpiry(currentAcc) : null;
     const accountModal = modal;
-    const isBatch = hasProExtensions() && creating && Boolean(accountModal.batchMode);
+    const isBatch = creating && Boolean(accountModal.batchMode);
     const batchItems = isBatch
       ? parseBatchCookieItems(accountModal.batchTextDraft ?? "", accountModal.batchFiles ?? [])
       : [];
@@ -9428,7 +9428,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
         <div class="modal-card">
           <div class="modal-title">${title}</div>
-          ${creating && hasProExtensions() ? `
+          ${creating ? `
             <div class="settings-tabs" role="tablist" style="margin-bottom:10px;">
               <button class="settings-tab-btn${!isBatch ? " active" : ""}" type="button" data-add-mode="single" ${saving ? "disabled" : ""}>${tHtml("单个创建")}</button>
               <button class="settings-tab-btn${isBatch ? " active" : ""}" type="button" data-add-mode="batch" ${saving ? "disabled" : ""}>${tHtml("批量导入 Cookie")}</button>
@@ -9436,7 +9436,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           ` : ""}
           ${!isBatch ? `<input id="modal-alias-input" class="modal-input" maxlength="60" placeholder="${aliasPlaceholder}" aria-label="${tHtml("备注名称")}" value="${escapeHtml(modal.draft)}" ${saving ? "disabled" : ""} />` : ""}
           ${supportsProxy ? `
-            ${pools.length > 0 ? `
+            ${true ? `
               <label class="modal-desc" for="modal-proxy-pool-select">${tHtml("代理方式（绑定代理池或使用独立代理）")}</label>
               <select id="modal-proxy-pool-select" class="modal-input modal-select" ${saving || proxyTesting ? "disabled" : ""}>
                 <option value="" ${!selectedPool ? "selected" : ""}>${tHtml("不使用代理池（独立代理 / 系统直连）")}</option>
@@ -11131,7 +11131,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <input id="custom-site-hosts" class="modal-input" maxlength="256" placeholder="${tHtml("附加 OAuth 登录域名（逗号分隔，如 accounts.google.com，可选）")}" value="${escapeHtml(cpModal.allowedHostsDraft)}" ${saving ? "disabled" : ""} />
             ${autoDetect ? `<div id="auto-detect-preview" class="modal-hint">${detected ? `${tHtml("Terdeteksi")}: <strong>${escapeHtml(detected.name)}</strong> · ${escapeHtml(detected.hostname)}` : tHtml("Masukkan URL HTTPS situs AI apa pun, misalnya https://chatgpt.com/")}</div>` : ""}
             <div class="skill-editor-actions">
-              <button id="custom-site-save-btn" class="btn primary" type="button" ${saving ? "disabled" : ""}>${saving ? t("添加中...") : autoDetect ? tHtml("Deteksi & buat akun") : t("+ 添加自定义站点")}</button>
+              <button id="custom-site-save-btn" class="btn primary" type="button" ${saving ? "disabled" : ""}>${saving ? t("添加中...") : autoDetect ? tHtml("Deteksi & lanjutkan") : t("+ 添加自定义站点")}</button>
             </div>
           </div>
           ${
@@ -17114,12 +17114,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   };
 
-  const openAddModalForProvider = async (targetPid: ProviderId) => {
+  const openAddModalForProvider = async (targetPid: ProviderId, draft = "") => {
     if (isUnsupportedProviderId(targetPid, state)) return;
     await setModal({
       kind: "add",
       providerId: targetPid,
-      draft: "",
+      draft,
       proxyDraft: "",
       proxyViaRelayDraft: false,
       proxyPoolIdDraft: "",
@@ -26034,20 +26034,52 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         const proxyViaRelay = supportsProxy && !proxyPoolId ? Boolean(currentModal.proxyViaRelayDraft) : undefined;
         let done = false;
         try {
-          const res = await invoke<BatchImportAccountsUiResult & { snapshot: ManagerSnapshot }>(
-            "plugin:pro|batch_import_accounts",
-            {
-              providerId: currentModal.providerId,
-              items,
-              proxyUrl: proxyUrl ?? "",
-              timezone,
-              proxyPoolId: proxyPoolId || undefined,
-              proxyPoolNodeId: proxyPoolNodeId || undefined,
-              proxyViaRelay,
+          let res: BatchImportAccountsUiResult;
+          if (hasProExtensions()) {
+            const proRes = await invoke<BatchImportAccountsUiResult & { snapshot: ManagerSnapshot }>(
+              "plugin:pro|batch_import_accounts",
+              {
+                providerId: currentModal.providerId,
+                items,
+                proxyUrl: proxyUrl ?? "",
+                timezone,
+                proxyPoolId: proxyPoolId || undefined,
+                proxyPoolNodeId: proxyPoolNodeId || undefined,
+                proxyViaRelay,
+              }
+            );
+            snapshot = proRes.snapshot;
+            res = proRes;
+          } else {
+            // Community build: import one by one through the same add_account
+            // command the Single Create tab uses, so batch works for every
+            // provider (built-in, Instinct/Grok/Gemini, custom/auto-detect).
+            const results: BatchImportAccountsUiResult["results"] = [];
+            for (let i = 0; i < items.length; i += 1) {
+              try {
+                snapshot = await invoke<ManagerSnapshot>("add_account", {
+                  providerId: currentModal.providerId,
+                  alias: items[i].alias,
+                  proxyUrl: proxyUrl ?? "",
+                  timezone,
+                  rawCookies: items[i].rawCookies,
+                  proxyPoolId: proxyPoolId || undefined,
+                  proxyPoolNodeId: proxyPoolNodeId || undefined,
+                  proxyViaRelay,
+                });
+                results.push({ index: i, alias: items[i].alias, ok: true });
+              } catch (err) {
+                results.push({ index: i, alias: items[i].alias, ok: false, error: String(err) });
+              }
             }
-          );
-          snapshot = res.snapshot;
-          syncViewModeFromSnapshot(snapshot);
+            res = {
+              total: items.length,
+              succeeded: results.filter((r) => r.ok).length,
+              failed: results.filter((r) => !r.ok).length,
+              results,
+            };
+          }
+          if (snapshot) syncViewModeFromSnapshot(snapshot);
           currentModal.batchResult = {
             total: res.total,
             succeeded: res.succeeded,
@@ -26889,14 +26921,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           )?.id;
         }
         if (!providerId) throw new Error(t("Gagal menyiapkan akun untuk situs ini."));
-        snapshot = await invoke<ManagerSnapshot>("add_account", {
-          providerId,
-          alias: name,
-          proxyUrl: "",
-          timezone: "",
-        });
-        syncViewModeFromSnapshot(snapshot);
-        if (modal === cur) await setModal({ kind: "none" });
+        // Same add-account dialog as every built-in provider, prefilled with
+        // the detected name; proxy/timezone/cookie are chosen there.
+        cur.saving = false;
+        await setModal({ kind: "none" });
+        await openAddModalForProvider(providerId as ProviderId, name);
         return;
       }
       const hosts = cur.allowedHostsDraft
@@ -26911,10 +26940,20 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       });
       syncViewModeFromSnapshot(snapshot);
       if (modal === cur) {
+        const created = (snapshot.customProviders ?? []).find(
+          (cp) => cp.entryUrl === cur.entryUrlDraft.trim()
+        );
+        const createdName = cur.nameDraft.trim();
         cur.nameDraft = "";
         cur.shortNameDraft = "";
         cur.entryUrlDraft = "";
         cur.allowedHostsDraft = "";
+        if (created) {
+          cur.saving = false;
+          await setModal({ kind: "none" });
+          await openAddModalForProvider(created.id as ProviderId, createdName);
+          return;
+        }
       }
     } catch (err) {
       if (modal === cur) cur.error = String(err);
