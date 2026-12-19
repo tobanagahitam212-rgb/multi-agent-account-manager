@@ -39,7 +39,7 @@ use tokio::sync::Mutex;
 use url::Url;
 use uuid::Uuid;
 
-pub const APP_TITLE: &str = "Muse Multi App";
+pub const APP_TITLE: &str = "Multi Muse";
 const MAX_GROUP_MEMBERS: usize = 30;
 const BROWSER_LOGIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 const REVIEW_INLINE_CHAR_LIMIT: usize = 1200;
@@ -2173,11 +2173,11 @@ impl SessionManager {
         "Enable system notifications or a notification sound.",
       ).to_string());
     }
-    let title = self.notification_text("Muse Multi App · Tes notifikasi", "Muse Multi App · Test notification");
+    let title = self.notification_text("Multi Muse · Tes notifikasi", "Multi Muse · Test notification");
     let body = self.notification_text("AI 回复通知已启用", "AI reply notifications are enabled.");
     let permission_error = self.notification_text(
-      "Izinkan notifikasi Muse Multi App di pengaturan sistem.",
-      "Allow notifications for Muse Multi App in your system settings.",
+      "Izinkan notifikasi Multi Muse di pengaturan sistem.",
+      "Allow notifications for Multi Muse in your system settings.",
     );
     let send_error = self.notification_text("发送测试通知失败", "Failed to send test notification");
     let task_error = self.notification_text("通知任务异常", "Notification task failed");

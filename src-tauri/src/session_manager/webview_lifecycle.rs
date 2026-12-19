@@ -3345,8 +3345,12 @@ impl SessionManager {
     // they are delivered even when no remote-control host is online, and
     // so Android/iOS can register them as document-start scripts (real
     // document_start) instead of only evaluating on page finish.
+    let app_data_dir = self.app_data_dir().await;
     let extension_script =
-      crate::chrome_extensions::extension_script_option(&self.app_data_dir().await);
+      crate::chrome_extensions::extension_script_option(&app_data_dir);
+    let extension_panel_json =
+      crate::chrome_extensions::build_extension_panel_json(&app_data_dir);
+    let extensions_root = crate::chrome_extensions::extensions_root_path(&app_data_dir);
 
     let timezone_init_script = Self::build_mobile_session_init_script(
       account.timezone.as_deref(),
@@ -3366,6 +3370,8 @@ impl SessionManager {
       timezone_init_script,
       desktop_bridge_script,
       extension_script,
+      extension_panel_json: Some(extension_panel_json),
+      extensions_root: Some(extensions_root),
       switch_seq: expected_seq,
       view_instance_id,
       is_cold_start,
@@ -4020,6 +4026,48 @@ impl SessionManager {
           let _ = crate::platform::mobile::eval_active_webview_js(&app_e, switch_seq, &callback_js)
             .await;
         });
+      }
+      MobileSessionEvent::ExtensionToggleRequested {
+        switch_seq,
+        view_instance_id: _,
+        extension_id,
+        enabled,
+      } => {
+        // Puzzle-panel toggle from the Android account toolbar. Persist
+        // through the same chrome_extensions storage as the manager UI,
+        // rebuild the content-script runtime, and push it back so the
+        // activity re-registers its document-start script and reloads
+        // the account page (enabling injects, disabling removes).
+        let matches = {
+          let locked = self.inner.lock().await;
+          locked
+            .active_slot
+            .as_ref()
+            .is_some_and(|slot| slot.switch_seq == switch_seq)
+        };
+        if !matches {
+          return;
+        }
+        let app_data_dir = self.app_data_dir().await;
+        let _ = crate::chrome_extensions::set_extension_enabled(
+          &app_data_dir,
+          &extension_id,
+          enabled,
+        );
+        #[cfg(target_os = "android")]
+        {
+          let extension_script =
+            crate::chrome_extensions::extension_script_option(&app_data_dir);
+          let extension_panel_json =
+            crate::chrome_extensions::build_extension_panel_json(&app_data_dir);
+          let _ = crate::platform::mobile::update_extensions(
+            app,
+            switch_seq,
+            extension_script,
+            extension_panel_json,
+          )
+          .await;
+        }
       }
     }
   }

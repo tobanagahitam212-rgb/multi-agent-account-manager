@@ -2525,8 +2525,12 @@ impl SessionManager {
       };
       // Same extension runtime as the main mobile account flow, on its
       // own channel so it can run at document start.
+      let app_data_dir = self.app_data_dir().await;
       let extension_script =
-        crate::chrome_extensions::extension_script_option(&self.app_data_dir().await);
+        crate::chrome_extensions::extension_script_option(&app_data_dir);
+      let extension_panel_json =
+        crate::chrome_extensions::build_extension_panel_json(&app_data_dir);
+      let extensions_root = crate::chrome_extensions::extensions_root_path(&app_data_dir);
       let timezone_init_script = Self::build_mobile_session_init_script(
         timezone.as_deref(),
         self.auto_approve.load(Ordering::SeqCst),
@@ -2545,6 +2549,8 @@ impl SessionManager {
         timezone_init_script,
         desktop_bridge_script,
         extension_script,
+        extension_panel_json: Some(extension_panel_json),
+        extensions_root: Some(extensions_root),
         switch_seq: expected_seq,
         view_instance_id,
         is_cold_start: false,
