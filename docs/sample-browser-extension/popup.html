@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <title>Contoh Ekstensi Multi Muse</title>
+  <style>
+    body { font: 14px system-ui, sans-serif; width: 320px; margin: 0; padding: 16px; color: #111827; }
+    h1 { font-size: 16px; margin: 0 0 8px; }
+    p { color: #475569; line-height: 1.45; }
+    button { width: 100%; min-height: 42px; margin-top: 8px; border: 0; border-radius: 10px; background: #2563eb; color: white; font: inherit; }
+    pre { white-space: pre-wrap; word-break: break-word; background: #f1f5f9; border-radius: 10px; padding: 10px; min-height: 54px; }
+  </style>
+</head>
+<body>
+  <h1>Contoh Ekstensi</h1>
+  <p>Popup ini berbicara ke background dan content script, lalu menulis storage bersama.</p>
+  <button id="ping">Tes background + content</button>
+  <button id="fetch">Tes fetch tanpa CORS</button>
+  <pre id="out">Memuat status…</pre>
+  <script src="popup.js"></script>
+</body>
+</html>

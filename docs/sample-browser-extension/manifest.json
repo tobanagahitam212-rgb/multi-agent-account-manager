@@ -1,1 +1,17 @@
-{"content_scripts":[{"css":["content.css"],"js":["content.js"],"matches":["*://*/*"],"run_at":"document_idle"}],"description":"Contoh content script: menampilkan badge kecil di halaman akun untuk membuktikan ekstensi berjalan.","manifest_version":3,"name":"Contoh Ekstensi Multi Muse","version":"1.0.0"}
+{
+  "manifest_version": 3,
+  "name": "Contoh Ekstensi Multi Muse",
+  "version": "2.0.0",
+  "description": "Contoh background + popup + content script dengan storage bersama untuk Multi Muse.",
+  "permissions": ["storage", "alarms", "scripting", "tabs"],
+  "host_permissions": ["https://example.com/*"],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_popup": "popup.html", "default_title": "Contoh Ekstensi" },
+  "content_scripts": [{
+    "matches": ["*://*/*"],
+    "js": ["content.js"],
+    "css": ["content.css"],
+    "run_at": "document_idle",
+    "all_frames": false
+  }]
+}
