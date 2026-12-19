@@ -135,7 +135,7 @@ jobs:
           dmg_out="$dmg_dir/account-manager-macos-universal.dmg"
           ok=0
           for attempt in 1 2 3 4 5; do
-            if hdiutil create -volname "Muse Multi App" -srcfolder "$dmg_stage" -ov -format UDZO "$dmg_out"; then
+            if hdiutil create -volname "Multi Muse" -srcfolder "$dmg_stage" -ov -format UDZO "$dmg_out"; then
               ok=1
               break
             fi
@@ -277,21 +277,21 @@ jobs:
           for strings in sorted(res_dir.glob("values*/strings.xml")):
               txt = strings.read_text(encoding="utf-8")
               for key in ("app_name", "main_activity_title"):
-                  txt = re.sub(rf'(<string name="{key}">)[^<]*(</string>)', r'\1Muse Multi App\2', txt)
-              txt = txt.replace("Diehao", "Muse Multi App").replace("叠号", "Muse Multi App")
+                  txt = re.sub(rf'(<string name="{key}">)[^<]*(</string>)', r'\1Multi Muse\2', txt)
+              txt = txt.replace("Muse Multi App", "Multi Muse").replace("Diehao", "Multi Muse").replace("叠号", "Multi Muse")
               strings.write_text(txt, encoding="utf-8")
           zh_dir = res_dir / "values-zh"
           zh_dir.mkdir(parents=True, exist_ok=True)
           base = (res_dir / "values" / "strings.xml").read_text(encoding="utf-8")
           (zh_dir / "strings.xml").write_text(base, encoding="utf-8")
           bad = [str(s) for s in res_dir.glob("values*/strings.xml")
-                 if "Diehao" in s.read_text(encoding="utf-8") or "叠号" in s.read_text(encoding="utf-8")]
+                 if any(old in s.read_text(encoding="utf-8") for old in ("Muse Multi App", "Diehao", "叠号"))]
           if bad:
               sys.exit(f"Launcher name still branded Diehao in: {bad}")
           gradle = pathlib.Path("src-tauri/gen/android/app/build.gradle.kts").read_text(encoding="utf-8")
           if "com.hendra.musemultiapp" not in gradle:
               sys.exit("applicationId is not com.hendra.musemultiapp; side-by-side install would clash")
-          print("Launcher name Muse Multi App, applicationId com.hendra.musemultiapp verified")
+          print("Launcher name Multi Muse, applicationId com.hendra.musemultiapp verified")
           PY
       - name: Pin Android compileSdk/targetSdk to 36
         run: |
@@ -364,7 +364,7 @@ jobs:
           if [ "$ok" -ne 1 ]; then
             exit 1
           fi
-      - name: Assert APK label is Muse Multi App (no Diehao in generated resources)
+      - name: Assert APK label is Multi Muse (no Diehao in generated resources)
         run: |
           python3 - <<'PY'
           import pathlib, sys
@@ -376,8 +376,8 @@ jobs:
           for root in roots:
               files = root.rglob("*.xml") if root.is_dir() else [root]
               for f in files:
-                  if f.exists() and ("Diehao" in f.read_text(encoding="utf-8", errors="ignore")
-                                     or "叠号" in f.read_text(encoding="utf-8", errors="ignore")):
+                  if f.exists() and any(old in f.read_text(encoding="utf-8", errors="ignore")
+                                        for old in ("Muse Multi App", "Diehao", "叠号")):
                       bad.append(str(f))
           if bad:
               sys.exit(f"Generated Android resources still branded Diehao: {bad}")
@@ -391,16 +391,16 @@ jobs:
           aapt2="$ANDROID_HOME/build-tools/$BUILD_TOOLS/aapt2"
           "$aapt2" dump badging "$apk" > "$RUNNER_TEMP/badging.txt"
           grep -E "^application-label" "$RUNNER_TEMP/badging.txt"
-          grep -q "^application-label:'Muse Multi App'$" "$RUNNER_TEMP/badging.txt"
-          if grep -E "^application-label" "$RUNNER_TEMP/badging.txt" | grep -vq ":'Muse Multi App'$"; then
-            echo "APK application label is not Muse Multi App in every locale" >&2
+          grep -q "^application-label:'Multi Muse'$" "$RUNNER_TEMP/badging.txt"
+          if grep -E "^application-label" "$RUNNER_TEMP/badging.txt" | grep -vq ":'Multi Muse'$"; then
+            echo "APK application label is not Multi Muse in every locale" >&2
             exit 1
           fi
-          if "$aapt2" dump resources "$apk" | grep -qiE 'diehao|叠号'; then
+          if "$aapt2" dump resources "$apk" | grep -qiE 'muse multi app|diehao|叠号'; then
             echo "Compiled APK resources still contain Diehao/叠号" >&2
             exit 1
           fi
-          echo "APK label Muse Multi App verified in compiled resources"
+          echo "APK label Multi Muse verified in compiled resources"
       - name: Sign release APK
         if: env.APK_VARIANT == 'release'
         env:
@@ -416,7 +416,7 @@ jobs:
             export ANDROID_KEY_ALIAS="muse-multi-app"
             export ANDROID_KEYSTORE_PASSWORD="$(openssl rand -hex 16)"
             export ANDROID_KEY_PASSWORD="$ANDROID_KEYSTORE_PASSWORD"
-            keytool -genkeypair -keystore "$keystore" -alias "$ANDROID_KEY_ALIAS" -keyalg RSA -keysize 2048 -validity 10000 -storepass "$ANDROID_KEYSTORE_PASSWORD" -keypass "$ANDROID_KEY_PASSWORD" -dname "CN=Muse Multi App, O=Community, C=CA"
+            keytool -genkeypair -keystore "$keystore" -alias "$ANDROID_KEY_ALIAS" -keyalg RSA -keysize 2048 -validity 10000 -storepass "$ANDROID_KEYSTORE_PASSWORD" -keypass "$ANDROID_KEY_PASSWORD" -dname "CN=Multi Muse, O=Community, C=CA"
           fi
           aligned="$RUNNER_TEMP/account-manager-aligned.apk"
           trap 'rm -f "$keystore" "$aligned"' EXIT
@@ -687,7 +687,7 @@ jobs:
           )
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" "${files[@]}" --clobber
-            gh release edit "$RELEASE_TAG" --title "Muse Multi App $RELEASE_TAG" --notes-file "$pub_dir/release-notes.txt"
+            gh release edit "$RELEASE_TAG" --title "Multi Muse $RELEASE_TAG" --notes-file "$pub_dir/release-notes.txt"
           else
             extra_args=()
             if [ "${{ github.ref_type }}" != "tag" ]; then
@@ -695,6 +695,6 @@ jobs:
             fi
             gh release create "$RELEASE_TAG" "${files[@]}" \
               "${extra_args[@]}" \
-              --title "Muse Multi App $RELEASE_TAG" \
+              --title "Multi Muse $RELEASE_TAG" \
               --notes-file "$pub_dir/release-notes.txt"
           fi
