@@ -4,6 +4,7 @@ mod chrome_extensions;
 mod desktop_tools;
 mod doc_extract;
 mod extensions;
+mod fake_location;
 mod group_orchestrator;
 mod group_transport;
 #[cfg(desktop)]
@@ -1361,6 +1362,7 @@ async fn update_app_settings(
   telemetry_enabled: Option<bool>,
   global_shortcut: String,
   auto_approve: Option<bool>,
+  fake_location: Option<storage::FakeLocationSettings>,
   isolate_same_proxy_keep_alive: Option<bool>,
   max_warm_desktop_views: Option<u8>,
   idle_reclaim_mins: Option<u16>,
@@ -1392,6 +1394,7 @@ async fn update_app_settings(
       telemetry_enabled,
       &global_shortcut,
       auto_approve,
+      fake_location,
       isolate_same_proxy_keep_alive,
       max_warm_desktop_views,
       idle_reclaim_mins,

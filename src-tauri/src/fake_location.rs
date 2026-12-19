@@ -1,0 +1,165 @@
+//! Fake location profile: overrides `navigator.geolocation` and the
+//! browser timezone (`Intl.DateTimeFormat` + `Date` offset) inside
+//! account webviews so websites in the in-app browser read one
+//! consistent city/country. This does not change the Android system
+//! GPS or system timezone, and IP-based location still follows the
+//! proxy/VPN route the user picks.
+
+use crate::storage::FakeLocationSettings;
+
+/// JS that installs (enabled) or removes (disabled) the geolocation +
+/// timezone override. Safe to evaluate repeatedly and on every
+/// navigation: originals are captured once and restored on toggle OFF.
+/// When an account timezone override ran first, "original" is that
+/// wrapper, so disabling fake location falls back to the account
+/// timezone instead of the system one.
+pub fn build_fake_location_js(settings: &FakeLocationSettings) -> String {
+  let lat = settings.latitude_e6 as f64 / 1_000_000.0;
+  let lng = settings.longitude_e6 as f64 / 1_000_000.0;
+  let tz_json = serde_json::to_string(&settings.timezone)
+    .unwrap_or_else(|_| "\"America/Toronto\"".to_string());
+  format!(
+    r#"(() => {{
+  try {{
+    const cfg = {{ enabled: {enabled}, latitude: {lat}, longitude: {lng}, accuracy: {accuracy}, timezone: {tz_json} }};
+    window.__maamFakeLocation = cfg;
+
+    // ---- timezone override (reversible) ----
+    const NativeDTF = window.Intl && window.Intl.DateTimeFormat;
+    if (NativeDTF && !window.__maamFakeLocationTzOriginal) {{
+      window.__maamFakeLocationTzOriginal = {{
+        DateTimeFormat: NativeDTF,
+        getTimezoneOffset: Date.prototype.getTimezoneOffset,
+        toLocaleString: Date.prototype.toLocaleString,
+        toLocaleDateString: Date.prototype.toLocaleDateString,
+        toLocaleTimeString: Date.prototype.toLocaleTimeString,
+      }};
+    }}
+    const tzOrig = window.__maamFakeLocationTzOriginal;
+    if (tzOrig) {{
+      if (!cfg.enabled || !cfg.timezone) {{
+        window.__maamFakeLocationTzInstalled = false;
+        try {{ Object.defineProperty(window.Intl, 'DateTimeFormat', {{ configurable: true, writable: true, value: tzOrig.DateTimeFormat }}); }} catch (_) {{}}
+        Date.prototype.getTimezoneOffset = tzOrig.getTimezoneOffset;
+        Date.prototype.toLocaleString = tzOrig.toLocaleString;
+        Date.prototype.toLocaleDateString = tzOrig.toLocaleDateString;
+        Date.prototype.toLocaleTimeString = tzOrig.toLocaleTimeString;
+      }} else if (!window.__maamFakeLocationTzInstalled) {{
+        window.__maamFakeLocationTzInstalled = true;
+        const OrigDTF = tzOrig.DateTimeFormat;
+        const withTz = (options) => {{
+          const tz = window.__maamFakeLocation && window.__maamFakeLocation.timezone;
+          if (!tz) return options;
+          if (!options || typeof options !== 'object') return {{ timeZone: tz }};
+          if (options.timeZone === undefined) return Object.assign({{}}, options, {{ timeZone: tz }});
+          return options;
+        }};
+        const WrappedDTF = function DateTimeFormat(locales, options) {{
+          const nextOpts = withTz(options);
+          if (new.target) return new OrigDTF(locales, nextOpts);
+          return OrigDTF(locales, nextOpts);
+        }};
+        WrappedDTF.prototype = OrigDTF.prototype;
+        if (OrigDTF.supportedLocalesOf) WrappedDTF.supportedLocalesOf = OrigDTF.supportedLocalesOf.bind(OrigDTF);
+        try {{ Object.defineProperty(window.Intl, 'DateTimeFormat', {{ configurable: true, writable: true, value: WrappedDTF }}); }} catch (_) {{}}
+        const offsetMinutesWest = (ms) => {{
+          const tz = window.__maamFakeLocation && window.__maamFakeLocation.timezone;
+          if (!tz || !Number.isFinite(ms)) return tzOrig.getTimezoneOffset.call(new Date(ms));
+          try {{
+            const parts = new OrigDTF('en-US', {{
+              timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit',
+              hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+            }}).formatToParts(new Date(ms));
+            let y = 1970, mo = 1, d = 1, h = 0, mi = 0, s = 0;
+            for (const p of parts) {{
+              if (p.type === 'year') y = Number(p.value);
+              else if (p.type === 'month') mo = Number(p.value);
+              else if (p.type === 'day') d = Number(p.value);
+              else if (p.type === 'hour') h = Number(p.value) % 24;
+              else if (p.type === 'minute') mi = Number(p.value);
+              else if (p.type === 'second') s = Number(p.value);
+            }}
+            const wallUtc = Date.UTC(y, mo - 1, d, h, mi, s);
+            const realSec = Math.floor(ms / 1000) * 1000;
+            return Math.round((realSec - wallUtc) / 60000);
+          }} catch (_) {{
+            return tzOrig.getTimezoneOffset.call(new Date(ms));
+          }}
+        }};
+        Date.prototype.getTimezoneOffset = function () {{ return offsetMinutesWest(this.getTime()); }};
+        const wrapLocale = (origFn) => function (locales, options) {{
+          return origFn.call(this, locales, withTz(options));
+        }};
+        Date.prototype.toLocaleString = wrapLocale(tzOrig.toLocaleString);
+        Date.prototype.toLocaleDateString = wrapLocale(tzOrig.toLocaleDateString);
+        Date.prototype.toLocaleTimeString = wrapLocale(tzOrig.toLocaleTimeString);
+      }}
+    }}
+
+    // ---- geolocation override ----
+    const geo = navigator.geolocation;
+    if (!geo) return;
+    if (!window.__maamFakeLocationOriginal) {{
+      window.__maamFakeLocationOriginal = {{
+        getCurrentPosition: geo.getCurrentPosition.bind(geo),
+        watchPosition: geo.watchPosition.bind(geo),
+        clearWatch: geo.clearWatch.bind(geo),
+      }};
+      if (navigator.permissions && navigator.permissions.query) {{
+        window.__maamFakeLocationOriginal.query = navigator.permissions.query.bind(navigator.permissions);
+      }}
+    }}
+    const orig = window.__maamFakeLocationOriginal;
+    if (!cfg.enabled) {{
+      geo.getCurrentPosition = orig.getCurrentPosition;
+      geo.watchPosition = orig.watchPosition;
+      geo.clearWatch = orig.clearWatch;
+      if (orig.query) navigator.permissions.query = orig.query;
+      return;
+    }}
+    const makePosition = () => ({{
+      coords: {{
+        latitude: cfg.latitude,
+        longitude: cfg.longitude,
+        accuracy: cfg.accuracy,
+        altitude: null,
+        altitudeAccuracy: null,
+        heading: null,
+        speed: null,
+      }},
+      timestamp: Date.now(),
+    }});
+    geo.getCurrentPosition = (success, _error, _options) => {{
+      if (typeof success === 'function') setTimeout(() => success(makePosition()), 0);
+    }};
+    let nextWatchId = 1;
+    const watchers = window.__maamFakeLocationWatchers || (window.__maamFakeLocationWatchers = new Map());
+    geo.watchPosition = (success, _error, _options) => {{
+      const id = nextWatchId++;
+      if (typeof success === 'function') {{
+        setTimeout(() => success(makePosition()), 0);
+        watchers.set(id, setInterval(() => success(makePosition()), 5000));
+      }}
+      return id;
+    }};
+    geo.clearWatch = (id) => {{
+      if (watchers.has(id)) {{ clearInterval(watchers.get(id)); watchers.delete(id); }}
+      else orig.clearWatch(id);
+    }};
+    if (orig.query) {{
+      navigator.permissions.query = (descriptor) => {{
+        if (descriptor && descriptor.name === 'geolocation') {{
+          return Promise.resolve({{ state: 'granted', onchange: null, addEventListener() {{}}, removeEventListener() {{}}, dispatchEvent() {{ return false; }} }});
+        }}
+        return orig.query(descriptor);
+      }};
+    }}
+  }} catch (_) {{}}
+}})();"#,
+    enabled = if settings.enabled { "true" } else { "false" },
+    lat = lat,
+    lng = lng,
+    accuracy = settings.accuracy_m,
+    tz_json = tz_json,
+  )
+}

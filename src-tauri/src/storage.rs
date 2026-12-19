@@ -736,6 +736,119 @@ pub struct BatchImportAccountsResult {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct FakeLocationSettings {
+  #[serde(default)]
+  pub enabled: bool,
+  #[serde(default = "default_fake_location_label")]
+  pub label: String,
+  /// Latitude * 1e6 (integer so AppSettings stays Eq).
+  #[serde(default = "default_fake_latitude_e6")]
+  pub latitude_e6: i64,
+  #[serde(default = "default_fake_longitude_e6")]
+  pub longitude_e6: i64,
+  #[serde(default = "default_fake_accuracy_m")]
+  pub accuracy_m: u32,
+  /// IANA timezone paired with the chosen city, so geolocation,
+  /// browser timezone and account timezone stay one consistent place.
+  #[serde(default)]
+  pub timezone: String,
+}
+fn default_fake_location_label() -> String { "Toronto".to_string() }
+fn default_fake_latitude_e6() -> i64 { 43_653_200 }
+fn default_fake_longitude_e6() -> i64 { -79_383_200 }
+fn default_fake_accuracy_m() -> u32 { 25 }
+impl Default for FakeLocationSettings {
+  fn default() -> Self {
+    Self { enabled: false, label: default_fake_location_label(), latitude_e6: default_fake_latitude_e6(), longitude_e6: default_fake_longitude_e6(), accuracy_m: default_fake_accuracy_m(), timezone: "America/Toronto".to_string() }
+  }
+}
+impl FakeLocationSettings {
+  pub fn normalized(mut self) -> Result<Self, String> {
+    if !(-90_000_000..=90_000_000).contains(&self.latitude_e6) {
+      return Err("Latitude harus antara -90 dan 90".to_string());
+    }
+    if !(-180_000_000..=180_000_000).contains(&self.longitude_e6) {
+      return Err("Longitude harus antara -180 dan 180".to_string());
+    }
+    self.accuracy_m = self.accuracy_m.clamp(1, 100_000);
+    self.label = self.label.trim().chars().take(80).collect();
+    if self.label.is_empty() { self.label = "Kustom".to_string(); }
+    const KNOWN: &[&str] = &[
+      "Africa/Accra",
+      "Africa/Cairo",
+      "Africa/Casablanca",
+      "Africa/Johannesburg",
+      "Africa/Lagos",
+      "Africa/Nairobi",
+      "America/Argentina/Buenos_Aires",
+      "America/Bogota",
+      "America/Chicago",
+      "America/Denver",
+      "America/Lima",
+      "America/Los_Angeles",
+      "America/Mexico_City",
+      "America/New_York",
+      "America/Phoenix",
+      "America/Santiago",
+      "America/Sao_Paulo",
+      "America/Toronto",
+      "America/Vancouver",
+      "Asia/Bangkok",
+      "Asia/Dhaka",
+      "Asia/Dubai",
+      "Asia/Ho_Chi_Minh",
+      "Asia/Hong_Kong",
+      "Asia/Jakarta",
+      "Asia/Jerusalem",
+      "Asia/Karachi",
+      "Asia/Kolkata",
+      "Asia/Kuala_Lumpur",
+      "Asia/Manila",
+      "Asia/Riyadh",
+      "Asia/Seoul",
+      "Asia/Shanghai",
+      "Asia/Singapore",
+      "Asia/Taipei",
+      "Asia/Tokyo",
+      "Australia/Melbourne",
+      "Australia/Perth",
+      "Australia/Sydney",
+      "Europe/Amsterdam",
+      "Europe/Berlin",
+      "Europe/Istanbul",
+      "Europe/London",
+      "Europe/Madrid",
+      "Europe/Moscow",
+      "Europe/Paris",
+      "Europe/Rome",
+      "Europe/Stockholm",
+      "Europe/Warsaw",
+      "Europe/Zurich",
+      "Pacific/Auckland",
+      "Pacific/Honolulu",
+    ];
+    self.timezone = self.timezone.trim().to_string();
+    if self.timezone.is_empty() {
+      // Settings saved before timezone sync existed: pair by city label.
+      self.timezone = match self.label.as_str() {
+        "New York" => "America/New_York",
+        "Los Angeles" => "America/Los_Angeles",
+        "London" => "Europe/London",
+        "Singapura" | "Singapore" => "Asia/Singapore",
+        "Jakarta" => "Asia/Jakarta",
+        "Tokyo" => "Asia/Tokyo",
+        "Sydney" => "Australia/Sydney",
+        _ => "America/Toronto",
+      }.to_string();
+    } else if !KNOWN.contains(&self.timezone.as_str()) {
+      return Err("Timezone lokasi palsu tidak dikenal".to_string());
+    }
+    Ok(self)
+  }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AppSettings {
   #[serde(default = "default_true")]
   pub minimize_to_tray: bool,
@@ -751,6 +864,8 @@ pub struct AppSettings {
   pub download_directory: Option<PathBuf>,
   #[serde(default)]
   pub auto_approve: bool,
+  #[serde(default)]
+  pub fake_location: FakeLocationSettings,
   #[serde(default)]
   pub isolate_same_proxy_keep_alive: bool,
   #[serde(default = "default_max_warm_desktop_views")]
@@ -815,6 +930,7 @@ impl Default for AppSettings {
       ui_zoom_percent: default_ui_zoom_percent(),
       download_directory: None,
       auto_approve: false,
+      fake_location: FakeLocationSettings::default(),
       isolate_same_proxy_keep_alive: false,
       max_warm_desktop_views: default_max_warm_desktop_views(),
       idle_reclaim_mins: default_idle_reclaim_mins(),
