@@ -1,5 +1,6 @@
 #[cfg(desktop)]
 mod browser_bridge;
+mod chrome_extensions;
 mod desktop_tools;
 mod doc_extract;
 mod extensions;
@@ -1684,6 +1685,67 @@ async fn get_browser_bridge_status(
       extension_dir: None,
     })
   }
+}
+
+#[tauri::command]
+async fn list_browser_extensions(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<Vec<chrome_extensions::BrowserExtensionMeta>, String> {
+  if webview.label() != "manager" {
+    return Err("Hanya halaman utama yang dapat mengelola ekstensi browser".to_string());
+  }
+  Ok(chrome_extensions::list_extensions(&mgr.app_data_dir().await))
+}
+
+#[tauri::command]
+async fn install_browser_extension_zip(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  file_name: String,
+  base64_data: String,
+) -> Result<chrome_extensions::BrowserExtensionMeta, String> {
+  if webview.label() != "manager" {
+    return Err("Hanya halaman utama yang dapat mengelola ekstensi browser".to_string());
+  }
+  chrome_extensions::install_extension_zip_base64(&mgr.app_data_dir().await, &file_name, &base64_data)
+}
+
+#[tauri::command]
+async fn install_browser_extension_url(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  url: String,
+) -> Result<chrome_extensions::BrowserExtensionMeta, String> {
+  if webview.label() != "manager" {
+    return Err("Hanya halaman utama yang dapat mengelola ekstensi browser".to_string());
+  }
+  chrome_extensions::install_extension_from_url(&mgr.app_data_dir().await, &url).await
+}
+
+#[tauri::command]
+async fn set_browser_extension_enabled(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  id: String,
+  enabled: bool,
+) -> Result<chrome_extensions::BrowserExtensionMeta, String> {
+  if webview.label() != "manager" {
+    return Err("Hanya halaman utama yang dapat mengelola ekstensi browser".to_string());
+  }
+  chrome_extensions::set_extension_enabled(&mgr.app_data_dir().await, &id, enabled)
+}
+
+#[tauri::command]
+async fn delete_browser_extension(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  id: String,
+) -> Result<(), String> {
+  if webview.label() != "manager" {
+    return Err("Hanya halaman utama yang dapat mengelola ekstensi browser".to_string());
+  }
+  chrome_extensions::delete_extension(&mgr.app_data_dir().await, &id)
 }
 
 #[tauri::command]
@@ -3576,6 +3638,11 @@ pub fn run() {
       get_browser_bridge_status,
       update_browser_bridge_config,
       open_browser_extension_dir,
+      list_browser_extensions,
+      install_browser_extension_zip,
+      install_browser_extension_url,
+      set_browser_extension_enabled,
+      delete_browser_extension,
       get_im_channel_statuses,
       save_im_channel,
       delete_im_channel,
