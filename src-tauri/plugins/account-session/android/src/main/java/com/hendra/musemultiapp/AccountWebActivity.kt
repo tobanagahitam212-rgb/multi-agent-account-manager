@@ -3814,7 +3814,7 @@ class AccountWebActivity : AppCompatActivity() {
      * strongest first:
      *
      * 1. Same-origin JSON fetched with this account's own session
-     *    cookie (the established /api/* pattern of this app, e.g.
+     *    cookie (the established /api/... pattern of this app, e.g.
      *    /api/auth/check, /api/profile). No connector endpoint is
      *    documented in this repo, so candidates are (a) URLs the
      *    connectors page itself already fetched (discovered via
