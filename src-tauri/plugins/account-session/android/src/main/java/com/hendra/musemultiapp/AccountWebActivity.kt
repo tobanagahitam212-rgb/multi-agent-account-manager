@@ -56,6 +56,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.Lifecycle
 import androidx.webkit.ProxyConfig
 import androidx.webkit.ProxyController
+import androidx.webkit.ScriptHandler
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import java.io.File
@@ -95,6 +96,16 @@ class AccountWebActivity : AppCompatActivity() {
     private var mainWebView: WebView? = null
     private var committedAuthority: String? = null
     private var popupWebView: WebView? = null
+    // True once the popup has entered an auth/connect flow (allowed host,
+    // OAuth host or OAuth-looking URL). From then on its redirect chain may
+    // pass through unknown intermediate hosts and stays in-app; a popup whose
+    // first real navigation is a plain external link is handed to the system
+    // browser instead.
+    private var popupAuthFlow: Boolean = false
+    // Whether the popup came from a user gesture. Async Connect popups have
+    // no gesture and are allowed for auth URLs, but a gesture-less popup to
+    // a plain external site is dropped instead of auto-opening the browser.
+    private var popupUserGesture: Boolean = false
     private var mainInputEnabled: Boolean = false
     private var popupInputEnabled: Boolean = false
     private var closingFromManager: Boolean = false
@@ -180,6 +191,17 @@ class AccountWebActivity : AppCompatActivity() {
 
     companion object {
         private var proxyOwner: java.lang.ref.WeakReference<AccountWebActivity>? = null
+
+        // Document-start handler for the browser-extension runtime, per
+        // WebView. Parked account pages are reused across sessions, so the
+        // previous session's handler must be removed and replaced with the
+        // current spec's script; otherwise a newly installed/updated/
+        // disabled extension would keep running (or not running) with the
+        // stale script captured when the view was first created.
+        private val extensionScriptHandlers =
+            java.util.Collections.synchronizedMap(
+                java.util.WeakHashMap<WebView, ScriptHandler>()
+            )
 
         private const val QUOTA_HOOK_INIT_SCRIPT = """
             (() => {
@@ -591,10 +613,21 @@ class AccountWebActivity : AppCompatActivity() {
             "doc", "docx", "xls", "xlsx", "ppt", "pptx", "apk",
         )
 
+        // Google (and others) reject OAuth from embedded WebViews with
+        // disallowed_useragent when the UA carries the "; wv" WebView token
+        // and the legacy "Version/x" token. Strip both so the UA reads as
+        // mobile Chrome. This is best-effort only: Google can still detect a
+        // WebView via client hints / X-Requested-With, which Android does not
+        // let us remove; the officially supported Google path remains a
+        // Custom Tab / system browser (see openAuthTab).
         private fun sanitizeAndroidUserAgent(raw: String): String {
             return raw
                 .replace("; wv)", ")")
+                .replace(";wv)", ")")
+                .replace(" wv)", ")")
                 .replace(Regex("""Version/\d+(?:\.\d+)*\s+"""), "")
+                .replace(Regex("""\s{2,}"""), " ")
+                .trim()
         }
 
         private fun parseContentDispositionFilename(header: String?): String? {
@@ -1137,8 +1170,27 @@ class AccountWebActivity : AppCompatActivity() {
                         hideFullscreenCustomView()
                         return
                     }
-                    if (popupWebView != null) {
-                        destroyPopupWebView()
+                    val popup = popupWebView
+                    if (popup != null) {
+                        if (popup.canGoBack()) {
+                            popup.goBack()
+                        } else {
+                            destroyPopupWebView()
+                        }
+                        return
+                    }
+                    // Main frame may be on an OAuth/external page reached by a
+                    // redirect chain; Back should walk history back to the
+                    // account page instead of leaving the account entirely.
+                    val main = mainWebView
+                    val spec = currentSpec
+                    if (main != null && spec != null && main.canGoBack() &&
+                        !AccountSessionCoordinator.hostMatchesAllowed(
+                            main.url?.let(Uri::parse),
+                            spec.allowedHosts,
+                        )
+                    ) {
+                        main.goBack()
                         return
                     }
                     returnToAccountList()
@@ -1481,15 +1533,31 @@ class AccountWebActivity : AppCompatActivity() {
         WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
 
     private fun buildVaultUrls(spec: AndroidAccountSessionSpec): List<String> {
-        val urls = ArrayList<String>(1 + spec.allowedHosts.size)
+        // Include OAuth hosts so connector sign-in cookies (Google, GitHub,
+        // ...) are snapshotted into this account's legacy vault and survive
+        // account switches on devices without WebView multi-profile.
+        val hosts = spec.allowedHosts + AccountSessionCoordinator.OAUTH_HOSTS
+        val urls = ArrayList<String>(1 + hosts.size)
         urls.add(spec.entryUrl)
-        for (h in spec.allowedHosts) {
+        for (h in hosts) {
             val clean = h.trim().trimStart('.').lowercase()
             if (clean.isNotEmpty() && !clean.startsWith("*")) {
-                urls.add("https://$clean/")
+                val url = "https://$clean/"
+                if (url !in urls) urls.add(url)
             }
         }
         return urls
+    }
+
+    private fun flushAccountCookies(view: WebView?) {
+        runCatching {
+            val cm = if (supportsMultiProfile() && view != null) {
+                WebViewCompat.getProfile(view).cookieManager
+            } else {
+                android.webkit.CookieManager.getInstance()
+            }
+            cm.flush()
+        }
     }
 
     private fun snapshotLegacyVaultIfNeeded(spec: AndroidAccountSessionSpec?, currentUrl: String? = null) {
@@ -1583,10 +1651,6 @@ class AccountWebActivity : AppCompatActivity() {
                     view: WebView,
                     request: WebResourceRequest,
                 ): Boolean {
-                    val scheme = request.url?.scheme?.lowercase() ?: ""
-                    if (scheme !in setOf("http", "https", "about", "blob", "data")) {
-                        return true
-                    }
                     if (!request.isForMainFrame) {
                         return false
                     }
@@ -1602,9 +1666,7 @@ class AccountWebActivity : AppCompatActivity() {
                         LegacyCookieVault.activeUuid(applicationContext) == spec.uuid
                     }
                     val uri = Uri.parse(url)
-                    if (!boundOk ||
-                        !AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts)
-                    ) {
+                    if (!boundOk) {
                         AccountSessionCoordinator.emitSessionFailed(
                             spec.switchSeq,
                             spec.viewInstanceId,
@@ -1616,6 +1678,19 @@ class AccountWebActivity : AppCompatActivity() {
                         closeAndFinishFromManager()
                         return
                     }
+                    if (!AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts)) {
+                        // OAuth/connect hop (accounts.google.com,
+                        // github.com/login/oauth, ...) or a redirect chain
+                        // that left the provider hosts. Do not kill the
+                        // session and do not report it as the committed
+                        // account page; just make it visible and usable so
+                        // the user can finish signing in and be redirected
+                        // back to the provider callback.
+                        if (uri.scheme.equals("https", ignoreCase = true)) {
+                            revealAuthPageLocally(view, uri.host.orEmpty())
+                        }
+                        return
+                    }
 
                     committedAuthority = if (mainLoadFailed) null else uri.encodedAuthority
                     AccountSessionCoordinator.emitPageCommitVisible(spec, url)
@@ -1624,8 +1699,17 @@ class AccountWebActivity : AppCompatActivity() {
                 override fun onPageFinished(view: WebView, url: String?) {
                     if (!ownsMainView(view, spec)) return
                     snapshotLegacyVaultIfNeeded(spec, url)
+                    flushAccountCookies(view)
+                    warnIfGoogleBlockedWebView(view, url)
                     spec.desktopBridgeScript?.takeIf { it.isNotBlank() }?.let { bridgeJs ->
                         view.evaluateJavascript(bridgeJs, null)
+                    }
+                    // Fallback delivery: on WebViews with document-start
+                    // support this is a no-op re-check (the runtime guard
+                    // dedupes by content hash + URL); without it, this is
+                    // what makes content scripts run at all.
+                    spec.extensionScript?.takeIf { it.isNotBlank() }?.let { extJs ->
+                        view.evaluateJavascript(extJs, null)
                     }
                     val runnable = identityProbeRunnable
                     if (runnable != null && mainInputEnabled &&
@@ -1660,11 +1744,20 @@ class AccountWebActivity : AppCompatActivity() {
                     isUserGesture: Boolean,
                     resultMsg: Message?,
                 ): Boolean {
-                    if (!isUserGesture || resultMsg == null || popupWebView != null) {
+                    // Do not require isUserGesture: Connect flows commonly
+                    // fetch an authorization URL first and call window.open
+                    // after the await, when the gesture token has expired.
+                    // The popup's first navigation is classified in
+                    // decideMainFrameOverride (auth stays in-app, a plain
+                    // external link goes to the system browser).
+                    if (resultMsg == null) {
                         return false
                     }
                     if (!ownsMainView(view, spec)) return false
-                    return createBoundAuthPopup(spec, resultMsg)
+                    if (popupWebView != null) {
+                        return routeExtraWindow(spec, resultMsg)
+                    }
+                    return createBoundAuthPopup(spec, resultMsg, isUserGesture)
                 }
 
                 override fun onPermissionRequest(request: PermissionRequest) {
@@ -1758,6 +1851,13 @@ class AccountWebActivity : AppCompatActivity() {
                         }
                         spec.desktopBridgeScript?.takeIf { it.isNotBlank() }?.let { bridgeJs ->
                             created.evaluateJavascript(bridgeJs, null)
+                        }
+                        // A parked page was loaded before this session, so
+                        // its document-start script is the old one; evaluate
+                        // the current runtime now so a just-installed or
+                        // updated extension takes effect immediately.
+                        spec.extensionScript?.takeIf { it.isNotBlank() }?.let { extJs ->
+                            created.evaluateJavascript(extJs, null)
                         }
                         committedAuthority = Uri.parse(restoredUrl).encodedAuthority
                         AccountSessionCoordinator.emitPageCommitVisible(spec, restoredUrl)
@@ -1859,6 +1959,7 @@ class AccountWebActivity : AppCompatActivity() {
     private fun createBoundAuthPopup(
         spec: AndroidAccountSessionSpec,
         resultMsg: Message,
+        isUserGesture: Boolean,
     ): Boolean {
         val popup = WebView(this)
         if (supportsMultiProfile()) {
@@ -1880,10 +1981,15 @@ class AccountWebActivity : AppCompatActivity() {
         popup.isFocusableInTouchMode = false
         popup.setOnTouchListener { _, _ -> !popupInputEnabled }
 
+        popupAuthFlow = false
+        popupUserGesture = isUserGesture
         configureAccountWebView(
             wv = popup,
             spec = spec,
-            supportMultipleWindows = false,
+            // OAuth providers open child windows from inside the popup
+            // (account chooser, consent, 2FA); allow that and route the
+            // child through routeExtraWindow.
+            supportMultipleWindows = true,
             applyInitialSettings = true,
             isPopup = true,
         )
@@ -1893,10 +1999,6 @@ class AccountWebActivity : AppCompatActivity() {
                 view: WebView,
                 request: WebResourceRequest,
             ): Boolean {
-                val scheme = request.url?.scheme?.lowercase() ?: ""
-                if (scheme !in setOf("http", "https", "about", "blob", "data")) {
-                    return true
-                }
                 if (!request.isForMainFrame) {
                     return false
                 }
@@ -1928,12 +2030,15 @@ class AccountWebActivity : AppCompatActivity() {
                     LegacyCookieVault.activeUuid(applicationContext) == spec.uuid
                 }
                 val uri = Uri.parse(url)
-                if (!boundOk ||
-                    !AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts)
-                ) {
+                if (!boundOk || !uri.scheme.equals("https", ignoreCase = true)) {
                     destroyPopupWebView()
                     return
                 }
+                // Any https page that reached commit inside an auth popup is
+                // shown (OAuth host, provider callback, or an intermediate
+                // redirect host). Plain external links never get here: they
+                // are handed to the system browser in
+                // decideMainFrameOverride before loading.
                 val host = uri.host ?: ""
                 popupDomainLabel.text = AccountSessionLanguage.text("认证域名 · $host", "Sign-in domain · $host")
                 popupOverlayRoot.visibility = View.VISIBLE
@@ -1943,6 +2048,13 @@ class AccountWebActivity : AppCompatActivity() {
                 popupInputEnabled = true
             }
 
+            override fun onPageFinished(view: WebView, url: String?) {
+                if (view !== popupWebView) return
+                snapshotLegacyVaultIfNeeded(spec, url)
+                flushAccountCookies(view)
+                warnIfGoogleBlockedWebView(view, url)
+            }
+
             override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
                 if (view === popupWebView) destroyPopupWebView()
                 return true
@@ -1950,8 +2062,50 @@ class AccountWebActivity : AppCompatActivity() {
         }
 
         popup.webChromeClient = object : WebChromeClient() {
+            override fun onCreateWindow(
+                view: WebView,
+                isDialog: Boolean,
+                isUserGesture: Boolean,
+                resultMsg: Message?,
+            ): Boolean {
+                if (resultMsg == null || view !== popupWebView) return false
+                return routeExtraWindow(spec, resultMsg)
+            }
+
             override fun onCloseWindow(window: WebView?) {
                 if (window === popupWebView) destroyPopupWebView()
+            }
+
+            override fun onShowFileChooser(
+                webView: WebView,
+                filePathCallback: ValueCallback<Array<Uri>>,
+                fileChooserParams: FileChooserParams?,
+            ): Boolean {
+                if (webView !== popupWebView) {
+                    filePathCallback.onReceiveValue(null)
+                    return true
+                }
+                cancelPendingFileChooser()
+                pendingFilePathCallback = filePathCallback
+                val allowMultiple = fileChooserParams?.mode == FileChooserParams.MODE_OPEN_MULTIPLE
+                val primaryIntent = runCatching {
+                    fileChooserParams?.createIntent()?.apply {
+                        if (allowMultiple) putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                    }
+                }.getOrNull()
+                if (primaryIntent != null && runCatching { fileChooserLauncher.launch(primaryIntent) }.isSuccess) {
+                    return true
+                }
+                val fallbackIntent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "*/*"
+                    if (allowMultiple) putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                }
+                if (runCatching { fileChooserLauncher.launch(fallbackIntent) }.isSuccess) {
+                    return true
+                }
+                cancelPendingFileChooser()
+                return false
             }
 
             override fun onPermissionRequest(request: PermissionRequest) {
@@ -1985,6 +2139,24 @@ class AccountWebActivity : AppCompatActivity() {
         transport.webView = popup
         resultMsg.sendToTarget()
         return true
+    }
+
+    // Show an OAuth/external page that the main frame was redirected to,
+    // without treating it as the committed account page. Needed when sign-in
+    // or a connector Connect flow leaves the provider hosts before (or
+    // after) the account page itself has been revealed.
+    private fun revealAuthPageLocally(view: WebView, host: String) {
+        if (host.isNotEmpty()) {
+            headerTitleView.text = AccountSessionLanguage.text(
+                "认证域名 · $host",
+                "Sign-in domain · $host",
+            )
+        }
+        loadingView.visibility = View.GONE
+        view.visibility = View.VISIBLE
+        view.isFocusable = true
+        view.isFocusableInTouchMode = true
+        mainInputEnabled = true
     }
 
     fun revealCommittedSession(switchSeq: Long, viewInstanceId: Long, title: String) {
@@ -2162,12 +2334,27 @@ class AccountWebActivity : AppCompatActivity() {
         val popup = popupWebView
         popupWebView = null
         popupInputEnabled = false
+        popupAuthFlow = false
+        popupUserGesture = false
         popupOverlayRoot.visibility = View.GONE
         popupDomainLabel.text = ""
         popupWebContainer.removeAllViews()
-        popup?.setDownloadListener(null)
-        popup?.removeJavascriptInterface(ANDROID_DOWNLOAD_BRIDGE_NAME)
-        popup?.destroy()
+        if (popup != null) {
+            // Persist whatever the auth flow set (provider callback cookies,
+            // third-party session) into this account's profile/vault before
+            // the popup goes away, then nudge the opener page so connector
+            // status polling that waits for focus/visibility re-checks.
+            snapshotLegacyVaultIfNeeded(currentSpec, popup.url)
+            flushAccountCookies(popup)
+            popup.setDownloadListener(null)
+            popup.removeJavascriptInterface(ANDROID_DOWNLOAD_BRIDGE_NAME)
+            popup.destroy()
+            mainWebView?.evaluateJavascript(
+                "try{window.dispatchEvent(new Event('focus'));" +
+                    "document.dispatchEvent(new Event('visibilitychange'));}catch(_){}",
+                null,
+            )
+        }
     }
 
     private fun releaseSessionViews(keepPage: Boolean = false) {
@@ -2220,25 +2407,36 @@ class AccountWebActivity : AppCompatActivity() {
                 android.webkit.CookieManager.getInstance()
             }
             cm.setAcceptCookie(true)
+            // OAuth consent/callback hops set cookies cross-site (provider
+            // <-> accounts.google.com / github.com); without third-party
+            // cookies the flow loops back to sign-in. Cookies stay inside
+            // this account's WebView profile (or legacy vault).
             cm.setAcceptThirdPartyCookies(wv, true)
+        }
+        // Always (re)apply window/UA settings, including for a cached
+        // WebView reused from RecentAccountPages.
+        wv.settings.apply {
+            setSupportMultipleWindows(supportMultipleWindows)
+            // Connect buttons often window.open() after an async fetch of
+            // the authorization URL; with this off Android drops the popup
+            // and the page reports a blocked popup / dead button.
+            javaScriptCanOpenWindowsAutomatically = true
+            val cleanUa = sanitizeAndroidUserAgent(userAgentString)
+            if (cleanUa != userAgentString) {
+                userAgentString = cleanUa
+            }
         }
         if (applyInitialSettings) {
             wv.settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
                 databaseEnabled = true
-                setSupportMultipleWindows(supportMultipleWindows)
-                javaScriptCanOpenWindowsAutomatically = false
                 allowFileAccess = false
                 allowContentAccess = false
                 mediaPlaybackRequiresUserGesture = false
                 useWideViewPort = true
                 loadWithOverviewMode = true
                 mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-                val cleanUa = sanitizeAndroidUserAgent(userAgentString)
-                if (cleanUa != userAgentString) {
-                    userAgentString = cleanUa
-                }
             }
             if (!isPopup && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
                 runCatching {
@@ -2272,6 +2470,25 @@ class AccountWebActivity : AppCompatActivity() {
                             setOf("*"),
                         )
                     }
+                }
+            }
+        }
+        // Browser-extension runtime at document start, so content scripts
+        // with run_at=document_start really run before page scripts.
+        // Re-registered on every bind (cached/parked views included) after
+        // removing the previous handler. Origin rules "*" because match
+        // patterns are enforced inside the runtime itself.
+        synchronized(extensionScriptHandlers) {
+            extensionScriptHandlers.remove(wv)?.let { handler ->
+                runCatching { handler.remove() }
+            }
+            val extScript = spec.extensionScript?.takeIf { it.isNotBlank() }
+            if (extScript != null &&
+                WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
+            ) {
+                runCatching {
+                    extensionScriptHandlers[wv] =
+                        WebViewCompat.addDocumentStartJavaScript(wv, extScript, setOf("*"))
                 }
             }
         }
@@ -2328,23 +2545,193 @@ class AccountWebActivity : AppCompatActivity() {
         mediaPermissionLauncher.launch(missingPerms.toTypedArray())
     }
 
+    // Google may still refuse OAuth inside a WebView (disallowed_useragent)
+    // despite the cleaned UA; that is Google policy and the officially
+    // supported route is a Custom Tab / system browser. Surface that
+    // plainly instead of leaving the user on Google's error page.
+    private fun warnIfGoogleBlockedWebView(view: WebView, url: String?) {
+        val uri = url?.let(Uri::parse) ?: return
+        if (!AccountSessionCoordinator.isGoogleOAuthHost(uri)) return
+        view.evaluateJavascript(
+            "(()=>{const t=(document.body&&document.body.innerText)||'';" +
+                "return /disallowed_useragent|browser or app may not be secure/i.test(t);})()",
+        ) { raw ->
+            if (raw == "true") {
+                showDownloadStatus(
+                    AccountSessionLanguage.text(
+                        "Google menolak login di WebView aplikasi. Tutup popup ini, lalu hubungkan lewat browser sistem / impor cookie di Pengaturan Akun.",
+                        "Google refused sign-in inside the app WebView. Close this popup and connect via the system browser / cookie import in Account Settings.",
+                    ),
+                    canOpen = false, showDir = false, isError = true, autoHide = false,
+                )
+            }
+        }
+    }
+
+    private fun openExternalBrowser(uri: Uri): Boolean {
+        val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+        }
+        return try {
+            startActivity(intent)
+            true
+        } catch (_: ActivityNotFoundException) {
+            showDownloadStatus(
+                AccountSessionLanguage.text(
+                    "Tidak ada browser untuk membuka link ini",
+                    "No browser available to open this link",
+                ),
+                canOpen = false, showDir = false, isError = true, autoHide = true,
+            )
+            false
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    // Non-http(s) main-frame navigations: OAuth deep-link callbacks return to
+    // the app, mailto/tel/etc. go to their handler app, intent:// is parsed
+    // with its component stripped. Everything else is swallowed.
+    private fun handleExternalScheme(uri: Uri, isPopup: Boolean): Boolean {
+        val scheme = uri.scheme?.lowercase().orEmpty()
+        when (scheme) {
+            "cue", "cuedev", "hark-desktop" -> {
+                AccountSessionCoordinator.emitOAuthCallback(applicationContext, uri.toString())
+                if (isPopup) destroyPopupWebView()
+            }
+            "mailto", "tel", "sms", "smsto", "geo", "market" -> {
+                runCatching {
+                    startActivity(
+                        Intent(Intent.ACTION_VIEW, uri).apply {
+                            addCategory(Intent.CATEGORY_BROWSABLE)
+                        },
+                    )
+                }
+                if (isPopup) destroyPopupWebView()
+            }
+            "intent" -> {
+                val parsed = runCatching {
+                    Intent.parseUri(uri.toString(), Intent.URI_INTENT_SCHEME)
+                }.getOrNull()
+                val fallback = parsed?.getStringExtra("browser_fallback_url")
+                val launched = parsed != null && runCatching {
+                    parsed.component = null
+                    parsed.selector = null
+                    parsed.addCategory(Intent.CATEGORY_BROWSABLE)
+                    startActivity(parsed)
+                }.isSuccess
+                if (!launched && !fallback.isNullOrBlank()) {
+                    runCatching { Uri.parse(fallback) }.getOrNull()
+                        ?.takeIf {
+                            it.scheme.equals("https", ignoreCase = true) ||
+                                it.scheme.equals("http", ignoreCase = true)
+                        }
+                        ?.let { openExternalBrowser(it) }
+                }
+                if (isPopup) destroyPopupWebView()
+            }
+        }
+        return true
+    }
+
+    // A second window.open / target=_blank while the auth popup is already
+    // open (or a child window opened from inside the popup). We keep a
+    // single popup slot, so intercept the extra window's first navigation
+    // on a transient WebView and route it: auth/allowed URLs load in the
+    // existing popup (same account profile), plain external links go to the
+    // system browser. window.opener/postMessage to the extra window is not
+    // preserved in this fallback path.
+    private fun routeExtraWindow(
+        spec: AndroidAccountSessionSpec,
+        resultMsg: Message,
+    ): Boolean {
+        val transient = WebView(this)
+        if (supportsMultiProfile()) {
+            runCatching { WebViewCompat.setProfile(transient, spec.uuid) }
+        }
+        var routed = false
+        transient.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(
+                view: WebView,
+                request: WebResourceRequest,
+            ): Boolean {
+                if (!request.isForMainFrame) return false
+                val uri = request.url ?: return true
+                val raw = uri.toString()
+                if (raw == "about:blank" || raw == "about:srcdoc") return false
+                if (routed) return true
+                routed = true
+                val scheme = uri.scheme?.lowercase().orEmpty()
+                when {
+                    scheme != "http" && scheme != "https" ->
+                        handleExternalScheme(uri, isPopup = false)
+                    AccountSessionCoordinator.isAccountNavigable(uri, spec.allowedHosts) ||
+                        AccountSessionCoordinator.isOAuthFlowUrl(uri) -> {
+                        val popup = popupWebView
+                        if (popup != null) {
+                            popupAuthFlow = true
+                            popup.loadUrl(raw)
+                        } else {
+                            openExternalBrowser(uri)
+                        }
+                    }
+                    else -> {
+                        val target = AccountSessionCoordinator.unwrapLinkShim(uri) ?: uri
+                        openExternalBrowser(target)
+                    }
+                }
+                uiHandler.post { runCatching { transient.destroy() } }
+                return true
+            }
+        }
+        val transport = resultMsg.obj as? WebView.WebViewTransport ?: run {
+            transient.destroy()
+            return false
+        }
+        transport.webView = transient
+        resultMsg.sendToTarget()
+        uiHandler.postDelayed({
+            if (!routed) runCatching { transient.destroy() }
+        }, 30_000L)
+        return true
+    }
+
+    /**
+     * Navigation policy for the account WebView (main frame and auth popup).
+     *
+     * - Provider hosts, known OAuth hosts (accounts.google.com,
+     *   github.com/login/oauth, login.microsoftonline.com, ...) and
+     *   OAuth-looking URLs load in-app, inside this account's profile, so a
+     *   connector Connect flow can redirect out and back to the provider
+     *   callback with the right cookies.
+     * - Once a popup is in an auth flow, its whole https redirect chain
+     *   stays in-app (unknown intermediate IdP hosts included).
+     * - A plain external link (chat link click, target=_blank, window.open)
+     *   opens in the system browser; the chat page stays put.
+     * - Server redirects and JS-driven navigations in the main frame are
+     *   allowed in-app: that is how main-frame Connect flows leave for an
+     *   unknown provider host, and Back walks history back to the account.
+     *
+     * Previously every non-allowed https navigation was treated as a
+     * possible download, probed with a bare GET, and then swallowed when it
+     * turned out to be a web page — which made chat links dead and burned
+     * one-time/OAuth URLs. Downloads are now only intercepted on explicit
+     * download hints.
+     */
     private fun decideMainFrameOverride(
         view: WebView,
         spec: AndroidAccountSessionSpec,
         request: WebResourceRequest,
         isPopup: Boolean,
     ): Boolean {
-        val uri = request.url
+        val uri = request.url ?: return true
         val raw = uri.toString()
-        if (isPopup && raw == "about:blank") {
-            return false
-        }
-        if (raw == "about:srcdoc") {
+        if (raw == "about:blank" || raw == "about:srcdoc") {
             return false
         }
         if (raw.startsWith("blob:", ignoreCase = true)) {
             val innerUri = runCatching { Uri.parse(raw.substring(5)) }.getOrNull()
-            val allowed = AccountSessionCoordinator.hostMatchesAllowed(innerUri, spec.allowedHosts)
+            val allowed = AccountSessionCoordinator.isAccountNavigable(innerUri, spec.allowedHosts)
             if (allowed) {
                 handleDownloadRequest(view, spec, raw, null, null, null, isPopup)
             } else if (isPopup) {
@@ -2352,26 +2739,40 @@ class AccountWebActivity : AppCompatActivity() {
             }
             return true
         }
-        if (AccountSessionCoordinator.isGoogleOAuthHost(uri) && !spec.allowedHosts.any { it == "*" }) {
-            if (isPopup) destroyPopupWebView()
-            AccountSessionCoordinator.emitExternalAuthUnavailable(
-                spec.switchSeq,
-                spec.viewInstanceId,
-                AccountSessionLanguage.text(
-                    "Google OAuth 按政策需使用系统浏览器，请使用邮箱/手机号登录，或在账号设置中通过「导入 Cookie」载入登录态",
-                    "Google OAuth requires the system browser. Sign in with email/phone or import cookies in Account Settings.",
-                ),
-                raw,
-            )
+        val scheme = uri.scheme?.lowercase().orEmpty()
+        if (scheme == "data") {
+            handleDownloadRequest(view, spec, raw, null, null, null, isPopup)
             return true
         }
+        if (scheme != "http" && scheme != "https") {
+            return handleExternalScheme(uri, isPopup)
+        }
+
+        // Judge link-shim URLs by their wrapped destination.
+        val unwrapped = AccountSessionCoordinator.unwrapLinkShim(uri)
+        if (unwrapped != null) {
+            return if (AccountSessionCoordinator.isAccountNavigable(unwrapped, spec.allowedHosts) ||
+                AccountSessionCoordinator.isOAuthFlowUrl(unwrapped)
+            ) {
+                if (isPopup) popupAuthFlow = true
+                view.loadUrl(unwrapped.toString())
+                true
+            } else {
+                if (!isPopup || popupAuthFlow || popupUserGesture || request.hasGesture()) {
+                    openExternalBrowser(unwrapped)
+                }
+                if (isPopup && !popupAuthFlow) destroyPopupWebView()
+                true
+            }
+        }
+
         val allowed = AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts)
-        val downloadHint = shouldInterceptUrlAsDownload(uri, checkExtension = request.isRedirect || !allowed)
-        val sourceUrl = if (isPopup && popupOverlayRoot.visibility != View.VISIBLE) mainWebView?.url else view.url
-        val probeAttachment = !allowed && !downloadHint && uri.scheme.equals("https", ignoreCase = true) &&
-            request.method == "GET" && (request.hasGesture() || request.isRedirect || isPopup) &&
-            AccountSessionCoordinator.hostMatchesAllowed(sourceUrl?.let(Uri::parse), spec.allowedHosts)
-        if (downloadHint || probeAttachment) {
+        val oauthFlow = AccountSessionCoordinator.isOAuthFlowUrl(uri)
+        val downloadHint = shouldInterceptUrlAsDownload(
+            uri,
+            checkExtension = !oauthFlow && (request.isRedirect || !allowed),
+        )
+        if (downloadHint && !oauthFlow) {
             handleDownloadRequest(
                 view = view,
                 spec = spec,
@@ -2380,14 +2781,41 @@ class AccountWebActivity : AppCompatActivity() {
                 contentDisposition = null,
                 mimeType = null,
                 isPopup = isPopup,
-                probeAttachment = probeAttachment,
             )
             return true
         }
-        if (!allowed && isPopup) {
-            destroyPopupWebView()
+
+        if (AccountSessionCoordinator.isAccountNavigable(uri, spec.allowedHosts) || oauthFlow) {
+            if (isPopup) popupAuthFlow = true
+            return false
         }
-        return !allowed
+
+        if (isPopup) {
+            if (popupAuthFlow && scheme == "https") {
+                // Redirect chain inside an auth popup (unknown IdP hop,
+                // provider dashboard, ...): stay in the account profile.
+                return false
+            }
+            // Plain external link opened as a popup (target=_blank /
+            // window.open): hand it to the system browser, unless the
+            // popup had no user gesture (popunder), which is dropped.
+            if (popupUserGesture || request.hasGesture()) {
+                openExternalBrowser(uri)
+            }
+            destroyPopupWebView()
+            return true
+        }
+
+        if (request.method.equals("GET", ignoreCase = true) &&
+            request.hasGesture() && !request.isRedirect
+        ) {
+            // User tapped an external link in the chat page.
+            openExternalBrowser(uri)
+            return true
+        }
+        // Redirect chain or JS-driven navigation (main-frame Connect flow,
+        // form POST to an IdP, ...): let it load in-app.
+        return false
     }
 
     private fun handleDownloadRequest(

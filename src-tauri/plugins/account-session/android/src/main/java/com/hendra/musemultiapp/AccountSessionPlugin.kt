@@ -105,6 +105,7 @@ class OpenSessionArgs {
     var viewInstanceId: Long = 0L
     var isColdStart: Boolean = false
     var desktopBridgeScript: String? = null
+    var extensionScript: String? = null
 }
 
 @InvokeArg
@@ -199,6 +200,14 @@ class DownloadApkArgs {
     var userAgent: String = ""
 }
 
+@InvokeArg
+class MockLocationArgs {
+    var enabled: Boolean = false
+    var latitude: Double = 0.0
+    var longitude: Double = 0.0
+    var accuracyM: Double = 25.0
+}
+
 @TauriPlugin
 class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
     init {
@@ -250,6 +259,57 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                 }
             )
         }
+    }
+
+
+    @Command
+    fun openDeveloperSettings(invoke: Invoke) {
+        val opened = MockLocationManager.openDeveloperSettings(activity)
+        invoke.resolve(JSObject().apply { put("opened", opened) })
+    }
+
+    @Command
+    fun getMockLocationStatus(invoke: Invoke) {
+        val status = MockLocationManager.status(activity)
+        val providers = JSArray()
+        status.providers.forEach { providers.put(it) }
+        invoke.resolve(JSObject().apply {
+            put("developerOptionsEnabled", status.developerOptionsEnabled)
+            put("mockActive", status.mockActive)
+            put("providers", providers)
+            put("error", status.error)
+        })
+    }
+
+    @Command
+    fun setMockLocation(invoke: Invoke) {
+        val args = invoke.parseArgs(MockLocationArgs::class.java)
+        if (!args.enabled) {
+            MockLocationManager.stop(activity)
+            val status = MockLocationManager.status(activity)
+            invoke.resolve(JSObject().apply {
+                put("developerOptionsEnabled", status.developerOptionsEnabled)
+                put("mockActive", false)
+                put("providers", JSArray())
+                put("error", null as String?)
+            })
+            return
+        }
+        val error = MockLocationManager.start(
+            activity,
+            args.latitude,
+            args.longitude,
+            args.accuracyM.toFloat(),
+        )
+        val status = MockLocationManager.status(activity)
+        val providers = JSArray()
+        status.providers.forEach { providers.put(it) }
+        invoke.resolve(JSObject().apply {
+            put("developerOptionsEnabled", status.developerOptionsEnabled)
+            put("mockActive", status.mockActive)
+            put("providers", providers)
+            put("error", error)
+        })
     }
 
     @Command
@@ -329,6 +389,7 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                         viewInstanceId = args.viewInstanceId,
                         isColdStart = args.isColdStart,
                         desktopBridgeScript = args.desktopBridgeScript,
+                        extensionScript = args.extensionScript,
                     )
 
                     val existing = AccountSessionCoordinator.beginSession(spec)

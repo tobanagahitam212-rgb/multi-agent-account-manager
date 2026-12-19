@@ -22,6 +22,7 @@ data class AndroidAccountSessionSpec(
     val viewInstanceId: Long,
     val isColdStart: Boolean,
     val desktopBridgeScript: String? = null,
+    val extensionScript: String? = null,
 )
 
 object AccountSessionCoordinator {
@@ -215,6 +216,132 @@ object AccountSessionCoordinator {
         if (uri == null) return false
         val host = uri.host?.lowercase() ?: return false
         return host == "accounts.google.com" || host.endsWith(".accounts.google.com")
+    }
+
+    // Connector "Connect" flows (Google Drive, GitHub, Microsoft, Notion, ...)
+    // leave the provider's allowedHosts and land on the third party's OAuth
+    // host, then redirect back to the provider callback. Those hosts must be
+    // navigable inside the per-account WebView profile, otherwise the callback
+    // completes in a different cookie jar (system browser) and the account
+    // never sees the connection. Suffix-matched, https only.
+    val OAUTH_HOSTS: List<String> = listOf(
+        // Google (Drive/Gmail/Calendar connect + sign-in)
+        "accounts.google.com", "myaccount.google.com", "accounts.youtube.com",
+        "drive.google.com", "docs.google.com", "oauth2.googleapis.com",
+        // GitHub / GitLab / Bitbucket
+        "github.com", "api.github.com", "gitlab.com", "bitbucket.org",
+        // Microsoft
+        "login.microsoftonline.com", "login.live.com", "login.microsoft.com",
+        "account.microsoft.com", "account.live.com",
+        // Apple
+        "appleid.apple.com", "idmsa.apple.com",
+        // Common connector providers
+        "notion.so", "notion.com", "api.notion.com",
+        "slack.com", "api.slack.com",
+        "dropbox.com", "api.dropboxapi.com",
+        "box.com", "account.box.com",
+        "atlassian.com", "atlassian.net", "id.atlassian.com", "auth.atlassian.com",
+        "linear.app", "figma.com", "canva.com", "airtable.com",
+        "asana.com", "app.asana.com", "monday.com", "auth.monday.com",
+        "clickup.com", "app.clickup.com", "todoist.com",
+        "discord.com", "linkedin.com", "www.linkedin.com",
+        "accounts.spotify.com", "zoom.us", "hubspot.com", "app.hubspot.com",
+        "salesforce.com", "login.salesforce.com", "test.salesforce.com",
+        "stripe.com", "checkout.stripe.com", "connect.stripe.com",
+        "evernote.com", "trello.com", "miro.com", "webflow.com",
+        "supabase.com", "supabase.co", "vercel.com", "netlify.com",
+        "auth0.com", "okta.com", "onelogin.com", "pingidentity.com",
+        "facebook.com", "instagram.com", "x.com", "twitter.com",
+    )
+
+    // Mirrors EMBEDDED_WIDGET_HOSTS in providers.rs (captcha / payment widgets
+    // that legitimately appear as top-level hops inside auth flows).
+    private val EMBEDDED_WIDGET_HOSTS: List<String> = listOf(
+        "challenges.cloudflare.com", "turnstile.cloudflare.com",
+        "hcaptcha.com", "recaptcha.net", "recaptcha.google.com",
+        "gstatic.com", "fbsbx.com", "arkoselabs.com", "funcaptcha.com",
+        "friendlycaptcha.com", "geetest.com", "captcha-delivery.com",
+        "firebaseapp.com", "stripe.com", "stripecdn.com",
+    )
+
+    // Link shims wrap the real destination in ?u= / ?url=. Unwrap before
+    // classifying so a chat link is judged by its target, not the shim.
+    private val LINK_SHIM_HOSTS: List<String> = listOf(
+        "l.meta.ai", "l.facebook.com", "lm.facebook.com", "l.instagram.com",
+    )
+
+    fun hostMatchesAny(uri: Uri?, hosts: List<String>): Boolean {
+        if (uri == null || !uri.scheme.equals("https", ignoreCase = true)) {
+            return false
+        }
+        val host = uri.host?.lowercase() ?: return false
+        return hosts.any { allowed ->
+            val clean = allowed.lowercase()
+            host == clean || host.endsWith(".$clean")
+        }
+    }
+
+    fun isOAuthHost(uri: Uri?): Boolean = hostMatchesAny(uri, OAUTH_HOSTS)
+
+    fun isEmbeddedWidgetHost(uri: Uri?): Boolean {
+        if (hostMatchesAny(uri, EMBEDDED_WIDGET_HOSTS)) return true
+        val host = uri?.host?.lowercase() ?: return false
+        return (host == "www.google.com" || host == "google.com") &&
+            uri.path.orEmpty().startsWith("/recaptcha")
+    }
+
+    /**
+     * True when a URL looks like an OAuth/OIDC/SAML authorization request even
+     * on a host we do not know (unknown SaaS connector). Requires strong
+     * markers so an ordinary chat link to e.g. example.com/login is not
+     * mistaken for an auth flow.
+     */
+    fun isOAuthFlowUrl(uri: Uri?): Boolean {
+        if (uri == null || !uri.scheme.equals("https", ignoreCase = true)) {
+            return false
+        }
+        if (isOAuthHost(uri)) return true
+        val host = uri.host?.lowercase() ?: return false
+        val path = uri.path?.lowercase().orEmpty()
+        val params = runCatching { uri.queryParameterNames }.getOrDefault(emptySet())
+            .map { it.lowercase() }.toSet()
+        if ("response_type" in params || "code_challenge" in params ||
+            "samlrequest" in params || "samlresponse" in params
+        ) {
+            return true
+        }
+        if ("client_id" in params && ("redirect_uri" in params || "scope" in params)) {
+            return true
+        }
+        if (path.contains("/oauth") || path.contains("/openid") ||
+            path.contains("/saml") || path.endsWith("/authorize")
+        ) {
+            return true
+        }
+        val authSubdomain = host.startsWith("auth.") || host.startsWith("accounts.") ||
+            host.startsWith("login.") || host.startsWith("sso.") ||
+            host.startsWith("oauth.") || host.startsWith("connect.")
+        return authSubdomain &&
+            (path.contains("auth") || path.contains("login") ||
+                path.contains("authorize") || path.contains("connect") ||
+                "client_id" in params || "redirect_uri" in params)
+    }
+
+    /** Hosts that may load as a top-level page inside the account WebView. */
+    fun isAccountNavigable(uri: Uri?, allowedHosts: List<String>): Boolean =
+        hostMatchesAllowed(uri, allowedHosts) || isOAuthHost(uri) ||
+            isEmbeddedWidgetHost(uri)
+
+    /** Returns the wrapped destination for known link shims, else null. */
+    fun unwrapLinkShim(uri: Uri?): Uri? {
+        if (uri == null) return null
+        val host = uri.host?.lowercase() ?: return null
+        if (host !in LINK_SHIM_HOSTS) return null
+        val target = uri.getQueryParameter("u") ?: uri.getQueryParameter("url")
+            ?: return null
+        val parsed = runCatching { Uri.parse(target) }.getOrNull() ?: return null
+        val scheme = parsed.scheme?.lowercase()
+        return if (scheme == "https" || scheme == "http") parsed else null
     }
 
     fun emitPageCommitVisible(spec: AndroidAccountSessionSpec, url: String) {
