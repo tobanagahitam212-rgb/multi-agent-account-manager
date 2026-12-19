@@ -543,10 +543,29 @@ object AccountSessionCoordinator {
         listOf("miro") to "miro.com",
     )
 
-    /** Native app candidate for a connect/OAuth URL, or null. */
+    /**
+     * Native app candidate for a connect/OAuth URL, or null.
+     * accounts.google.com is excluded: handing Google OAuth to the
+     * Search/Gmail app hijacks the flow and loses the browser
+     * account chooser the same-account step depends on. GitHub OAuth
+     * paths are excluded for the same reason (the GitHub app does
+     * not complete web OAuth authorize reliably); both go to the
+     * Custom Tab / phone browser instead.
+     */
     fun nativeAuthAppFor(uri: Uri?): NativeAuthApp? {
         if (uri == null || !uri.scheme.equals("https", ignoreCase = true)) return null
         val host = uri.host?.lowercase() ?: return null
+        if (host == "accounts.google.com" ||
+            host.endsWith(".accounts.google.com")
+        ) {
+            return null
+        }
+        val path = uri.path?.lowercase().orEmpty()
+        if ((host == "github.com" || host.endsWith(".github.com")) &&
+            (path.startsWith("/login/oauth") || path.startsWith("/oauth"))
+        ) {
+            return null
+        }
         for ((hosts, app) in NATIVE_AUTH_APPS_BY_HOST) {
             if (hosts.any { host == it || host.endsWith(".$it") }) return app
         }
@@ -555,6 +574,11 @@ object AccountSessionCoordinator {
             val mappedHost = NATIVE_AUTH_APP_SLUGS
                 .firstOrNull { (slugs, _) -> slugs.any { slug == it || slug.startsWith("$it-") } }
                 ?.second ?: return null
+            if (mappedHost == "accounts.google.com" ||
+                mappedHost == "github.com"
+            ) {
+                return null
+            }
             return NATIVE_AUTH_APPS_BY_HOST
                 .firstOrNull { (hosts, _) -> mappedHost in hosts }?.second
         }
@@ -567,12 +591,24 @@ object AccountSessionCoordinator {
      * app does not claim this exact URL as an App Link, or launching fails —
      * the caller then falls back to the Custom Tab / phone browser.
      */
-    fun tryOpenNativeAuthApp(context: Context, uri: Uri): String? {
-        val app = nativeAuthAppFor(uri) ?: return null
+    /** Outcome of a native-app launch attempt, for diagnostics. */
+    data class NativeAuthLaunch(
+        val label: String?,
+        val packageName: String?,
+        val detail: String,
+    )
+
+    fun tryOpenNativeAuthApp(context: Context, uri: Uri): NativeAuthLaunch {
+        val app = nativeAuthAppFor(uri)
+            ?: return NativeAuthLaunch(null, null, "no-native-candidate")
         val pm = context.packageManager
+        var lastDetail = "not-installed"
         for (pkg in app.packages) {
             val installed = runCatching { pm.getPackageInfo(pkg, 0) }.isSuccess
-            if (!installed) continue
+            if (!installed) {
+                lastDetail = "not-installed:$pkg"
+                continue
+            }
             val intent = Intent(Intent.ACTION_VIEW, uri).apply {
                 addCategory(Intent.CATEGORY_BROWSABLE)
                 `package` = pkg
@@ -583,11 +619,19 @@ object AccountSessionCoordinator {
             val resolves = runCatching {
                 pm.resolveActivity(intent, 0)?.activityInfo?.packageName == pkg
             }.getOrDefault(false)
-            if (!resolves) continue
-            val launched = runCatching { context.startActivity(intent) }.isSuccess
-            if (launched) return app.label
+            if (!resolves) {
+                lastDetail = "not-claimed:$pkg"
+                continue
+            }
+            try {
+                context.startActivity(intent)
+                return NativeAuthLaunch(app.label, pkg, "launched:$pkg")
+            } catch (t: Throwable) {
+                lastDetail = "launch-failed:$pkg:" +
+                    t.javaClass.simpleName
+            }
         }
-        return null
+        return NativeAuthLaunch(null, null, lastDetail)
     }
 
     /**
@@ -717,20 +761,15 @@ object AccountSessionCoordinator {
         if (label.isNotBlank()) terms.add(label.lowercase())
         val spaced = slug.trim().lowercase().replace('-', ' ').replace('_', ' ')
         if (spaced.isNotBlank()) terms.add(spaced)
+        // Narrow on purpose: generic "google"/"microsoft" must not
+        // match a different product's card (Gmail vs Drive vs
+        // Calendar) and report a false Connected. Only exact label /
+        // spaced slug, plus unambiguous aliases.
         when (slug.trim().lowercase()) {
             "gmail" -> terms.add("google mail")
             "x", "twitter" -> terms.add("twitter")
-            "google" -> {
-                terms.add("gmail")
-                terms.add("google drive")
-                terms.add("google calendar")
-            }
-            "microsoft" -> {
-                terms.add("outlook")
-                terms.add("onedrive")
-            }
         }
-        return terms.filter { it.length >= 2 }
+        return terms.filter { it.length >= 3 }
     }
 
     // ---- Pending external-auth return -------------------------------------
@@ -761,52 +800,128 @@ object AccountSessionCoordinator {
     private const val EXT_AUTH_LABEL_KEY = "pending_ext_auth_connector_label"
     private const val EXT_AUTH_TTL_MS = 30 * 60 * 1000L
 
+    // Pending records are per account uuid (plus a legacy single-slot
+    // record read for migration), written with commit() so process
+    // death in the phone browser cannot lose them, and kept armed
+    // until Connected is confirmed, the user cancels, or TTL expiry.
+    private fun pendingKey(base: String, uuid: String) = base + "_" + uuid
+
     fun savePendingExternalAuth(context: Context, pending: PendingExternalAuth) {
         context.applicationContext
             .getSharedPreferences(OAUTH_PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
+            .putString(pendingKey(EXT_AUTH_UUID_KEY, pending.uuid), pending.uuid)
+            .putString(
+                pendingKey(EXT_AUTH_RETURN_URL_KEY, pending.uuid),
+                pending.returnUrl)
+            .putString(
+                pendingKey(EXT_AUTH_HOST_KEY, pending.uuid), pending.authHost)
+            .putLong(
+                pendingKey(EXT_AUTH_TS_KEY, pending.uuid), pending.launchedAtMs)
+            .putString(
+                pendingKey(EXT_AUTH_SLUG_KEY, pending.uuid),
+                pending.connectorSlug)
+            .putString(
+                pendingKey(EXT_AUTH_LABEL_KEY, pending.uuid),
+                pending.connectorLabel)
+            // Legacy slot kept in sync for older readers.
             .putString(EXT_AUTH_UUID_KEY, pending.uuid)
             .putString(EXT_AUTH_RETURN_URL_KEY, pending.returnUrl)
             .putString(EXT_AUTH_HOST_KEY, pending.authHost)
             .putLong(EXT_AUTH_TS_KEY, pending.launchedAtMs)
             .putString(EXT_AUTH_SLUG_KEY, pending.connectorSlug)
             .putString(EXT_AUTH_LABEL_KEY, pending.connectorLabel)
-            .apply()
+            .commit()
     }
 
-    fun loadPendingExternalAuth(context: Context): PendingExternalAuth? {
+    fun loadPendingExternalAuth(
+        context: Context,
+        uuid: String? = null,
+    ): PendingExternalAuth? {
         val prefs = context.applicationContext
             .getSharedPreferences(OAUTH_PREFS_NAME, Context.MODE_PRIVATE)
-        val uuid = prefs.getString(EXT_AUTH_UUID_KEY, null)?.trim().orEmpty()
-        val ts = prefs.getLong(EXT_AUTH_TS_KEY, 0L)
-        if (uuid.isEmpty() || ts <= 0L ||
-            System.currentTimeMillis() - ts > EXT_AUTH_TTL_MS
-        ) {
-            if (uuid.isNotEmpty()) clearPendingExternalAuth(context)
-            return null
+        fun read(keyUuid: String?): PendingExternalAuth? {
+            val suffix = if (keyUuid.isNullOrEmpty()) "" else "_$keyUuid"
+            val storedUuid = prefs.getString(
+                EXT_AUTH_UUID_KEY + suffix, null)?.trim().orEmpty()
+            val ts = prefs.getLong(EXT_AUTH_TS_KEY + suffix, 0L)
+            if (storedUuid.isEmpty() || ts <= 0L) return null
+            if (!keyUuid.isNullOrEmpty() && storedUuid != keyUuid) return null
+            if (System.currentTimeMillis() - ts > EXT_AUTH_TTL_MS) {
+                clearPendingExternalAuth(context, storedUuid)
+                return null
+            }
+            return PendingExternalAuth(
+                uuid = storedUuid,
+                returnUrl = prefs.getString(
+                    EXT_AUTH_RETURN_URL_KEY + suffix, null).orEmpty(),
+                authHost = prefs.getString(
+                    EXT_AUTH_HOST_KEY + suffix, null).orEmpty(),
+                launchedAtMs = ts,
+                connectorSlug = prefs.getString(
+                    EXT_AUTH_SLUG_KEY + suffix, null).orEmpty(),
+                connectorLabel = prefs.getString(
+                    EXT_AUTH_LABEL_KEY + suffix, null).orEmpty(),
+            )
         }
-        return PendingExternalAuth(
-            uuid = uuid,
-            returnUrl = prefs.getString(EXT_AUTH_RETURN_URL_KEY, null).orEmpty(),
-            authHost = prefs.getString(EXT_AUTH_HOST_KEY, null).orEmpty(),
-            launchedAtMs = ts,
-            connectorSlug = prefs.getString(EXT_AUTH_SLUG_KEY, null).orEmpty(),
-            connectorLabel = prefs.getString(EXT_AUTH_LABEL_KEY, null).orEmpty(),
-        )
+        if (!uuid.isNullOrEmpty()) {
+            read(uuid)?.let { return it }
+            // Legacy single slot only counts for its own account.
+            return read(null)?.takeIf { it.uuid == uuid }
+        }
+        return read(null)
     }
 
-    fun clearPendingExternalAuth(context: Context) {
+    fun clearPendingExternalAuth(context: Context, uuid: String? = null) {
+        val prefs = context.applicationContext
+            .getSharedPreferences(OAUTH_PREFS_NAME, Context.MODE_PRIVATE)
+        val editor = prefs.edit()
+        if (!uuid.isNullOrEmpty()) {
+            for (base in listOf(
+                EXT_AUTH_UUID_KEY, EXT_AUTH_RETURN_URL_KEY,
+                EXT_AUTH_HOST_KEY, EXT_AUTH_TS_KEY,
+                EXT_AUTH_SLUG_KEY, EXT_AUTH_LABEL_KEY,
+            )) {
+                editor.remove(pendingKey(base, uuid))
+            }
+            // Clear the legacy slot only when it belongs to this
+            // account; never wipe another account's pending return.
+            if (prefs.getString(EXT_AUTH_UUID_KEY, null) == uuid) {
+                for (base in listOf(
+                    EXT_AUTH_UUID_KEY, EXT_AUTH_RETURN_URL_KEY,
+                    EXT_AUTH_HOST_KEY, EXT_AUTH_TS_KEY,
+                    EXT_AUTH_SLUG_KEY, EXT_AUTH_LABEL_KEY,
+                )) {
+                    editor.remove(base)
+                }
+            }
+        } else {
+            for (base in listOf(
+                EXT_AUTH_UUID_KEY, EXT_AUTH_RETURN_URL_KEY,
+                EXT_AUTH_HOST_KEY, EXT_AUTH_TS_KEY,
+                EXT_AUTH_SLUG_KEY, EXT_AUTH_LABEL_KEY,
+            )) {
+                editor.remove(base)
+            }
+        }
+        editor.commit()
+    }
+
+    // Per-account connector diagnostics text (sanitized by the caller:
+    // slug, host/path templates, detection source, masked identity;
+    // never credentials, query strings, or tokens).
+    fun saveConnectorDiagnostics(context: Context, uuid: String, text: String) {
         context.applicationContext
             .getSharedPreferences(OAUTH_PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
-            .remove(EXT_AUTH_UUID_KEY)
-            .remove(EXT_AUTH_RETURN_URL_KEY)
-            .remove(EXT_AUTH_HOST_KEY)
-            .remove(EXT_AUTH_TS_KEY)
-            .remove(EXT_AUTH_SLUG_KEY)
-            .remove(EXT_AUTH_LABEL_KEY)
-            .apply()
+            .putString("connector_diag_$uuid", text.take(6000))
+            .commit()
     }
+
+    fun loadConnectorDiagnostics(context: Context, uuid: String): String =
+        context.applicationContext
+            .getSharedPreferences(OAUTH_PREFS_NAME, Context.MODE_PRIVATE)
+            .getString("connector_diag_$uuid", null).orEmpty()
 
     /**
      * Deep-link OAuth callback landed: bring the originating account page

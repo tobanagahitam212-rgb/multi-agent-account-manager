@@ -18,7 +18,6 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.Window
-import android.webkit.JavascriptInterface
 import android.webkit.JsPromptResult
 import android.webkit.JsResult
 import android.webkit.WebResourceError
@@ -37,9 +36,6 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import org.json.JSONArray
-import org.json.JSONObject
-import org.json.JSONTokener
-import java.io.ByteArrayInputStream
 import java.io.File
 
 /**
@@ -54,22 +50,16 @@ import java.io.File
  * height follows the popup content up to a cap, then scrolls); only the
  * options page keeps a large centered window.
  *
- * Popup/options pages get a `chrome.*` shim (storage/runtime/tabs/
- * scripting subset). `chrome.tabs.sendMessage`, `chrome.runtime.sendMessage`
- * and `chrome.scripting.executeScript` are bridged through the native side
- * into the account page's content-script runtime
- * (`__maamBrowserExtensions.dispatchPopupMessage` / `evalPopupCode`), so a
- * popup can really talk to its content script in the open account tab.
- *
- * Honest subset limits: no background service worker/page (messages go to
- * content-script listeners, not a background), popup storage lives in the
- * popup WebView origin (not shared with the content script's per-account
- * localStorage), and APIs beyond the shim stubs do not exist. Extensions
- * whose manifest declares a background (`hasBackground` from Rust) get a
- * visible notice in the popup — their popup may spin forever waiting for
- * that background — with Options/homepage/reload fallbacks, plus a
- * loading-timeout bar if the page is still not settled after
- * [POPUP_LOAD_TIMEOUT_MS].
+ * Enabled extensions really run: [ExtensionRuntimeManager] keeps a
+ * hidden background WebView per extension (service worker / scripts /
+ * page) alive while the app process lives, and popup/options/background/
+ * content contexts share one native broker for runtime messages, ports,
+ * storage, alarms, action state, tabs, scripting, and a CORS-bypass
+ * fetch proxy. Honest limits: proxy/VPN control, declarativeNetRequest
+ * enforcement, blocking webRequest, and devtools do not exist here and
+ * fail Chrome-style. One banner only, and only when the background
+ * actually failed to start or the popup page itself failed/timed out
+ * unfinished.
  */
 data class PanelExtension(
     val id: String,
@@ -91,6 +81,11 @@ data class PanelExtension(
     /** Manifest homepage_url or install source (https only, from Rust). */
     val homepageUrl: String?,
     val warnings: List<String>,
+    /** Background scripts/service worker (panel JSON or manifest). */
+    val backgroundScripts: List<String> = emptyList(),
+    val backgroundPage: String? = null,
+    val backgroundType: String? = null,
+    val backgroundPersistent: Boolean = false,
     /** Raw panel JSON object, embedded into the popup shim verbatim. */
     val rawJson: String,
 )
@@ -122,6 +117,9 @@ class ExtensionPanelController(
     private var pageTimeoutBar: View? = null
     private var pageTimeoutText: TextView? = null
     private var pageFinished: Boolean = false
+    // Single banner: "background" (actual start failure) or "popup"
+    // (page failed / timed out unfinished); null = no banner.
+    private var pageBannerKind: String? = null
     private var pageWidthPx: Int = 0
     private var pageMaxHeightPx: Int = 0
     private var pageTimeoutRunnable: Runnable? = null
@@ -193,6 +191,24 @@ class ExtensionPanelController(
     /** Replace panel data (account open / Rust push after a toggle). */
     fun updateData(panelJson: String?) {
         extensions = parsePanel(panelJson)
+        // Start/stop hidden backgrounds to match the enabled set;
+        // deleted/disabled extensions lose their background here.
+        ExtensionRuntimeManager.onBackgroundFailure = { extId, reason ->
+            uiHandler.post {
+                if (pageExtension?.id == extId &&
+                    pageDialog?.isShowing == true
+                ) {
+                    showPageBanner("background", backgroundFailureText(reason))
+                }
+            }
+        }
+        ExtensionRuntimeManager.onActionChanged = {
+            uiHandler.post {
+                if (listDialog?.isShowing == true) renderList()
+            }
+        }
+        ExtensionRuntimeManager.updateExtensions(
+            activity, host.currentSpec()?.extensionsRoot, extensions)
         if (listDialog?.isShowing == true) {
             renderList()
         }
@@ -206,7 +222,40 @@ class ExtensionPanelController(
         listDialog?.dismiss()
         listDialog = null
         listContainer = null
+        // Backgrounds keep running while the app process lives; only
+        // detach their hidden views from this activity's decor.
+        ExtensionRuntimeManager.detachBackgrounds(activity)
+        ExtensionRuntimeManager.onBackgroundFailure = null
+        ExtensionRuntimeManager.onActionChanged = null
     }
+
+    /** Close just the popup/options dialog (broker closePopup). */
+    fun dismissPage() {
+        pageDialog?.dismiss()
+    }
+
+    /** Reload the open popup/options page (broker reloadPopup). */
+    fun reloadPopupPage() {
+        pageWebView?.reload()
+    }
+
+    fun openOptionsPageFor(extId: String) {
+        val ext = extensions.firstOrNull { it.id == extId } ?: return
+        val options = ext.optionsPath ?: return
+        if (ext.enabled) openExtensionPage(ext, options, isOptions = true)
+    }
+
+    fun openExtensionPageFor(extId: String, path: String, isOptions: Boolean) {
+        val ext = extensions.firstOrNull { it.id == extId } ?: return
+        if (ext.enabled && path.isNotEmpty()) {
+            openExtensionPage(ext, path, isOptions)
+        }
+    }
+
+    private fun backgroundFailureText(reason: String): String = t(
+        "Background ekstensi gagal dimulai: $reason Popup mungkin tidak berfungsi penuh; coba muat ulang.",
+        "The extension background failed to start: $reason The popup may not fully work; try reloading.",
+    )
 
     private fun parsePanel(panelJson: String?): List<PanelExtension> {
         if (panelJson.isNullOrBlank()) return emptyList()
@@ -240,13 +289,26 @@ class ExtensionPanelController(
                         (0 until matches.length()).map { matches.optString(it) }
                     },
                     hasBackground = obj.optBoolean("hasBackground", false) ||
+                        (obj.optJSONArray("backgroundScripts")?.length()
+                            ?: 0) > 0 ||
+                        !obj.isNull("backgroundPage") ||
                         (obj.optJSONArray("warnings")?.let { arr ->
                             (0 until arr.length()).any {
-                                arr.optString(it) == "background_unsupported"
+                                arr.optString(it) == "background_unsupported" ||
+                                arr.optString(it) == "background_runtime_subset"
                             }
                         } ?: false),
                     backgroundKind = nullableString("backgroundKind"),
                     homepageUrl = nullableString("homepageUrl"),
+                    backgroundScripts = obj.optJSONArray("backgroundScripts")
+                        ?.let { arr ->
+                            (0 until arr.length()).map { arr.optString(it) }
+                                .filter { it.isNotEmpty() }
+                        } ?: emptyList(),
+                    backgroundPage = nullableString("backgroundPage"),
+                    backgroundType = nullableString("backgroundType"),
+                    backgroundPersistent = obj.optBoolean(
+                        "backgroundPersistent", false),
                     warnings = if (warnings == null) {
                         emptyList()
                     } else {
@@ -329,8 +391,8 @@ class ExtensionPanelController(
 
         val footer = TextView(activity).apply {
             text = t(
-                "Ketuk ekstensi untuk membuka popup-nya. Menyalakan/mematikan memuat ulang halaman akun. Background service worker tidak berjalan di WebView.",
-                "Tap an extension to open its popup. Turning one on/off reloads the account page. Background service workers do not run in WebView.",
+                "Ketuk ekstensi untuk membuka popup-nya. Menyalakan/mematikan memuat ulang halaman akun. Background ekstensi berjalan tersembunyi selama aplikasi hidup. Batas: proxy/VPN, declarativeNetRequest, webRequest blocking, dan devtools tidak aktif di sini.",
+                "Tap an extension to open its popup. Turning one on/off reloads the account page. Extension backgrounds run hidden while the app lives. Limits: proxy/VPN, declarativeNetRequest, blocking webRequest, and devtools are not active here.",
             )
             textSize = 11.5f
             setTextColor(Color.parseColor("#94a3b8"))
@@ -449,8 +511,13 @@ class ExtensionPanelController(
             maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
         })
+        val actionTitle = ExtensionRuntimeManager
+            .actionValue(ext.id, "title") as? String
         val detail = buildString {
             if (ext.version.isNotEmpty()) append("v").append(ext.version)
+            if (!actionTitle.isNullOrEmpty() && actionTitle != ext.name) {
+                append(" · ").append(actionTitle)
+            }
             when {
                 !ext.enabled -> append(" · ").append(t("Nonaktif", "Off"))
                 ext.popupPath != null -> append(" · ").append(t("Ketuk untuk popup", "Tap for popup"))
@@ -467,6 +534,26 @@ class ExtensionPanelController(
             ellipsize = android.text.TextUtils.TruncateAt.END
         })
         row.addView(texts)
+        val badgeText = ExtensionRuntimeManager
+            .actionValue(ext.id, "badgeText") as? String
+        if (ext.enabled && !badgeText.isNullOrEmpty()) {
+            row.addView(TextView(activity).apply {
+                text = badgeText.take(8)
+                textSize = 11f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(Color.WHITE)
+                gravity = Gravity.CENTER
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#DC2626"))
+                    cornerRadius = dp(8).toFloat()
+                }
+                setPadding(dp(6), dp(2), dp(6), dp(2))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { rightMargin = dp(4) }
+            })
+        }
         val toggle = Switch(activity).apply {
             minHeight = dp(44)
             minimumHeight = dp(44)
@@ -475,6 +562,11 @@ class ExtensionPanelController(
             setOnCheckedChangeListener { _, checked ->
                 if (checked != ext.enabled) {
                     ext.enabled = checked
+                    // Stop/start the hidden background immediately;
+                    // the Rust round-trip then reloads the page.
+                    ExtensionRuntimeManager.onExtensionToggled(
+                        activity, host.currentSpec()?.extensionsRoot,
+                        ext, checked)
                     host.onExtensionToggle(ext, checked)
                     renderList()
                 }
@@ -522,14 +614,28 @@ class ExtensionPanelController(
             val matches = ext.contentScriptMatches.distinct().take(3).joinToString(", ")
             lines.add(t("Content script berjalan di: $matches", "Content script runs on: $matches"))
         }
-        if (ext.hasBackground || ext.warnings.contains("background_unsupported")) {
+        if (ext.hasBackground) {
+            val failure = ExtensionRuntimeManager.backgroundFailure(ext.id)
             lines.add(
-                t(
-                    "Background service worker tidak berjalan di WebView, jadi popup bisa loading terus dan fitur yang bergantung padanya (mis. proxy/VPN) tidak aktif. Content script tetap bisa dipakai.",
-                    "The background service worker does not run in WebView, so the popup may keep loading and features that depend on it (e.g. proxy/VPN) stay inactive. Content scripts still work.",
-                ),
+                when {
+                    !ext.enabled -> t(
+                        "Background ekstensi akan berjalan tersembunyi selama aplikasi hidup setelah diaktifkan.",
+                        "The extension background will run hidden while the app lives once enabled.",
+                    )
+                    failure != null -> backgroundFailureText(failure)
+                    else -> t(
+                        "Background ekstensi berjalan tersembunyi selama aplikasi hidup; popup, background, dan content script saling terhubung.",
+                        "The extension background runs hidden while the app lives; popup, background, and content scripts are connected.",
+                    )
+                },
             )
         }
+        lines.add(
+            t(
+                "Batas di browser ini: proxy/VPN, declarativeNetRequest, webRequest blocking, dan devtools tidak aktif.",
+                "Limits in this browser: proxy/VPN, declarativeNetRequest, blocking webRequest, and devtools are not active.",
+            ),
+        )
         val builder = AlertDialog.Builder(activity)
             .setTitle(ext.name)
             .setMessage(lines.joinToString("\n\n"))
@@ -549,6 +655,8 @@ class ExtensionPanelController(
         if (!ext.enabled) {
             builder.setPositiveButton(t("Aktifkan", "Turn on")) { _, _ ->
                 ext.enabled = true
+                ExtensionRuntimeManager.onExtensionToggled(
+                    activity, host.currentSpec()?.extensionsRoot, ext, true)
                 host.onExtensionToggle(ext, true)
                 renderList()
             }
@@ -577,6 +685,10 @@ class ExtensionPanelController(
         pageDialog?.dismiss()
         pageExtension = ext
         pageIsOptions = isOptions
+        pageBannerKind = null
+        // Make sure the hidden background is running before the popup
+        // starts messaging it.
+        ExtensionRuntimeManager.ensureBackground(activity, ext, force = false)
 
         val dialog = Dialog(activity)
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
@@ -658,19 +770,10 @@ class ExtensionPanelController(
         })
         card.addView(header)
 
-        // Honest background notice: a popup waiting on its MV3 service
-        // worker (Urban VPN etc.) would otherwise spin forever with no
-        // explanation. Fallbacks stay one tap away.
-        if (!isOptions && ext.hasBackground) {
-            card.addView(buildFallbackBar(
-                ext,
-                isOptions,
-                t(
-                    "Ekstensi ini butuh background service worker, yang tidak berjalan di WebView. Popup bisa loading terus dan fitur proxy/VPN-nya tidak aktif di sini.",
-                    "This extension needs its background service worker, which does not run in WebView. The popup may keep loading and its proxy/VPN features stay inactive here.",
-                ),
-            ))
-        }
+        // Single banner, shown only on an actual background start
+        // failure or a popup page failure/unfinished timeout (see
+        // showPageBanner). No preemptive background warning: the
+        // background really runs now.
         val timeoutText = TextView(activity).apply {
             textSize = 11.5f
             setTextColor(Color.parseColor("#92400e"))
@@ -717,7 +820,9 @@ class ExtensionPanelController(
             settings.setSupportZoom(isOptions)
             settings.builtInZoomControls = isOptions
             settings.displayZoomControls = false
-            addJavascriptInterface(PopupBridge(ext, this), BRIDGE_NAME)
+            ExtensionRuntimeManager.registerPageContext(
+                this, ext, if (isOptions) "options" else "popup",
+                PopupHostActions(ext, this))
             webViewClient = ExtensionPageClient(ext, File(root), isOptions)
             webChromeClient = ExtensionPageChromeClient()
         }
@@ -761,13 +866,17 @@ class ExtensionPanelController(
             )
         }
         val encodedPath = pagePath.split('/').joinToString("/") { Uri.encode(it) }
+        ExtensionRuntimeManager.backgroundFailure(ext.id)?.let { reason ->
+            showPageBanner("background", backgroundFailureText(reason))
+        }
         schedulePageTimeout(ext)
-        webView.loadUrl("https://$EXTENSION_HOST/${ext.id}/$encodedPath")
+        webView.loadUrl("https://${ExtensionFiles.HOST}/${ext.id}/$encodedPath")
     }
 
     /**
-     * Amber notice bar with the fallbacks that can still work without a
-     * background: options page, extension homepage, reload.
+     * The single amber banner with fallbacks: options page, extension
+     * homepage, reload. Shown only for an actual background failure
+     * or a popup page failure/unfinished timeout.
      */
     private fun buildFallbackBar(
         ext: PanelExtension,
@@ -807,10 +916,30 @@ class ExtensionPanelController(
         return bar
     }
 
+    private fun showPageBanner(kind: String, message: String) {
+        // One banner only: a background failure outranks a popup
+        // timeout, and neither duplicates.
+        if (pageBannerKind == "background" && kind != "background") return
+        pageBannerKind = kind
+        pageTimeoutText?.text = message
+        pageTimeoutBar?.visibility = View.VISIBLE
+    }
+
+    private fun hidePageBanner(kind: String) {
+        if (pageBannerKind != kind) return
+        pageBannerKind = null
+        pageTimeoutBar?.visibility = View.GONE
+    }
+
     private fun reloadPage() {
         val ext = pageExtension ?: return
         pageFinished = false
-        pageTimeoutBar?.visibility = View.GONE
+        hidePageBanner("popup")
+        // Reloading after a background failure retries the background.
+        if (ExtensionRuntimeManager.backgroundFailure(ext.id) != null) {
+            hidePageBanner("background")
+            ExtensionRuntimeManager.restartBackground(activity, ext)
+        }
         pageProgress?.visibility = View.VISIBLE
         schedulePageTimeout(ext)
         pageWebView?.reload()
@@ -822,29 +951,26 @@ class ExtensionPanelController(
     }
 
     /**
-     * If the popup still has not settled after the timeout — page never
-     * finished, or it finished but the app inside is presumably still
-     * waiting on its background — surface reload + fallbacks instead of
-     * an endless spinner.
+     * If the popup page itself still has not finished loading after
+     * the timeout, surface reload + fallbacks instead of an endless
+     * spinner. A finished page never gets a timeout banner, even if
+     * the app inside is still working.
      */
     private fun schedulePageTimeout(ext: PanelExtension) {
         cancelPageTimeout()
         val runnable = Runnable {
-            if (pageDialog?.isShowing != true || pageExtension !== ext) return@Runnable
-            if (pageFinished && !ext.hasBackground) return@Runnable
+            if (pageDialog?.isShowing != true || pageExtension !== ext) {
+                return@Runnable
+            }
             pageProgress?.visibility = View.GONE
-            pageTimeoutText?.text = if (!pageFinished) {
+            if (pageFinished) return@Runnable
+            showPageBanner(
+                "popup",
                 t(
                     "Popup belum selesai dimuat setelah ${POPUP_LOAD_TIMEOUT_MS / 1000} detik.",
                     "The popup has not finished loading after ${POPUP_LOAD_TIMEOUT_MS / 1000} seconds.",
-                )
-            } else {
-                t(
-                    "Popup masih loading setelah ${POPUP_LOAD_TIMEOUT_MS / 1000} detik — kemungkinan menunggu background service worker yang tidak berjalan di WebView.",
-                    "The popup is still loading after ${POPUP_LOAD_TIMEOUT_MS / 1000} seconds — it is probably waiting for the background service worker, which does not run in WebView.",
-                )
-            }
-            pageTimeoutBar?.visibility = View.VISIBLE
+                ),
+            )
         }
         pageTimeoutRunnable = runnable
         uiHandler.postDelayed(runnable, POPUP_LOAD_TIMEOUT_MS)
@@ -871,12 +997,16 @@ class ExtensionPanelController(
         pageProgress = null
         pageTimeoutBar = null
         pageTimeoutText = null
+        pageBannerKind = null
         val webView = pageWebView ?: return
         pageWebView = null
         pageExtension = null
+        // Drop the popup/options context and its ports; the hidden
+        // background keeps running.
+        ExtensionRuntimeManager.unregisterWebView(webView)
         try {
             webView.stopLoading()
-            webView.removeJavascriptInterface(BRIDGE_NAME)
+            webView.removeJavascriptInterface("__maamExtNative")
             (webView.parent as? ViewGroup)?.removeView(webView)
             webView.destroy()
         } catch (_: Exception) {
@@ -901,6 +1031,7 @@ class ExtensionPanelController(
             if (pageWebView === view) {
                 pageFinished = true
                 pageProgress?.visibility = View.GONE
+                hidePageBanner("popup")
             }
         }
 
@@ -914,11 +1045,13 @@ class ExtensionPanelController(
             if (pageWebView === view && request.isForMainFrame) {
                 pageFinished = true
                 pageProgress?.visibility = View.GONE
-                pageTimeoutText?.text = t(
-                    "Popup gagal dimuat (${error.description}). Coba muat ulang.",
-                    "The popup failed to load (${error.description}). Try reloading.",
+                showPageBanner(
+                    "popup",
+                    t(
+                        "Popup gagal dimuat (${error.description}). Coba muat ulang.",
+                        "The popup failed to load (${error.description}). Try reloading.",
+                    ),
                 )
-                pageTimeoutBar?.visibility = View.VISIBLE
             }
         }
 
@@ -927,7 +1060,7 @@ class ExtensionPanelController(
             request: WebResourceRequest,
         ): Boolean {
             val url = request.url ?: return true
-            if (url.host == EXTENSION_HOST) return false
+            if (url.host == ExtensionFiles.HOST) return false
             val scheme = url.scheme?.lowercase()
             if (scheme == "http" || scheme == "https") {
                 // A link inside the popup opens like a new tab: system
@@ -942,80 +1075,12 @@ class ExtensionPanelController(
             request: WebResourceRequest,
         ): WebResourceResponse? {
             val url = request.url ?: return null
-            if (url.host != EXTENSION_HOST) return null
-            return serveExtensionFile(url)
+            if (url.host != ExtensionFiles.HOST) return null
+            return ExtensionFiles.serve(extensionsRoot, ext, url) { html ->
+                injectShim(html, ext, isOptions)
+            }
         }
 
-        private fun notFound(): WebResourceResponse = WebResourceResponse(
-            "text/plain",
-            "utf-8",
-            404,
-            "Not Found",
-            emptyMap(),
-            ByteArrayInputStream("Not found".toByteArray(Charsets.UTF_8)),
-        )
-
-        private fun serveExtensionFile(url: Uri): WebResourceResponse {
-            // Path is /<extensionId>/<relative path...>; only this
-            // extension's own folder is served.
-            val segments = url.pathSegments ?: return notFound()
-            if (segments.isEmpty()) return notFound()
-            // Canonical URLs are /<extensionId>/<path>; an absolute path
-            // inside the extension ("/popup.js") means its root in
-            // Chrome, so serve that from this extension too.
-            val relPath = if (segments[0] == ext.id) {
-                segments.drop(1).joinToString("/")
-            } else {
-                segments.joinToString("/")
-            }
-            if (relPath.isEmpty()) return notFound()
-            val extDir = try {
-                File(extensionsRoot, ext.id).canonicalFile
-            } catch (_: Exception) {
-                return notFound()
-            }
-            val target = try {
-                File(extDir, relPath).canonicalFile
-            } catch (_: Exception) {
-                return notFound()
-            }
-            if (!target.path.startsWith(extDir.path + File.separator) || !target.isFile) {
-                return notFound()
-            }
-            if (target.length() > MAX_PAGE_FILE_BYTES) return notFound()
-            val bytes = try {
-                target.readBytes()
-            } catch (_: Exception) {
-                return notFound()
-            }
-            val mime = mimeForPath(relPath)
-            if (mime == "text/html") {
-                val html = injectShim(String(bytes, Charsets.UTF_8), ext, isOptions)
-                return WebResourceResponse(
-                    mime,
-                    "utf-8",
-                    200,
-                    "OK",
-                    mapOf("Cache-Control" to "no-store"),
-                    ByteArrayInputStream(html.toByteArray(Charsets.UTF_8)),
-                )
-            }
-            val encoding = if (mime.startsWith("text/") || mime == "application/json" ||
-                mime == "application/javascript"
-            ) {
-                "utf-8"
-            } else {
-                null
-            }
-            return WebResourceResponse(
-                mime,
-                encoding,
-                200,
-                "OK",
-                mapOf("Cache-Control" to "no-store"),
-                ByteArrayInputStream(bytes),
-            )
-        }
     }
 
     private inner class ExtensionPageChromeClient : WebChromeClient() {
@@ -1035,7 +1100,7 @@ class ExtensionPanelController(
                 ): Boolean {
                     val url = request.url?.toString().orEmpty()
                     if (url.startsWith("https://") || url.startsWith("http://")) {
-                        if (request.url?.host != EXTENSION_HOST) {
+                        if (request.url?.host != ExtensionFiles.HOST) {
                             host.openExternalUrl(url)
                         }
                     }
@@ -1100,208 +1165,65 @@ class ExtensionPanelController(
     }
 
     /**
-     * Native bridge exposed to the popup/options page as `__maamExtPopup`.
-     * Only the extension's own served pages can reach it (external links
-     * leave the dialog WebView), matching Chrome's extension-page trust.
+     * Host actions for the broker on behalf of this popup/options
+     * page. The page itself only sees `__maamExtNative.post`; these
+     * run on the native side of the envelope protocol.
      */
-    private inner class PopupBridge(
+    private inner class PopupHostActions(
         private val ext: PanelExtension,
         private val webView: WebView,
-    ) {
-        @JavascriptInterface
-        fun tabInfo(): String {
-            // Called on the WebView JS thread; tab info reads WebView/UI
-            // state, so fetch it on the UI thread and wait briefly.
-            var result = "{}"
-            val latch = java.util.concurrent.CountDownLatch(1)
-            uiHandler.post {
-                result = try {
-                    host.accountTabInfoJson()
-                } catch (_: Exception) {
-                    "{}"
-                }
-                latch.countDown()
-            }
-            try {
-                latch.await(2, java.util.concurrent.TimeUnit.SECONDS)
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-            }
-            return result
+    ) : ExtensionHostActions {
+        override fun tabInfoJson(): String = host.accountTabInfoJson()
+
+        override fun evalInAccountPage(
+            script: String,
+            callback: (String?) -> Unit,
+        ) {
+            host.evalInAccountPage(script, callback)
         }
 
-        @JavascriptInterface
-        fun sendToContent(requestId: String, messageJson: String) {
-            val script = "window.__maamBrowserExtensions && " +
-                "window.__maamBrowserExtensions.dispatchPopupMessage(" +
-                "${JSONObject.quote(ext.id)}, ${JSONObject.quote(requestId)}, " +
-                "${JSONObject.quote(messageJson)})"
-            host.evalInAccountPage(script) {
-                pollAccountResponse(webView, requestId, 0)
-            }
-        }
-
-        @JavascriptInterface
-        fun evalInTab(requestId: String, code: String) {
-            val script = "window.__maamBrowserExtensions && " +
-                "window.__maamBrowserExtensions.evalPopupCode(" +
-                "${JSONObject.quote(requestId)}, ${JSONObject.quote(code)})"
-            host.evalInAccountPage(script) {
-                pollAccountResponse(webView, requestId, 0)
-            }
-        }
-
-        @JavascriptInterface
-        fun evalFileInTab(requestId: String, relPath: String) {
-            val root = host.currentSpec()?.extensionsRoot
-            val code = try {
-                if (root.isNullOrEmpty()) {
-                    null
-                } else {
-                    val extDir = File(root, ext.id).canonicalFile
-                    val target = File(extDir, relPath.trimStart('/')).canonicalFile
-                    if (target.path.startsWith(extDir.path + File.separator) &&
-                        target.isFile && target.length() <= MAX_PAGE_FILE_BYTES
-                    ) {
-                        target.readText(Charsets.UTF_8)
-                    } else {
-                        null
-                    }
-                }
-            } catch (_: Exception) {
-                null
-            }
-            if (code == null) {
-                deliverToPopup(
-                    webView,
-                    requestId,
-                    JSONObject()
-                        .put("ok", false)
-                        .put("error", "Extension file not found: $relPath")
-                        .toString(),
-                )
-            } else {
-                evalInTab(requestId, code)
-            }
-        }
-
-        @JavascriptInterface
-        fun openOptions() {
-            uiHandler.post {
-                val options = ext.optionsPath
-                if (options != null && !pageIsOptions) {
-                    openExtensionPage(ext, options, isOptions = true)
-                }
-            }
-        }
-
-        @JavascriptInterface
-        fun openExternal(url: String) {
-            if (url.startsWith("https://") || url.startsWith("http://")) {
+        override fun openExternalUrl(url: String) {
+            if (url.startsWith("https://") || url.startsWith("http://") ||
+                url.startsWith("mailto:") || url.startsWith("tel:")
+            ) {
                 uiHandler.post { host.openExternalUrl(url) }
             }
         }
 
-        @JavascriptInterface
-        fun closePopup() {
+        override fun openOptionsPage(extId: String) {
+            uiHandler.post { openOptionsPageFor(extId) }
+        }
+
+        override fun openExtensionPage(
+            extId: String,
+            path: String,
+            isOptions: Boolean,
+        ) {
+            uiHandler.post { openExtensionPageFor(extId, path, isOptions) }
+        }
+
+        override fun closePopup() {
             uiHandler.post { pageDialog?.dismiss() }
         }
 
-        @JavascriptInterface
-        fun reportContentHeight(cssPx: Int) {
+        override fun reportContentHeight(cssPx: Int) {
             uiHandler.post {
                 if (pageWebView === webView) onPopupContentHeight(cssPx)
             }
         }
 
-        @JavascriptInterface
-        fun reloadPopup() {
+        override fun reloadPopup() {
             uiHandler.post { webView.reload() }
         }
-    }
 
-    /**
-     * The account page stores popup responses in
-     * `__maamBrowserExtensions.responses[requestId]` (JSON string);
-     * poll it through evaluateJavascript's result callback.
-     */
-    private fun pollAccountResponse(webView: WebView, requestId: String, attempt: Int) {
-        if (attempt > 40) {
-            deliverToPopup(
-                webView,
-                requestId,
-                JSONObject()
-                    .put("ok", false)
-                    .put("hasListener", false)
-                    .put(
-                        "error",
-                        "No response from the account page (content script not running there?)",
-                    )
-                    .toString(),
-            )
-            return
-        }
-        val quotedId = JSONObject.quote(requestId)
-        val script = "(() => { const root = window.__maamBrowserExtensions; " +
-            "if (!root || !root.responses || !($quotedId in root.responses)) return null; " +
-            "const value = root.responses[$quotedId]; " +
-            "delete root.responses[$quotedId]; return value; })()"
-        host.evalInAccountPage(script) { raw ->
-            val payload = decodeEvalStringResult(raw)
-            if (payload != null) {
-                deliverToPopup(webView, requestId, payload)
-            } else {
-                uiHandler.postDelayed(
-                    { pollAccountResponse(webView, requestId, attempt + 1) },
-                    100L,
-                )
+        override fun showNotification(title: String, message: String) {
+            uiHandler.post {
+                Toast.makeText(
+                    activity,
+                    if (message.isEmpty()) title else "$title\n$message",
+                    Toast.LENGTH_LONG,
+                ).show()
             }
-        }
-    }
-
-    /** evaluateJavascript returns JSON-encoded values; unwrap a string. */
-    private fun decodeEvalStringResult(raw: String?): String? {
-        if (raw.isNullOrEmpty() || raw == "null") return null
-        return try {
-            JSONTokener(raw).nextValue() as? String
-        } catch (_: Exception) {
-            null
-        }
-    }
-
-    private fun deliverToPopup(webView: WebView, requestId: String, payloadJson: String) {
-        uiHandler.post {
-            if (pageWebView !== webView) return@post
-            webView.evaluateJavascript(
-                "window.__maamPopupDeliver && window.__maamPopupDeliver(" +
-                    "${JSONObject.quote(requestId)}, ${JSONObject.quote(payloadJson)})",
-                null,
-            )
-        }
-    }
-
-    private fun mimeForPath(path: String): String {
-        return when (path.substringAfterLast('.', "").lowercase()) {
-            "html", "htm" -> "text/html"
-            "js", "mjs" -> "application/javascript"
-            "css" -> "text/css"
-            "json" -> "application/json"
-            "png" -> "image/png"
-            "jpg", "jpeg" -> "image/jpeg"
-            "gif" -> "image/gif"
-            "svg" -> "image/svg+xml"
-            "webp" -> "image/webp"
-            "ico" -> "image/x-icon"
-            "woff" -> "font/woff"
-            "woff2" -> "font/woff2"
-            "ttf" -> "font/ttf"
-            "otf" -> "font/otf"
-            "txt" -> "text/plain"
-            "xml" -> "application/xml"
-            "wasm" -> "application/wasm"
-            "mp3" -> "audio/mpeg"
-            "mp4" -> "video/mp4"
-            else -> "application/octet-stream"
         }
     }
 
@@ -1341,7 +1263,7 @@ class ExtensionPanelController(
             ""
         } else {
             viewport
-        }) + fitStyle + "<script>" + buildPopupShimJs(ext, isOptions) + "</script>"
+        }) + fitStyle + "<script>" + ExtensionShim.build(ext, if (isOptions) "options" else "popup") + "</script>"
         // Insert inside <head> (never before the doctype, which would
         // trigger quirks mode); fall back to after <html>, then before
         // the first script.
@@ -1363,18 +1285,7 @@ class ExtensionPanelController(
         return headPrefix + page
     }
 
-    private fun buildPopupShimJs(ext: PanelExtension, isOptions: Boolean): String {
-        // Keep the embedded JSON from closing the script tag early.
-        val data = ext.rawJson.replace("</", "<\\/")
-        return POPUP_SHIM_JS
-            .replace("__MAAM_EXT_PANEL_DATA__", data)
-            .replace("__MAAM_IS_POPUP__", if (isOptions) "false" else "true")
-    }
-
     companion object {
-        private const val EXTENSION_HOST = "maam-extension.local"
-        private const val BRIDGE_NAME = "__maamExtPopup"
-        private const val MAX_PAGE_FILE_BYTES = 10L * 1024 * 1024
         private const val POPUP_LOAD_TIMEOUT_MS = 12_000L
         private val CSP_META_REGEX = Regex(
             "<meta[^>]+http-equiv\\s*=\\s*[\"']?Content-Security-Policy[\"']?[^>]*>",
@@ -1388,926 +1299,3 @@ class ExtensionPanelController(
         )
     }
 }
-
-/**
- * chrome.* shim for popup/options pages. `__MAAM_EXT_PANEL_DATA__` is the
- * panel JSON object for this extension (id, manifest, i18n messages);
- * `__MAAM_IS_POPUP__` enables the popup fit/height reporting. APIs that
- * cannot work without a background fail Chrome-style (lastError /
- * rejected promise / disconnecting Port) rather than throwing or never
- * calling back, which is what left popups spinning.
- * Storage uses the same localStorage namespace as the content-script shim,
- * but this dialog's origin differs from the account page origin, so values
- * persist across popup opens without being shared with content scripts.
- */
-private const val POPUP_SHIM_JS = """
-(() => {
-  const EXT = __MAAM_EXT_PANEL_DATA__;
-  const IS_POPUP = __MAAM_IS_POPUP__;
-  const bridge = window.__maamExtPopup || null;
-  const runtimeId = EXT.chromeId || EXT.id;
-  const pending = Object.create(null);
-  let requestSeq = 0;
-  window.__maamPopupDeliver = (requestId, payloadJson) => {
-    const entry = pending[requestId];
-    if (!entry) return;
-    delete pending[requestId];
-    let payload = null;
-    try { payload = JSON.parse(payloadJson); } catch (_) {}
-    entry(payload || { ok: false, error: 'Invalid response from account page' });
-  };
-  function bridgeRequest(invoke) {
-    return new Promise((resolve) => {
-      if (!bridge) { resolve({ ok: false, error: 'Native bridge unavailable' }); return; }
-      const requestId = 'req-' + (++requestSeq) + '-' + Date.now();
-      pending[requestId] = resolve;
-      try { invoke(requestId); } catch (err) {
-        delete pending[requestId];
-        resolve({ ok: false, error: String((err && err.message) || err) });
-      }
-      setTimeout(() => {
-        if (pending[requestId]) {
-          delete pending[requestId];
-          resolve({ ok: false, hasListener: false, error: 'Timed out waiting for the account page' });
-        }
-      }, 6000);
-    });
-  }
-  function finish(value, callback) {
-    if (typeof callback === 'function') {
-      queueMicrotask(() => { try { callback(value); } catch (_) {} });
-    }
-    return Promise.resolve(value);
-  }
-  function makeEvent() {
-    const fns = [];
-    return {
-      addListener(fn) { if (typeof fn === 'function' && !fns.includes(fn)) fns.push(fn); },
-      removeListener(fn) { const i = fns.indexOf(fn); if (i >= 0) fns.splice(i, 1); },
-      hasListener(fn) { return fns.includes(fn); },
-      hasListeners() { return fns.length > 0; },
-      _fire() { for (const fn of fns.slice()) { try { fn.apply(null, arguments); } catch (_) {} } },
-    };
-  }
-  // APIs that genuinely cannot work here fail the Chrome way: callback
-  // invoked with runtime.lastError set, or a rejected promise when the
-  // caller used the promise form. Throwing synchronously (or never
-  // calling back) is what leaves popups spinning forever.
-  function failApi(message, callback) {
-    runtime.lastError = { message };
-    if (typeof callback === 'function') {
-      const promise = Promise.resolve(undefined);
-      queueMicrotask(() => {
-        try { callback(undefined); } catch (_) {}
-        runtime.lastError = null;
-      });
-      return promise;
-    }
-    const err = new Error(message);
-    runtime.lastError = null;
-    return Promise.reject(err);
-  }
-  function makeSetting(defaultValue) {
-    let value = defaultValue;
-    return {
-      get(details, callback) {
-        if (typeof details === 'function') callback = details;
-        return finish({ value, levelOfControl: 'not_controllable' }, callback);
-      },
-      set(details, callback) {
-        if (details && 'value' in details) value = details.value;
-        return finish(undefined, callback);
-      },
-      clear(details, callback) {
-        if (typeof details === 'function') callback = details;
-        value = defaultValue;
-        return finish(undefined, callback);
-      },
-      onChange: makeEvent(),
-    };
-  }
-  // No background exists to connect to. Return a Port that disconnects
-  // on the next tick with lastError set, like Chrome does when the
-  // receiving end is missing, instead of throwing synchronously.
-  function makeDisconnectedPort(name) {
-    const onMessage = makeEvent();
-    const onDisconnect = makeEvent();
-    let disconnected = false;
-    const port = {
-      name: name || '',
-      sender: { id: runtimeId, url: location.href },
-      error: null,
-      postMessage() {},
-      disconnect() { disconnected = true; },
-      onMessage,
-      onDisconnect,
-    };
-    queueMicrotask(() => {
-      if (disconnected) return;
-      disconnected = true;
-      runtime.lastError = {
-        message: 'Could not establish connection. Receiving end does not exist.',
-      };
-      port.error = runtime.lastError;
-      onDisconnect._fire(port);
-      runtime.lastError = null;
-    });
-    return port;
-  }
-  const storageChanged = makeEvent();
-  function makeStorageArea(area) {
-    const ns = '__maam_ext_storage__' + area + '__' + EXT.id;
-    const readAll = () => {
-      try {
-        const parsed = JSON.parse(localStorage.getItem(ns) || '{}');
-        return parsed && typeof parsed === 'object' ? parsed : {};
-      } catch (_) { return {}; }
-    };
-    const writeAll = (obj, changes) => {
-      try { localStorage.setItem(ns, JSON.stringify(obj)); } catch (_) {}
-      if (changes && Object.keys(changes).length > 0) {
-        storageChanged._fire(changes, area);
-      }
-    };
-    return {
-      get(keys, callback) {
-        const all = readAll();
-        let result = {};
-        if (keys == null) result = all;
-        else if (typeof keys === 'string') { if (keys in all) result[keys] = all[keys]; }
-        else if (Array.isArray(keys)) { for (const k of keys) if (k in all) result[k] = all[k]; }
-        else if (typeof keys === 'object') {
-          for (const k of Object.keys(keys)) result[k] = k in all ? all[k] : keys[k];
-        }
-        return finish(result, callback);
-      },
-      set(items, callback) {
-        const all = readAll();
-        const changes = {};
-        if (items && typeof items === 'object') {
-          for (const k of Object.keys(items)) {
-            changes[k] = { oldValue: all[k], newValue: items[k] };
-            all[k] = items[k];
-          }
-          writeAll(all, changes);
-        }
-        return finish(undefined, callback);
-      },
-      remove(keys, callback) {
-        const all = readAll();
-        const changes = {};
-        for (const k of (Array.isArray(keys) ? keys : [keys])) {
-          changes[k] = { oldValue: all[k] };
-          delete all[k];
-        }
-        writeAll(all, changes);
-        return finish(undefined, callback);
-      },
-      clear(callback) {
-        const all = readAll();
-        const changes = {};
-        for (const k of Object.keys(all)) changes[k] = { oldValue: all[k] };
-        writeAll({}, changes);
-        return finish(undefined, callback);
-      },
-      getBytesInUse(keys, callback) {
-        let size = 0;
-        try { size = (localStorage.getItem(ns) || '').length; } catch (_) {}
-        return finish(size, callback);
-      },
-      setAccessLevel(options, callback) { return finish(undefined, callback); },
-      getKeys(callback) { return finish(Object.keys(readAll()), callback); },
-      onChanged: storageChanged,
-      QUOTA_BYTES: 10485760,
-      QUOTA_BYTES_PER_ITEM: 8192,
-      MAX_ITEMS: 512,
-      MAX_WRITE_OPERATIONS_PER_HOUR: 1800,
-      MAX_WRITE_OPERATIONS_PER_MINUTE: 120,
-    };
-  }
-  function tabInfo() {
-    try {
-      const parsed = JSON.parse(bridge ? bridge.tabInfo() : 'null');
-      if (parsed && typeof parsed === 'object') return parsed;
-    } catch (_) {}
-    return { id: 1, windowId: 1, active: true, currentWindow: true, url: '', title: '' };
-  }
-  function sendMessageToContent(message, callback) {
-    const promise = bridgeRequest((requestId) => {
-      bridge.sendToContent(requestId, JSON.stringify(message === undefined ? null : message));
-    }).then((payload) => {
-      if (!payload || payload.hasListener === false || payload.ok === false) {
-        runtime.lastError = {
-          message: (payload && payload.error) ||
-            'Could not establish connection. Receiving end does not exist.',
-        };
-        if (typeof callback === 'function') {
-          try { callback(undefined); } catch (_) {}
-          runtime.lastError = null;
-          return undefined;
-        }
-        const err = new Error(runtime.lastError.message);
-        runtime.lastError = null;
-        throw err;
-      }
-      runtime.lastError = null;
-      const response = payload.response === null ? undefined : payload.response;
-      if (typeof callback === 'function') {
-        try { callback(response); } catch (_) {}
-      }
-      return response;
-    });
-    // Callback-style callers must not see unhandled rejections.
-    if (typeof callback === 'function') promise.catch(() => {});
-    return promise;
-  }
-  function executeInTab(code, callback, wrapResult) {
-    const promise = bridgeRequest((requestId) => {
-      bridge.evalInTab(requestId, String(code));
-    }).then((payload) => {
-      if (!payload || payload.ok === false) {
-        runtime.lastError = { message: (payload && payload.error) || 'Script execution failed' };
-        if (typeof callback === 'function') {
-          try { callback(undefined); } catch (_) {}
-          runtime.lastError = null;
-          return undefined;
-        }
-        const err = new Error(runtime.lastError.message);
-        runtime.lastError = null;
-        throw err;
-      }
-      runtime.lastError = null;
-      const value = wrapResult
-        ? [{ frameId: 0, result: payload.result === null ? undefined : payload.result }]
-        : (payload.result === null ? undefined : payload.result);
-      if (typeof callback === 'function') {
-        try { callback(value); } catch (_) {}
-      }
-      return value;
-    });
-    if (typeof callback === 'function') promise.catch(() => {});
-    return promise;
-  }
-  const runtime = {
-    id: runtimeId,
-    lastError: null,
-    getURL(path) {
-      const clean = String(path || '').replace(/^\/+/, '');
-      return 'https://maam-extension.local/' + EXT.id + '/' +
-        clean.split('/').map(encodeURIComponent).join('/');
-    },
-    getManifest() { return EXT.manifest || { name: EXT.name, version: EXT.version }; },
-    sendMessage() {
-      const args = Array.prototype.slice.call(arguments);
-      let callback = null;
-      if (typeof args[args.length - 1] === 'function') callback = args.pop();
-      // No background worker exists; messages are delivered to the
-      // content script's onMessage listeners in the open account tab.
-      const message = args.length > 1 ? args[1] : args[0];
-      return sendMessageToContent(message, callback);
-    },
-    onMessage: makeEvent(),
-    onMessageExternal: makeEvent(),
-    onConnect: makeEvent(),
-    onConnectExternal: makeEvent(),
-    onInstalled: makeEvent(),
-    onStartup: makeEvent(),
-    onSuspend: makeEvent(),
-    onSuspendCanceled: makeEvent(),
-    onUpdateAvailable: makeEvent(),
-    onBrowserUpdateAvailable: makeEvent(),
-    onRestartRequired: makeEvent(),
-    onUserScriptMessage: makeEvent(),
-    OnInstalledReason: { INSTALL: 'install', UPDATE: 'update', CHROME_UPDATE: 'chrome_update', SHARED_MODULE_UPDATE: 'shared_module_update' },
-    OnRestartRequiredReason: { APP_UPDATE: 'app_update', OS_UPDATE: 'os_update', PERIODIC: 'periodic' },
-    PlatformOs: { ANDROID: 'android', CROS: 'cros', LINUX: 'linux', MAC: 'mac', OPENBSD: 'openbsd', WIN: 'win' },
-    PlatformArch: { ARM: 'arm', ARM64: 'arm64', X86_32: 'x86-32', X86_64: 'x86-64' },
-    RequestUpdateCheckStatus: { THROTTLED: 'throttled', NO_UPDATE: 'no_update', UPDATE_AVAILABLE: 'update_available' },
-    ContextType: { TAB: 'TAB', POPUP: 'POPUP', BACKGROUND: 'BACKGROUND', OFFSCREEN_DOCUMENT: 'OFFSCREEN_DOCUMENT', SIDE_PANEL: 'SIDE_PANEL' },
-    connect(extensionId, connectInfo) {
-      const info = connectInfo && typeof connectInfo === 'object' ? connectInfo
-        : extensionId && typeof extensionId === 'object' ? extensionId : null;
-      return makeDisconnectedPort((info && info.name) || '');
-    },
-    connectNative(application) { return makeDisconnectedPort(String(application || '')); },
-    sendNativeMessage(application, message, callback) {
-      if (typeof message === 'function') callback = message;
-      return failApi('Native messaging host not found (not supported in the Multi Muse WebView subset)', callback);
-    },
-    getBackgroundPage(callback) { return finish(null, callback); },
-    getContexts(filter, callback) {
-      if (typeof filter === 'function') callback = filter;
-      return finish([{
-        contextType: IS_POPUP ? 'POPUP' : 'TAB',
-        documentId: 'maam-popup',
-        documentUrl: location.href,
-        frameId: 0,
-        tabId: 1,
-        windowId: 1,
-        incognito: false,
-      }], callback);
-    },
-    getFrameId(target) { return 0; },
-    setUninstallURL(url, callback) { return finish(undefined, callback); },
-    requestUpdateCheck(callback) {
-      if (typeof callback === 'function') {
-        queueMicrotask(() => { try { callback('no_update', undefined); } catch (_) {} });
-      }
-      return Promise.resolve(['no_update', undefined]);
-    },
-    restart() { if (bridge) bridge.reloadPopup(); },
-    restartAfterDelay(seconds, callback) { return finish(undefined, callback); },
-    openOptionsPage(callback) {
-      if (EXT.optionsPath && bridge) bridge.openOptions();
-      return finish(undefined, callback);
-    },
-    reload() { if (bridge) bridge.reloadPopup(); },
-    getPlatformInfo(callback) {
-      return finish({ os: 'android', arch: 'arm', nacl_arch: 'arm' }, callback);
-    },
-  };
-  const messages = EXT.messages || {};
-  function badgeStub() {
-    let badgeText = '';
-    let title = EXT.defaultTitle || EXT.name || '';
-    return {
-      setBadgeText(details, callback) {
-        badgeText = details && details.text ? String(details.text) : '';
-        return finish(undefined, callback);
-      },
-      getBadgeText(details, callback) { return finish(badgeText, callback); },
-      setBadgeBackgroundColor(details, callback) { return finish(undefined, callback); },
-      getBadgeBackgroundColor(details, callback) {
-        if (typeof details === 'function') callback = details;
-        return finish([0, 0, 0, 0], callback);
-      },
-      setBadgeTextColor(details, callback) { return finish(undefined, callback); },
-      getBadgeTextColor(details, callback) {
-        if (typeof details === 'function') callback = details;
-        return finish([255, 255, 255, 255], callback);
-      },
-      isEnabled(tabId, callback) {
-        if (typeof tabId === 'function') callback = tabId;
-        return finish(true, callback);
-      },
-      openPopup(options, callback) {
-        if (typeof options === 'function') callback = options;
-        return finish(undefined, callback);
-      },
-      getUserSettings(callback) { return finish({ isOnToolbar: true }, callback); },
-      onUserSettingsChanged: makeEvent(),
-      setTitle(details, callback) {
-        title = details && details.title ? String(details.title) : title;
-        return finish(undefined, callback);
-      },
-      getTitle(details, callback) { return finish(title, callback); },
-      setIcon(details, callback) { return finish(undefined, callback); },
-      setPopup(details, callback) { return finish(undefined, callback); },
-      getPopup(details, callback) { return finish(EXT.popupPath || '', callback); },
-      enable(tabId, callback) { return finish(undefined, callback); },
-      disable(tabId, callback) { return finish(undefined, callback); },
-      onClicked: makeEvent(),
-    };
-  }
-  const action = badgeStub();
-  let registeredScripts = [];
-  const shim = {
-    runtime,
-    storage: {
-      local: makeStorageArea('local'),
-      sync: makeStorageArea('sync'),
-      session: makeStorageArea('session'),
-      managed: makeStorageArea('managed'),
-      onChanged: storageChanged,
-      AccessLevel: { TRUSTED_CONTEXTS: 'TRUSTED_CONTEXTS', TRUSTED_AND_UNTRUSTED_CONTEXTS: 'TRUSTED_AND_UNTRUSTED_CONTEXTS' },
-    },
-    i18n: {
-      getMessage(key, substitutions) {
-        const template = messages[key];
-        if (typeof template !== 'string') return '';
-        const subs = substitutions == null ? []
-          : Array.isArray(substitutions) ? substitutions : [substitutions];
-        return template.replace(/\u0024\u0024|\u0024([1-9])/g, (whole, index) => {
-          if (whole.length === 2 && whole[1] === whole[0]) return whole[0];
-          const value = subs[Number(index) - 1];
-          return value == null ? '' : String(value);
-        });
-      },
-      getUILanguage() { return navigator.language || 'id'; },
-      detectLanguage(text, callback) {
-        return finish({ isReliable: false, languages: [] }, callback);
-      },
-      getAcceptLanguages(callback) {
-        const langs = navigator.languages
-          ? Array.from(navigator.languages) : [navigator.language || 'id'];
-        return finish(langs, callback);
-      },
-    },
-    tabs: {
-      query(queryInfo, callback) {
-        return finish([tabInfo()], callback);
-      },
-      getCurrent(callback) {
-        // Popup/options pages are not tabs in Chrome either.
-        return finish(undefined, callback);
-      },
-      get(tabId, callback) { return finish(tabInfo(), callback); },
-      sendMessage(tabId, message, options, callback) {
-        if (typeof options === 'function') callback = options;
-        return sendMessageToContent(message, callback);
-      },
-      create(createProperties, callback) {
-        const url = createProperties && createProperties.url
-          ? String(createProperties.url) : '';
-        if (url && bridge) {
-          if (url.startsWith('chrome-extension://') || url.startsWith('https://maam-extension.local/')) {
-            const rel = url.replace(/^chrome-extension:\/\/[^/]+\//, '')
-              .replace(/^https:\/\/maam-extension\.local\/[^/]+\//, '');
-            if (EXT.optionsPath && rel === EXT.optionsPath) bridge.openOptions();
-            else if (url.startsWith('http')) bridge.openExternal(url);
-          } else {
-            bridge.openExternal(url);
-          }
-        }
-        return finish(tabInfo(), callback);
-      },
-      update(tabId, updateProperties, callback) {
-        if (typeof tabId === 'object') { callback = updateProperties; updateProperties = tabId; }
-        const url = updateProperties && updateProperties.url
-          ? String(updateProperties.url) : '';
-        if (url && bridge) bridge.openExternal(url);
-        return finish(tabInfo(), callback);
-      },
-      reload(tabId, reloadProperties, callback) {
-        if (typeof tabId === 'function') callback = tabId;
-        return executeInTab('location.reload()', callback, false);
-      },
-      executeScript(tabId, details, callback) {
-        if (typeof tabId === 'object') { callback = details; details = tabId; }
-        details = details || {};
-        if (details.file) {
-          const promise = bridgeRequest((requestId) => {
-            bridge.evalFileInTab(requestId, String(details.file));
-          }).then((payload) => {
-            const value = payload && payload.ok
-              ? [payload.result === null ? undefined : payload.result] : undefined;
-            if (typeof callback === 'function') {
-              try { callback(value); } catch (_) {}
-            }
-            return value;
-          });
-          if (typeof callback === 'function') promise.catch(() => {});
-          return promise;
-        }
-        const code = details.code ? String(details.code) : '';
-        return executeInTab(code, callback, false)
-          .then((value) => (Array.isArray(value) ? value : [value]));
-      },
-      captureVisibleTab(windowId, options, callback) {
-        if (typeof windowId === 'function') callback = windowId;
-        else if (typeof options === 'function') callback = options;
-        return failApi('chrome.tabs.captureVisibleTab is not supported in the Multi Muse WebView subset', callback);
-      },
-      detectLanguage(tabId, callback) {
-        if (typeof tabId === 'function') callback = tabId;
-        return finish('und', callback);
-      },
-      duplicate(tabId, callback) {
-        if (typeof tabId === 'function') callback = tabId;
-        return finish(tabInfo(), callback);
-      },
-      getZoom(tabId, callback) {
-        if (typeof tabId === 'function') callback = tabId;
-        return finish(1, callback);
-      },
-      setZoom(tabId, zoomFactor, callback) {
-        if (typeof zoomFactor === 'function') callback = zoomFactor;
-        return finish(undefined, callback);
-      },
-      getZoomSettings(tabId, callback) {
-        if (typeof tabId === 'function') callback = tabId;
-        return finish({ mode: 'automatic', scope: 'per-origin', defaultZoomFactor: 1 }, callback);
-      },
-      setZoomSettings(tabId, zoomSettings, callback) {
-        if (typeof zoomSettings === 'function') callback = zoomSettings;
-        return finish(undefined, callback);
-      },
-      goBack(tabId, callback) {
-        if (typeof tabId === 'function') callback = tabId;
-        return executeInTab('history.back()', callback, false).then(() => undefined);
-      },
-      goForward(tabId, callback) {
-        if (typeof tabId === 'function') callback = tabId;
-        return executeInTab('history.forward()', callback, false).then(() => undefined);
-      },
-      group(options, callback) { return finish(1, callback); },
-      ungroup(tabIds, callback) { return finish(undefined, callback); },
-      highlight(highlightInfo, callback) {
-        return finish({ id: 1, focused: true, type: 'normal', tabs: [tabInfo()] }, callback);
-      },
-      move(tabIds, moveProperties, callback) { return finish(tabInfo(), callback); },
-      remove(tabIds, callback) { return finish(undefined, callback); },
-      discard(tabId, callback) {
-        if (typeof tabId === 'function') callback = tabId;
-        return finish(tabInfo(), callback);
-      },
-      TAB_ID_NONE: -1,
-      onCreated: makeEvent(),
-      onUpdated: makeEvent(),
-      onActivated: makeEvent(),
-      onRemoved: makeEvent(),
-      onMoved: makeEvent(),
-      onAttached: makeEvent(),
-      onDetached: makeEvent(),
-      onReplaced: makeEvent(),
-      onZoomChange: makeEvent(),
-      onHighlighted: makeEvent(),
-      onSelectionChanged: makeEvent(),
-      onActiveChanged: makeEvent(),
-    },
-    scripting: {
-      executeScript(injection, callback) {
-        injection = injection || {};
-        if (Array.isArray(injection.files) && injection.files.length > 0) {
-          // Run files sequentially in the account page.
-          let chain = Promise.resolve([{ frameId: 0, result: undefined }]);
-          for (const file of injection.files) {
-            chain = chain.then(() => bridgeRequest((requestId) => {
-              bridge.evalFileInTab(requestId, String(file));
-            }).then((payload) => {
-              if (!payload || payload.ok === false) {
-                throw new Error((payload && payload.error) || 'Script file failed: ' + file);
-              }
-              return [{ frameId: 0, result: payload.result === null ? undefined : payload.result }];
-            }));
-          }
-          if (typeof callback === 'function') {
-            chain.then((value) => { try { callback(value); } catch (_) {} }, () => {
-              runtime.lastError = { message: 'Script execution failed' };
-              try { callback(undefined); } catch (_) {}
-              runtime.lastError = null;
-            });
-            chain.catch(() => {});
-          }
-          return chain;
-        }
-        if (typeof injection.func === 'function') {
-          const argsJson = JSON.stringify(injection.args || []);
-          const code = '(' + injection.func.toString() + ').apply(null, ' + argsJson + ')';
-          return executeInTab(code, callback, true);
-        }
-        return finish([{ frameId: 0, result: undefined }], callback);
-      },
-      insertCSS(injection, callback) {
-        const css = injection && injection.css ? String(injection.css) : '';
-        const code = '(() => { const s = document.createElement("style");' +
-          ' s.setAttribute("data-maam-extension", ' + JSON.stringify(EXT.id) + ');' +
-          ' s.textContent = ' + JSON.stringify(css) + ';' +
-          ' (document.head || document.documentElement).appendChild(s); })()';
-        return executeInTab(code, callback, false).then(() => undefined);
-      },
-      removeCSS(injection, callback) { return finish(undefined, callback); },
-      registerContentScripts(scripts, callback) {
-        registeredScripts = Array.isArray(scripts) ? scripts.slice() : [];
-        return finish(undefined, callback);
-      },
-      unregisterContentScripts(filter, callback) {
-        if (typeof filter === 'function') callback = filter;
-        registeredScripts = [];
-        return finish(undefined, callback);
-      },
-      getRegisteredContentScripts(filter, callback) {
-        if (typeof filter === 'function') callback = filter;
-        return finish(registeredScripts.slice(), callback);
-      },
-      updateContentScripts(scripts, callback) {
-        registeredScripts = Array.isArray(scripts) ? scripts.slice() : registeredScripts;
-        return finish(undefined, callback);
-      },
-      ExecutionWorld: { ISOLATED: 'ISOLATED', MAIN: 'MAIN' },
-      CSSOrigin: { AUTHOR: 'AUTHOR', USER: 'USER' },
-    },
-    action,
-    browserAction: action,
-    pageAction: action,
-    windows: {
-      WINDOW_ID_NONE: -1,
-      WINDOW_ID_CURRENT: -2,
-      getCurrent(getInfo, callback) {
-        if (typeof getInfo === 'function') callback = getInfo;
-        return finish({ id: 1, focused: true, type: 'normal', state: 'normal', tabs: [tabInfo()] }, callback);
-      },
-      get(windowId, getInfo, callback) {
-        if (typeof getInfo === 'function') callback = getInfo;
-        return finish({ id: 1, focused: true, type: 'normal', state: 'normal', tabs: [tabInfo()] }, callback);
-      },
-      getAll(getInfo, callback) {
-        if (typeof getInfo === 'function') callback = getInfo;
-        return finish([{ id: 1, focused: true, type: 'normal', state: 'normal', tabs: [tabInfo()] }], callback);
-      },
-      getLastFocused(getInfo, callback) {
-        if (typeof getInfo === 'function') callback = getInfo;
-        return finish({ id: 1, focused: true, type: 'normal', state: 'normal', tabs: [tabInfo()] }, callback);
-      },
-      update(windowId, updateInfo, callback) {
-        return finish({ id: 1, focused: true, type: 'normal', state: 'normal' }, callback);
-      },
-      remove(windowId, callback) { return finish(undefined, callback); },
-      onCreated: makeEvent(),
-      create(createData, callback) {
-        const url = createData && createData.url ? String(createData.url) : '';
-        if (url && bridge) bridge.openExternal(url);
-        return finish({ id: 1, focused: true, type: 'normal' }, callback);
-      },
-      onFocusChanged: makeEvent(),
-      onRemoved: makeEvent(),
-    },
-    extension: {
-      getURL: runtime.getURL,
-      getViews() { return [window]; },
-      getBackgroundPage(callback) { return finish(null, callback); },
-      inIncognitoContext: false,
-      isAllowedIncognitoAccess(callback) { return finish(false, callback); },
-      isAllowedFileSchemeAccess(callback) { return finish(false, callback); },
-      sendRequest() { return runtime.sendMessage.apply(null, arguments); },
-      onRequest: runtime.onMessage,
-      onRequestExternal: runtime.onMessageExternal,
-    },
-    permissions: {
-      contains(permissions, callback) { return finish(true, callback); },
-      request(permissions, callback) { return finish(true, callback); },
-      getAll(callback) {
-        const manifest = EXT.manifest || {};
-        return finish({
-          permissions: manifest.permissions || [],
-          origins: manifest.host_permissions || [],
-        }, callback);
-      },
-      onAdded: makeEvent(),
-      onRemoved: makeEvent(),
-    },
-    management: {
-      getSelf(callback) {
-        return finish({
-          id: runtimeId,
-          name: EXT.name,
-          version: EXT.version,
-          enabled: true,
-          type: 'extension',
-          installType: 'development',
-        }, callback);
-      },
-      get(id, callback) { return shim.management.getSelf(callback); },
-      getAll(callback) {
-        return shim.management.getSelf((self) => {
-          if (typeof callback === 'function') callback([self]);
-        });
-      },
-    },
-    alarms: {
-      create() {},
-      get(name, callback) { return finish(undefined, callback); },
-      getAll(callback) { return finish([], callback); },
-      clear(name, callback) { return finish(false, callback); },
-      clearAll(callback) { return finish(false, callback); },
-      onAlarm: makeEvent(),
-    },
-    contextMenus: {
-      create(properties, callback) { return finish(undefined, callback); },
-      update(id, properties, callback) { return finish(undefined, callback); },
-      remove(id, callback) { return finish(undefined, callback); },
-      removeAll(callback) { return finish(undefined, callback); },
-      onClicked: makeEvent(),
-    },
-    notifications: {
-      create(id, options, callback) {
-        if (typeof id === 'object') { callback = options; options = id; }
-        const title = options && options.title ? String(options.title) : EXT.name;
-        const message = options && options.message ? String(options.message) : '';
-        try { alert(title + (message ? '\n' + message : '')); } catch (_) {}
-        return finish('maam-notification', callback);
-      },
-      clear(id, callback) { return finish(true, callback); },
-      onClicked: makeEvent(),
-      onClosed: makeEvent(),
-    },
-    declarativeNetRequest: {
-      getDynamicRules(callback) { return finish([], callback); },
-      getSessionRules(callback) { return finish([], callback); },
-      updateDynamicRules(options, callback) { return finish(undefined, callback); },
-      updateSessionRules(options, callback) { return finish(undefined, callback); },
-      getEnabledRulesets(callback) { return finish([], callback); },
-      updateEnabledRulesets(options, callback) { return finish(undefined, callback); },
-    },
-    webRequest: {
-      onBeforeRequest: makeEvent(),
-      onBeforeSendHeaders: makeEvent(),
-      onHeadersReceived: makeEvent(),
-      onCompleted: makeEvent(),
-      onErrorOccurred: makeEvent(),
-    },
-    cookies: {
-      get(details, callback) { return finish(null, callback); },
-      getAll(details, callback) { return finish([], callback); },
-      set(details, callback) { return finish(null, callback); },
-      remove(details, callback) { return finish(null, callback); },
-      onChanged: makeEvent(),
-    },
-    identity: {
-      getAuthToken(details, callback) {
-        if (typeof details === 'function') callback = details;
-        return failApi('chrome.identity is not supported in the Multi Muse WebView subset', callback);
-      },
-      getProfileUserInfo(callback) { return finish({ email: '', id: '' }, callback); },
-      launchWebAuthFlow(details, callback) {
-        return failApi('chrome.identity.launchWebAuthFlow is not supported in the Multi Muse WebView subset', callback);
-      },
-      onSignInChanged: makeEvent(),
-    },
-    // Proxy/VPN popups (Urban VPN etc.) read chrome.proxy.settings and
-    // chrome.privacy before rendering; without these the popup dies or
-    // spins. Values are honest: nothing here controls the real proxy.
-    proxy: {
-      settings: makeSetting({ mode: 'direct' }),
-      onProxyError: makeEvent(),
-    },
-    privacy: {
-      network: {
-        networkPredictionEnabled: makeSetting(true),
-        webRTCIPHandlingPolicy: makeSetting('default'),
-        webRTCMultipleRoutesEnabled: makeSetting(true),
-        webRTCNonProxiedUdpEnabled: makeSetting(true),
-      },
-      services: {
-        alternateErrorPagesEnabled: makeSetting(true),
-        autofillAddressEnabled: makeSetting(true),
-        autofillCreditCardEnabled: makeSetting(true),
-        passwordSavingEnabled: makeSetting(true),
-        safeBrowsingEnabled: makeSetting(true),
-        safeBrowsingExtendedReportingEnabled: makeSetting(false),
-        searchSuggestEnabled: makeSetting(true),
-        spellingServiceEnabled: makeSetting(true),
-        translationServiceEnabled: makeSetting(true),
-      },
-      websites: {
-        thirdPartyCookiesAllowed: makeSetting(true),
-        hyperlinkAuditingEnabled: makeSetting(true),
-        referrersEnabled: makeSetting(true),
-        protectedContentEnabled: makeSetting(true),
-        doNotTrackEnabled: makeSetting(false),
-        topicsEnabled: makeSetting(false),
-        fledgeEnabled: makeSetting(false),
-        adMeasurementEnabled: makeSetting(false),
-      },
-    },
-    webNavigation: {
-      getFrame(details, callback) { return finish(null, callback); },
-      getAllFrames(details, callback) {
-        return finish([{ frameId: 0, parentFrameId: -1, url: tabInfo().url || '' }], callback);
-      },
-      onBeforeNavigate: makeEvent(),
-      onCommitted: makeEvent(),
-      onDOMContentLoaded: makeEvent(),
-      onCompleted: makeEvent(),
-      onErrorOccurred: makeEvent(),
-      onCreatedNavigationTarget: makeEvent(),
-      onReferenceFragmentUpdated: makeEvent(),
-      onTabReplaced: makeEvent(),
-      onHistoryStateUpdated: makeEvent(),
-    },
-    downloads: {
-      download(options, callback) {
-        const url = options && options.url ? String(options.url) : '';
-        if (url && bridge && (url.startsWith('https://') || url.startsWith('http://'))) {
-          bridge.openExternal(url);
-        }
-        return finish(1, callback);
-      },
-      search(query, callback) { return finish([], callback); },
-      pause(downloadId, callback) { return finish(undefined, callback); },
-      resume(downloadId, callback) { return finish(undefined, callback); },
-      cancel(downloadId, callback) { return finish(undefined, callback); },
-      erase(query, callback) { return finish([], callback); },
-      onCreated: makeEvent(),
-      onChanged: makeEvent(),
-      onDeterminingFilename: makeEvent(),
-    },
-    history: {
-      search(query, callback) { return finish([], callback); },
-      getVisits(details, callback) { return finish([], callback); },
-      addUrl(details, callback) { return finish(undefined, callback); },
-      deleteUrl(details, callback) { return finish(undefined, callback); },
-      deleteRange(range, callback) { return finish(undefined, callback); },
-      deleteAll(callback) { return finish(undefined, callback); },
-      onVisited: makeEvent(),
-      onVisitRemoved: makeEvent(),
-    },
-    bookmarks: {
-      getTree(callback) { return finish([], callback); },
-      getChildren(id, callback) { return finish([], callback); },
-      search(query, callback) { return finish([], callback); },
-      getRecent(numberOfItems, callback) { return finish([], callback); },
-      onCreated: makeEvent(),
-      onRemoved: makeEvent(),
-      onChanged: makeEvent(),
-      onMoved: makeEvent(),
-    },
-    topSites: { get(callback) { return finish([], callback); } },
-    sessions: {
-      getRecentlyClosed(filter, callback) {
-        if (typeof filter === 'function') callback = filter;
-        return finish([], callback);
-      },
-      getDevices(filter, callback) {
-        if (typeof filter === 'function') callback = filter;
-        return finish([], callback);
-      },
-      onChanged: makeEvent(),
-    },
-    idle: {
-      queryState(detectionIntervalInSeconds, callback) { return finish('active', callback); },
-      setDetectionInterval(intervalInSeconds) {},
-      onStateChanged: makeEvent(),
-    },
-    power: {
-      requestKeepAwake(level) {},
-      releaseKeepAwake() {},
-    },
-  };
-  window.chrome = shim;
-  window.browser = shim;
-  const originalClose = typeof window.close === 'function'
-    ? window.close.bind(window) : null;
-  window.close = () => {
-    if (bridge && bridge.closePopup) bridge.closePopup();
-    else if (originalClose) originalClose();
-  };
-  // Popup sizing, browser-style: Chrome grows the popup window to the
-  // page (max 800x600). Here the native window is anchored top-end at
-  // min(360dp, screen-24dp); report content height so it can hug the
-  // page, and zoom a fixed-width body (e.g. 400px design on a 336dp
-  // window) down to fit instead of clipping its right edge.
-  if (IS_POPUP && typeof document !== 'undefined') {
-    let appliedZoom = 1;
-    let naturalWidth = 0;
-    let scheduled = false;
-    const reportSize = () => {
-      scheduled = false;
-      try {
-        const body = document.body;
-        const rootEl = document.documentElement;
-        if (!body || !rootEl) return;
-        const measured = Math.max(rootEl.scrollWidth || 0, body.scrollWidth || 0);
-        // scrollWidth is in zoomed space once zoom is applied; recover
-        // the natural design width before deciding the next zoom.
-        naturalWidth = Math.max(naturalWidth, measured / appliedZoom);
-        const available = window.innerWidth || naturalWidth;
-        let zoom = 1;
-        if (naturalWidth > available + 1 && available > 0) {
-          zoom = Math.max(0.65, available / naturalWidth);
-        }
-        if (Math.abs(zoom - appliedZoom) > 0.01) {
-          appliedZoom = zoom;
-          body.style.zoom = zoom === 1 ? '' : String(zoom);
-        }
-        const rectHeight = body.getBoundingClientRect
-          ? body.getBoundingClientRect().height : 0;
-        const height = Math.ceil(Math.max(
-          rectHeight,
-          Math.max(rootEl.scrollHeight || 0, body.scrollHeight || 0) * appliedZoom,
-        ));
-        if (height > 0 && bridge && bridge.reportContentHeight) {
-          bridge.reportContentHeight(height);
-        }
-      } catch (_) {}
-    };
-    const schedule = () => {
-      if (scheduled) return;
-      scheduled = true;
-      if (typeof requestAnimationFrame === 'function') {
-        requestAnimationFrame(reportSize);
-      } else {
-        setTimeout(reportSize, 50);
-      }
-    };
-    if (document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', schedule);
-    }
-    window.addEventListener('load', schedule);
-    window.addEventListener('resize', schedule);
-    if (typeof ResizeObserver === 'function') {
-      const observer = new ResizeObserver(schedule);
-      const observe = () => {
-        if (document.body) observer.observe(document.body);
-        if (document.documentElement) observer.observe(document.documentElement);
-      };
-      if (document.body) observe();
-      else document.addEventListener('DOMContentLoaded', observe);
-    }
-    // SPA popups swap spinner -> content without a resize the observer
-    // always catches; a few early re-checks cover the common case.
-    for (const delay of [100, 400, 1000, 2500]) setTimeout(schedule, delay);
-    schedule();
-  }
-})();
-"""

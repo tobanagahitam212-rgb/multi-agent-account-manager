@@ -853,17 +853,14 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                         }
                     val alias = AccountSessionCoordinator.currentActiveSpec()
                         ?.alias?.trim().orEmpty()
-                    val identity = if (alias.isNotEmpty()) {
-                        AccountSessionLanguage.textIdEn(
-                            "Akun tujuan di Multi Muse: $alias",
-                            "Target account in Multi Muse: $alias",
-                        )
-                    } else {
-                        AccountSessionLanguage.textIdEn(
-                            "Akun tujuan: akun Muse yang sedang terbuka di Multi Muse",
-                            "Target account: the Muse account open in Multi Muse",
-                        )
-                    }
+                    val identity = AccountSessionLanguage.textIdEn(
+                        "Email akun tujuan belum terdeteksi di sini" +
+                            (if (alias.isNotEmpty()) " (akun: $alias)" else "") +
+                            ". Cek emailnya di menu akun/profil saat membuka akun ini di Multi Muse; jangan tebak dari teks chat.",
+                        "The target account email is not detected here" +
+                            (if (alias.isNotEmpty()) " (account: $alias)" else "") +
+                            ". Check it in the account/profile menu when opening this account in Multi Muse; do not guess it from chat text.",
+                    )
                     AlertDialog.Builder(activity)
                         .setTitle(
                             AccountSessionLanguage.textIdEn(
@@ -884,8 +881,27 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                             ),
                         )
                         .setPositiveButton(
-                            AccountSessionLanguage.textIdEn("Lanjut", "Continue"),
+                            AccountSessionLanguage.textIdEn(
+                                "Browser HP (disarankan)",
+                                "Phone browser (recommended)"),
                         ) { _, _ -> launchAuthTab(invoke, uri) }
+                        .setNeutralButton(
+                            AccountSessionLanguage.textIdEn(
+                                "Salin link connect", "Copy connect link"),
+                        ) { _, _ ->
+                            val clipboard = activity.getSystemService(
+                                android.content.Context.CLIPBOARD_SERVICE)
+                                as? android.content.ClipboardManager
+                            clipboard?.setPrimaryClip(
+                                android.content.ClipData.newPlainText(
+                                    "connect-link", uri.toString()))
+                            invoke.reject(
+                                AccountSessionLanguage.textIdEn(
+                                    "Link connect disalin — buka di browser HP yang login Muse dengan email yang sama. Untuk jalur di aplikasi ini, buka akunnya lalu tap Connect di sana.",
+                                    "Connect link copied — open it in the phone browser signed in to Muse with the same email. For the in-app path, open the account and tap Connect there.",
+                                ),
+                            )
+                        }
                         .setNegativeButton(
                             AccountSessionLanguage.textIdEn("Batal", "Cancel"),
                         ) { _, _ ->
@@ -920,7 +936,7 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
             try {
                 // Native provider app first when installed and it claims
                 // this exact OAuth URL; otherwise Custom Tab below.
-                if (AccountSessionCoordinator.tryOpenNativeAuthApp(activity, uri) != null) {
+                if (AccountSessionCoordinator.tryOpenNativeAuthApp(activity, uri).label != null) {
                     invoke.resolve(JSObject())
                     return@runOnUiThread
                 }

@@ -92,6 +92,8 @@ class AccountWebActivity : AppCompatActivity() {
     private lateinit var downloadOpenBtn: Button
     private lateinit var downloadDirBtn: Button
     private lateinit var connectorRetryBtn: Button
+    private lateinit var connectorCheckBtn: Button
+    private lateinit var connectorDiagBtn: Button
     private lateinit var fullscreenContainer: FrameLayout
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
@@ -126,6 +128,30 @@ class AccountWebActivity : AppCompatActivity() {
     // the honest not-connected banner so the user can match it in the
     // phone browser. Never read from the phone browser itself.
     private var lastKnownAccountEmail: String? = null
+    // Email is only trusted for the account uuid it was probed from
+    // (API/data-email evidence, never chat body text); reset on every
+    // account switch so the same-account dialog can never name
+    // another account's email.
+    private var lastKnownAccountEmailUuid: String? = null
+    private var lastKnownAccountEmailSource: String = ""
+    // Connect-intent capture: a Connect/Hubungkan tap on a connector
+    // card (document-start click capture) or an observed POST to a
+    // connect endpoint arms external routing for 30s, so async
+    // window.open OAuth with an expired gesture token still leaves
+    // the WebView with the same-account dialog.
+    private var connectIntentAtMs: Long = 0L
+    private var connectIntentLabel: String = ""
+    private var connectIntentSource: String = ""
+    private var connectIntentSpecUuid: String = ""
+    private var connectIntentSlug: String = ""
+    private var lastExternalAuthLaunchAtMs: Long = 0L
+    private var connectIntentWatchdog: Runnable? = null
+    // Per-attempt connector diagnostics (no credentials/query/token).
+    private val connectorDiagnostics = mutableListOf<String>()
+    private var connectorDiagSpecUuid: String = ""
+    // Banner ownership: a sticky connector verdict is not overwritten
+    // by a download status.
+    private var bannerKind: String = ""
     // Scheduled post-return connector-status verification (0/3/8/15s).
     private val connectorVerifyRunnables = mutableListOf<Runnable>()
     private var connectorVerifySeq: Long = 0L
@@ -165,21 +191,8 @@ class AccountWebActivity : AppCompatActivity() {
         ExtensionPanelController(this, object : ExtensionPanelController.Host {
             override fun currentSpec(): AndroidAccountSessionSpec? = this@AccountWebActivity.currentSpec
 
-            override fun accountTabInfoJson(): String {
-                val main = mainWebView
-                return JSONObject().apply {
-                    put("id", 1)
-                    put("windowId", 1)
-                    put("index", 0)
-                    put("active", true)
-                    put("highlighted", true)
-                    put("currentWindow", true)
-                    put("url", main?.url ?: currentSpec?.entryUrl ?: "")
-                    put("title", main?.title ?: "")
-                    put("status", "complete")
-                    put("incognito", false)
-                }.toString()
-            }
+            override fun accountTabInfoJson(): String =
+                this@AccountWebActivity.accountTabInfoJson()
 
             override fun evalInAccountPage(script: String, callback: (String?) -> Unit) {
                 uiHandler.post {
@@ -201,6 +214,321 @@ class AccountWebActivity : AppCompatActivity() {
             }
         })
     }
+    private fun accountTabInfoJson(): String {
+        val main = mainWebView
+        return JSONObject().apply {
+            put("id", 1)
+            put("windowId", 1)
+            put("index", 0)
+            put("active", true)
+            put("highlighted", true)
+            put("currentWindow", true)
+            put("url", main?.url ?: currentSpec?.entryUrl ?: "")
+            put("title", main?.title ?: "")
+            put("status", "complete")
+            put("incognito", false)
+        }.toString()
+    }
+
+    // Broker host actions for background/content-originated requests.
+    private val extensionHostActions = object : ExtensionHostActions {
+        override fun tabInfoJson(): String = accountTabInfoJson()
+
+        override fun evalInAccountPage(
+            script: String,
+            callback: (String?) -> Unit,
+        ) {
+            uiHandler.post {
+                val main = mainWebView
+                if (main == null) callback(null)
+                else main.evaluateJavascript(script) { callback(it) }
+            }
+        }
+
+        override fun openExternalUrl(url: String) {
+            uiHandler.post { openExternalBrowser(Uri.parse(url)) }
+        }
+
+        override fun openOptionsPage(extId: String) {
+            uiHandler.post { extensionPanel.openOptionsPageFor(extId) }
+        }
+
+        override fun openExtensionPage(
+            extId: String,
+            path: String,
+            isOptions: Boolean,
+        ) {
+            uiHandler.post {
+                extensionPanel.openExtensionPageFor(extId, path, isOptions)
+            }
+        }
+
+        override fun closePopup() {
+            uiHandler.post { extensionPanel.dismissPage() }
+        }
+
+        override fun reportContentHeight(cssPx: Int) {
+            uiHandler.post { extensionPanel.onPopupContentHeight(cssPx) }
+        }
+
+        override fun reloadPopup() {
+            uiHandler.post { extensionPanel.reloadPopupPage() }
+        }
+
+        override fun showNotification(title: String, message: String) {
+            uiHandler.post {
+                Toast.makeText(
+                    this@AccountWebActivity,
+                    if (message.isEmpty()) title else "$title\n$message",
+                    Toast.LENGTH_LONG,
+                ).show()
+            }
+        }
+    }
+
+    private inner class ConnectIntentBridge {
+        @JavascriptInterface
+        fun record(label: String) {
+            recordEvent(
+                JSONObject()
+                    .put("source", "click")
+                    .put("label", label)
+                    .toString())
+        }
+
+        @JavascriptInterface
+        fun recordEvent(json: String) {
+            val spec = currentSpec ?: return
+            val obj = try {
+                JSONObject(json)
+            } catch (_: Exception) {
+                return
+            }
+            val source = obj.optString("source").ifEmpty { "click" }
+            val label = obj.optString("label").take(120)
+            val slug = obj.optString("slug").lowercase()
+                .filter { it.isLetterOrDigit() || it == '-' }
+            val url = obj.optString("url")
+            val now = System.currentTimeMillis()
+            connectIntentAtMs = now
+            connectIntentLabel = label
+            connectIntentSource = source
+            connectIntentSpecUuid = spec.uuid
+            if (slug.isNotEmpty()) connectIntentSlug = slug
+            val uri = url.takeIf { it.isNotEmpty() }
+                ?.let { runCatching { Uri.parse(it) }.getOrNull() }
+            diag(
+                "detect source=$source slug=${slug.ifEmpty { "?" }} " +
+                    "label=" + label.take(60)
+                        .replace(Regex("[^A-Za-z0-9 _-]"), "") +
+                    (uri?.let {
+                        " host=" + (it.host ?: "") + " path=" +
+                            pathTemplate(it.path.orEmpty())
+                    } ?: "") +
+                    " t+0ms")
+            if (source == "spa" && uri != null &&
+                AccountSessionCoordinator.isExternalAuthUrl(uri)
+            ) {
+                uiHandler.post {
+                    if (currentSpec === spec &&
+                        externalAuthDialog?.isShowing != true
+                    ) {
+                        openExternalAuthTab(spec, uri, isPopup = false)
+                    }
+                }
+            }
+            if (source == "dom-card" || source == "click") {
+                scheduleConnectIntentWatchdog(spec, now)
+            }
+        }
+    }
+
+    /**
+     * A Connect click was detected but no navigation/dialog/launch
+     * followed within a short window: say so in diagnostics and
+     * offer the manual path instead of staying silent.
+     */
+    private fun scheduleConnectIntentWatchdog(
+        spec: AndroidAccountSessionSpec,
+        intentAtMs: Long,
+    ) {
+        connectIntentWatchdog?.let { uiHandler.removeCallbacks(it) }
+        val runnable = Runnable {
+            if (currentSpec !== spec || isFinishing || isDestroyed) {
+                return@Runnable
+            }
+            if (connectIntentAtMs != intentAtMs) return@Runnable
+            if (externalAuthDialog?.isShowing == true) return@Runnable
+            if (lastExternalAuthLaunchAtMs >= intentAtMs) return@Runnable
+            if (pendingExternalAuth?.uuid == spec.uuid &&
+                (pendingExternalAuth?.launchedAtMs ?: 0L) >= intentAtMs
+            ) {
+                return@Runnable
+            }
+            if (popupWebView != null) return@Runnable
+            val slug = connectIntentSlug
+            diag(
+                "klik terdeteksi, navigasi tidak terlihat " +
+                    "slug=${slug.ifEmpty { "?" }} t+" +
+                    "${System.currentTimeMillis() - intentAtMs}ms")
+            if (slug.isNotEmpty()) {
+                val label = AccountSessionCoordinator
+                    .connectorLabelFor(slug)
+                showConnectorStatus(
+                    AccountSessionLanguage.textIdEn(
+                        "Klik Connect $label terdeteksi, tapi halaman tidak membuka connect. Buka jalur manual sekarang?",
+                        "Connect $label click detected, but the page did not open the connect flow. Open the manual path now?",
+                    ),
+                    isError = true, showRetry = true, autoHide = false,
+                )
+                lastConnectorSlug = slug
+                lastConnectorLabel = label
+                lastConnectorReturnUrl = mainWebView?.url ?: spec.entryUrl
+                lastConnectorVerifyState = "manual"
+                lastConnectorSpecUuid = spec.uuid
+                // Same-account dialog with Browser HP / in-app /
+                // copy-link choices for the known connect URL.
+                openExternalAuthTab(
+                    spec,
+                    Uri.parse(
+                        "https://agent.meta.ai/connectors/connect/$slug"),
+                    isPopup = false,
+                )
+            } else {
+                showConnectorStatus(
+                    AccountSessionLanguage.textIdEn(
+                        "Klik Connect terdeteksi, tapi navigasi tidak terlihat dan connector tidak dikenali. Buka halaman Connectors lalu tap Connect lagi, atau lihat Detail diagnostik.",
+                        "Connect click detected, but no navigation was seen and the connector was not recognised. Open the Connectors page and tap Connect again, or see diagnostic details.",
+                    ),
+                    isError = true, showRetry = true, autoHide = false,
+                )
+                lastConnectorSlug = ""
+                lastConnectorLabel = ""
+                lastConnectorReturnUrl = mainWebView?.url ?: spec.entryUrl
+                lastConnectorVerifyState = "manual"
+                lastConnectorSpecUuid = spec.uuid
+            }
+        }
+        connectIntentWatchdog = runnable
+        uiHandler.postDelayed(runnable, 6_000L)
+    }
+
+    private val connectIntentBridge = ConnectIntentBridge()
+
+    private fun connectIntentArmed(spec: AndroidAccountSessionSpec): Boolean =
+        connectIntentSpecUuid == spec.uuid &&
+            System.currentTimeMillis() - connectIntentAtMs in 0..30_000L
+
+    private fun observeConnectRequest(request: WebResourceRequest) {
+        // Observation only: never block or rewrite the request.
+        try {
+            if (!request.method.equals("POST", ignoreCase = true)) return
+            val uri = request.url ?: return
+            val path = uri.path?.lowercase().orEmpty()
+            val spec = currentSpec ?: return
+            val connectPath = path.contains("/connectors/connect") ||
+                path.contains("/vault/connect") ||
+                (path.contains("/connector") && path.contains("/connect"))
+            if (!connectPath) return
+            if (!AccountSessionCoordinator.hostMatchesAllowed(
+                    uri, spec.allowedHosts) &&
+                !AccountSessionCoordinator.isConnectorConnectUrl(uri)
+            ) {
+                return
+            }
+            connectIntentAtMs = System.currentTimeMillis()
+            connectIntentLabel =
+                AccountSessionCoordinator.connectorSlugFor(uri)
+            connectIntentSource = "post"
+            connectIntentSpecUuid = spec.uuid
+            val postSlug = AccountSessionCoordinator.connectorSlugFor(uri)
+            if (postSlug.isNotEmpty()) connectIntentSlug = postSlug
+            diag(
+                "connect-intent source=post host=" + (uri.host ?: "") +
+                    " path=" + pathTemplate(path))
+        } catch (_: Throwable) {
+            // Diagnostics/intent must never break page traffic.
+        }
+    }
+
+    /** Path with ids templated out; never query or tokens. */
+    private fun pathTemplate(path: String): String =
+        path.split('/').joinToString("/") { segment ->
+            when {
+                segment.isEmpty() -> segment
+                segment.length > 24 -> "{id}"
+                segment.all { it.isDigit() } -> "{id}"
+                else -> segment
+            }
+        }.take(120)
+
+    private fun maskEmail(email: String): String {
+        val at = email.indexOf('@')
+        if (at <= 0) return "(unknown)"
+        return email.first() + "***" + email.substring(at)
+    }
+
+    private fun diag(line: String) {
+        val spec = currentSpec ?: return
+        if (connectorDiagSpecUuid != spec.uuid) {
+            connectorDiagSpecUuid = spec.uuid
+            connectorDiagnostics.clear()
+        }
+        val stamp = java.text.SimpleDateFormat(
+            "HH:mm:ss", java.util.Locale.US).format(java.util.Date())
+        connectorDiagnostics.add("$stamp $line")
+        while (connectorDiagnostics.size > 60) {
+            connectorDiagnostics.removeAt(0)
+        }
+        AccountSessionCoordinator.saveConnectorDiagnostics(
+            applicationContext, spec.uuid,
+            connectorDiagnostics.joinToString("\n"))
+    }
+
+    private fun connectorDiagnosticsText(): String {
+        val spec = currentSpec
+        if (connectorDiagnostics.isNotEmpty() &&
+            connectorDiagSpecUuid == spec?.uuid
+        ) {
+            return connectorDiagnostics.joinToString("\n")
+        }
+        return spec?.let {
+            AccountSessionCoordinator.loadConnectorDiagnostics(
+                applicationContext, it.uuid)
+        }.orEmpty().ifEmpty {
+            AccountSessionLanguage.textIdEn(
+                "Belum ada diagnostik untuk akun ini.",
+                "No diagnostics for this account yet.")
+        }
+    }
+
+    private fun showConnectorDiagnostics() {
+        if (isFinishing || isDestroyed) return
+        val text = connectorDiagnosticsText()
+        AlertDialog.Builder(this)
+            .setTitle(AccountSessionLanguage.textIdEn(
+                "Detail diagnostik", "Diagnostic details"))
+            .setMessage(text)
+            .setPositiveButton(AccountSessionLanguage.textIdEn(
+                "Salin", "Copy")) { _, _ ->
+                val clipboard = getSystemService(
+                    android.content.Context.CLIPBOARD_SERVICE)
+                    as? android.content.ClipboardManager
+                clipboard?.setPrimaryClip(
+                    android.content.ClipData.newPlainText(
+                        "connector-diagnostics", text))
+                Toast.makeText(
+                    this,
+                    AccountSessionLanguage.textIdEn(
+                        "Diagnostik disalin", "Diagnostics copied"),
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+            .setNegativeButton(AccountSessionLanguage.textIdEn(
+                "Tutup", "Close"), null)
+            .show()
+    }
+
     // Current content-script runtime for the main account page. Kept
     // separate from the immutable spec (whose identity other callbacks
     // compare against) so a panel toggle can replace it in place.
@@ -980,25 +1308,18 @@ class AccountWebActivity : AppCompatActivity() {
                 }
                 const bad = /^(support|privacy|help|legal|press|noreply|no-reply|info|security|contact|abuse|feedback|sales|terms)@/i;
                 const re = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
+                // Email evidence only from the account API response or
+                // an explicit data-email attribute. Never from chat
+                // body text, aria/title text, or localStorage: those
+                // can name somebody else and would send the user to
+                // connect the wrong account.
                 const candidates = [];
                 if (window.__maamApiEmail) candidates.push(window.__maamApiEmail);
-                document.querySelectorAll('[data-email],[aria-label*="@"],[title*="@"],a[href^="mailto:"]').forEach((el) => {
-                  const raw = (el.getAttribute('data-email') || el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('href') || '').replace(/^mailto:/i, '');
+                document.querySelectorAll('[data-email]').forEach((el) => {
+                  const raw = el.getAttribute('data-email') || '';
                   const m = raw.match(re);
                   if (m) candidates.push(...m);
                 });
-                try {
-                  for (let i = 0; i < localStorage.length; i++) {
-                    const k = localStorage.key(i);
-                    const val = k ? localStorage.getItem(k) : '';
-                    if (val && val.includes('@') && val.length < 4000) {
-                      const m = val.match(re);
-                      if (m) candidates.push(...m);
-                    }
-                  }
-                } catch (_) {}
-                const textMatches = bodyText.match(re);
-                if (textMatches) candidates.push(...textMatches);
                 const extractAvatar = () => {
                   const list = document.querySelectorAll('[data-hatch-media-owner="avatar-layer"], [data-hatch-avatar-host] img, [data-hatch-avatar-host] video, [class*="hatch-avatar"] img, [class*="avatar" i] img');
                   for (const el of list) {
@@ -1222,7 +1543,7 @@ class AccountWebActivity : AppCompatActivity() {
                 for (const c of candidates) {
                   const clean = c.toLowerCase();
                   if (!bad.test(clean) && !clean.endsWith('@example.com') && !clean.endsWith('@sentry.io')) {
-                    return JSON.stringify({ auth: true, loggedOut: false, typed, email: clean, avatar: av, quotaText: qText, quotaPct: qPct, quotaDetail: qDetailStr });
+                    return JSON.stringify({ auth: true, loggedOut: false, typed, email: clean, emailSource: (window.__maamApiEmail && clean === window.__maamApiEmail) ? 'api' : 'data-email', avatar: av, quotaText: qText, quotaPct: qPct, quotaDetail: qDetailStr });
                   }
                 }
                 return JSON.stringify({ auth: true, loggedOut: false, typed, email: '', avatar: av, quotaText: qText, quotaPct: qPct, quotaDetail: qDetailStr });
@@ -1230,6 +1551,248 @@ class AccountWebActivity : AppCompatActivity() {
                 return JSON.stringify({ auth: false, loggedOut: false, typed: '', email: '' });
               }
             })()
+        """
+
+        // Connect-intent capture at document start: a tap on a
+        // Connect/Hubungkan button or link (connector card in chat,
+        // connectors page, vault) is recorded natively with a
+        // timestamp, so the OAuth/connect navigation that follows —
+        // even async after a fetch, in a popup, iframe-driven, or as
+        // a redirect — is routed external with the same-account
+        // dialog for 30 seconds. Only the button label is sent.
+        private const val CONNECT_INTENT_SCRIPT = """
+            (() => {
+              try {
+                if (window.__maamConnectIntentHooked) return;
+                window.__maamConnectIntentHooked = true;
+                const PROVIDERS = [
+                  ['google-drive', /google\s*drive/i],
+                  ['google-calendar', /google\s*calendar/i],
+                  ['google-docs', /google\s*docs/i],
+                  ['gmail', /gmail|google\s*mail/i],
+                  ['github', /github/i],
+                  ['gitlab', /gitlab/i],
+                  ['bitbucket', /bitbucket/i],
+                  ['microsoft', /microsoft|outlook|onedrive|teams/i],
+                  ['notion', /notion/i],
+                  ['slack', /slack/i],
+                  ['discord', /discord/i],
+                  ['linkedin', /linkedin/i],
+                  ['facebook', /facebook/i],
+                  ['instagram', /instagram/i],
+                  ['spotify', /spotify/i],
+                  ['dropbox', /dropbox/i],
+                  ['zoom', /zoom/i],
+                  ['figma', /figma/i],
+                  ['canva', /canva/i],
+                  ['airtable', /airtable/i],
+                  ['asana', /asana/i],
+                  ['todoist', /todoist/i],
+                  ['trello', /trello/i],
+                  ['evernote', /evernote/i],
+                  ['box', /\bbox\b/i],
+                  ['clickup', /clickup/i],
+                  ['monday', /monday\.com|monday/i],
+                  ['linear', /linear/i],
+                  ['miro', /miro/i],
+                  ['atlassian', /atlassian|jira|confluence/i],
+                  ['salesforce', /salesforce/i],
+                  ['hubspot', /hubspot/i],
+                  ['stripe', /stripe/i],
+                  ['supabase', /supabase/i],
+                  ['vercel', /vercel/i],
+                  ['netlify', /netlify/i],
+                  ['twitter', /twitter|\bx\b/i],
+                  ['apple', /apple/i],
+                  ['google', /google/i],
+                ];
+                const detectSlug = (text) => {
+                  const value = String(text || '');
+                  for (const pair of PROVIDERS) {
+                    if (pair[1].test(value)) return pair[0];
+                  }
+                  return '';
+                };
+                window.__maamDetectConnectorSlug = detectSlug;
+                const labelOf = (el) => {
+                  const raw = (el.getAttribute &&
+                    (el.getAttribute('aria-label') || '')) ||
+                    el.innerText || el.textContent || el.value || '';
+                  return String(raw).replace(/\s+/g, ' ').trim();
+                };
+                const record = (source, label, slug, url) => {
+                  try {
+                    if (window.__maamConnectIntent &&
+                        window.__maamConnectIntent.recordEvent) {
+                      window.__maamConnectIntent.recordEvent(
+                        JSON.stringify({
+                          source: source,
+                          label: String(label || '').slice(0, 120),
+                          slug: slug || '',
+                          url: url || '',
+                        }));
+                    }
+                  } catch (_) {}
+                };
+                const isConnectUrl = (raw) => {
+                  try {
+                    const u = new URL(String(raw || ''), location.href);
+                    const path = u.pathname.toLowerCase();
+                    return path.indexOf('/connectors/connect') >= 0 ||
+                      path.indexOf('/vault/connect') >= 0 ||
+                      /\/oauth|\/authorize/.test(path) ||
+                      u.hostname === 'accounts.google.com' ||
+                      (u.searchParams.has('client_id') &&
+                        u.searchParams.has('redirect_uri'));
+                  } catch (_) { return false; }
+                };
+                const slugFromUrl = (raw) => {
+                  try {
+                    const u = new URL(String(raw || ''), location.href);
+                    const parts = u.pathname.toLowerCase()
+                      .split('/').filter(Boolean);
+                    const idx = parts.lastIndexOf('connect');
+                    if (idx >= 0 && parts[idx + 1]) return parts[idx + 1];
+                  } catch (_) {}
+                  return '';
+                };
+                // DOM card click capture (capture phase, never blocks).
+                document.addEventListener('click', (event) => {
+                  try {
+                    let el = event.target;
+                    for (let depth = 0; depth < 6 && el; depth++) {
+                      const tag = (el.tagName || '').toUpperCase();
+                      const role = el.getAttribute &&
+                        el.getAttribute('role');
+                      if (tag === 'BUTTON' || tag === 'A' ||
+                          role === 'button' || tag === 'INPUT') {
+                        const label = labelOf(el);
+                        const href = el.href || '';
+                        if (/^(connect|hubungkan)(\b|\s)/i.test(label) ||
+                            isConnectUrl(href)) {
+                          let card = '';
+                          let slug = slugFromUrl(href) ||
+                            detectSlug(label);
+                          let node = el;
+                          for (let d = 0; d < 6 && node; d++) {
+                            const text = labelOf(node);
+                            if (text.length > 1200) break;
+                            if (!slug) slug = detectSlug(text);
+                            const heading = node.querySelector &&
+                              node.querySelector('h1,h2,h3,h4,strong');
+                            if (heading) {
+                              const headingText = labelOf(heading);
+                              if (headingText && headingText !== label) {
+                                card = headingText;
+                                if (!slug) slug = detectSlug(card);
+                                if (slug) break;
+                              }
+                            }
+                            if (slug && card) break;
+                            node = node.parentElement;
+                          }
+                          record('dom-card', card
+                            ? label + ' | ' + card : label, slug, href);
+                        }
+                        return;
+                      }
+                      el = el.parentElement;
+                    }
+                  } catch (_) {}
+                }, true);
+                // Form POST to a connect/OAuth action.
+                document.addEventListener('submit', (event) => {
+                  try {
+                    const form = event.target;
+                    const action = form && form.action;
+                    if (action && isConnectUrl(action)) {
+                      record('form', 'form-submit',
+                        slugFromUrl(action), action);
+                    }
+                  } catch (_) {}
+                }, true);
+                // SPA history navigation to connect/OAuth URLs.
+                const checkSpa = () => {
+                  try {
+                    if (isConnectUrl(location.href)) {
+                      record('spa', location.pathname,
+                        slugFromUrl(location.href), location.href);
+                    }
+                  } catch (_) {}
+                };
+                for (const name of ['pushState', 'replaceState']) {
+                  const original = history[name];
+                  if (typeof original === 'function') {
+                    history[name] = function () {
+                      const result = original.apply(this, arguments);
+                      setTimeout(checkSpa, 0);
+                      return result;
+                    };
+                  }
+                }
+                window.addEventListener('popstate', checkSpa);
+                // fetch/XHR observation only; never block or rewrite.
+                const observeUrl = (source, raw) => {
+                  try {
+                    const u = new URL(String(raw || ''), location.href);
+                    const path = u.pathname.toLowerCase();
+                    if (path.indexOf('/connectors/connect') >= 0 ||
+                        path.indexOf('/vault/connect') >= 0 ||
+                        (path.indexOf('/connector') >= 0 &&
+                          path.indexOf('/connect') >= 0)) {
+                      record(source, path, slugFromUrl(u.href), '');
+                    }
+                  } catch (_) {}
+                };
+                if (typeof window.fetch === 'function') {
+                  const originalFetch = window.fetch;
+                  window.fetch = function () {
+                    try {
+                      const input = arguments[0];
+                      observeUrl('fetch',
+                        typeof input === 'string' ? input
+                          : input && input.url);
+                    } catch (_) {}
+                    return originalFetch.apply(this, arguments);
+                  };
+                }
+                if (typeof window.XMLHttpRequest === 'function') {
+                  const originalOpen =
+                    window.XMLHttpRequest.prototype.open;
+                  window.XMLHttpRequest.prototype.open = function (
+                      method, url) {
+                    try { observeUrl('xhr', url); } catch (_) {}
+                    return originalOpen.apply(this, arguments);
+                  };
+                }
+                // Iframes pointed at connect/OAuth URLs.
+                if (typeof MutationObserver === 'function' &&
+                    document.documentElement) {
+                  const observer = new MutationObserver((mutations) => {
+                    for (const mutation of mutations) {
+                      for (const node of mutation.addedNodes || []) {
+                        const frames = [];
+                        if (node.tagName === 'IFRAME') frames.push(node);
+                        if (node.querySelectorAll) {
+                          node.querySelectorAll('iframe')
+                            .forEach((f) => frames.push(f));
+                        }
+                        for (const frame of frames) {
+                          const src = frame.src || '';
+                          if (src && isConnectUrl(src)) {
+                            record('iframe', 'iframe',
+                              slugFromUrl(src), src);
+                          }
+                        }
+                      }
+                    }
+                  });
+                  observer.observe(document.documentElement, {
+                    childList: true, subtree: true,
+                  });
+                }
+              } catch (_) {}
+            })();
         """
 
         // Connector-status probe; __SLUG_JSON__/__LABEL_JSON__/__TERMS_JSON__
@@ -1299,11 +1862,33 @@ class AccountWebActivity : AppCompatActivity() {
                       }
                       return null;
                     }
+                    // Keyed-by-slug shape: {"github": {"connected": true}}
+                    for (var kk in node) {
+                      if (!Object.prototype.hasOwnProperty.call(node, kk)) continue;
+                      if (!idMatches(kk)) continue;
+                      var kv = node[kk];
+                      if (typeof kv === 'boolean') {
+                        return kv ? 'connected' : 'not_connected';
+                      }
+                      if (kv && typeof kv === 'object') {
+                        var kst = statusOf(kv);
+                        if (kst) return kst;
+                        var ksub = walk(kv, depth + 1);
+                        if (ksub) return ksub;
+                      }
+                    }
                     var named = false;
                     for (var j = 0; j < idKeys.length; j++) {
                       if (idMatches(node[idKeys[j]])) { named = true; break; }
                     }
                     if (named) {
+                      var acctKeys = ['connected_accounts', 'connections'];
+                      for (var a = 0; a < acctKeys.length; a++) {
+                        var accts = node[acctKeys[a]];
+                        if (Array.isArray(accts) && accts.length > 0) {
+                          return 'connected';
+                        }
+                      }
                       var st = statusOf(node);
                       if (st) return st;
                       var subs = ['connection', 'account', 'status_detail'];
@@ -1345,34 +1930,46 @@ class AccountWebActivity : AppCompatActivity() {
                   if (typeof document === 'undefined' || !document.querySelectorAll) {
                     return { state: 'unknown', source: 'none', evidence: '' };
                   }
-                  var els = document.querySelectorAll(
-                    'a,button,[role="button"],h1,h2,h3,h4,li,p,span,div');
+                  // Scoped connector cards only: a container that
+                  // names this connector in a heading/label AND has
+                  // its own Connect/Disconnect/Connected control.
+                  // Chat message text mentioning the provider and
+                  // "connected" never counts.
+                  var controls = document.querySelectorAll(
+                    'a,button,[role="button"]');
                   var sawConnectBtn = false;
-                  for (var i = 0; i < els.length && i < 6000; i++) {
-                    var el = els[i];
-                    var t = (el.innerText || el.textContent || '').trim();
-                    if (!t || t.length > 300) continue;
-                    if (!termIn(t.toLowerCase())) continue;
-                    if (isConnectButtonText(t)) sawConnectBtn = true;
-                    var node = el;
-                    for (var d = 0; d <= 5 && node; d++) {
-                      var ct = (node.innerText || node.textContent || '').trim();
-                      if (ct.length > 900) break;
-                      if (ct && termIn(ct.toLowerCase()) && connRe.test(ct)) {
-                        return { state: 'connected', source: 'dom',
-                          evidence: ct.slice(0, 120) };
-                      }
-                      if (d <= 3 && node.querySelectorAll) {
-                        var btns = node.querySelectorAll(
-                          'button,a,[role="button"]');
-                        for (var b = 0; b < btns.length; b++) {
-                          var bt = (btns[b].innerText ||
-                            btns[b].textContent || '').trim();
-                          if (isConnectButtonText(bt)) sawConnectBtn = true;
-                        }
+                  for (var i = 0; i < controls.length && i < 2000; i++) {
+                    var control = controls[i];
+                    var ct = (control.innerText ||
+                      control.textContent || '').trim();
+                    if (!ct || ct.length > 80) continue;
+                    var isConnect = isConnectButtonText(ct);
+                    var isDisconnect = /^(disconnect|putuskan|connected|terhubung)\b/i
+                      .test(ct);
+                    if (!isConnect && !isDisconnect) continue;
+                    var node = control;
+                    var namedCard = termIn(ct.toLowerCase());
+                    for (var d = 0; d <= 5 && node && !namedCard; d++) {
+                      var text = (node.innerText ||
+                        node.textContent || '').trim();
+                      if (text.length > 900) break;
+                      var heading = node.querySelector &&
+                        node.querySelector('h1,h2,h3,h4,strong');
+                      var headingText = heading
+                        ? (heading.innerText || heading.textContent || '')
+                        : '';
+                      if (headingText && termIn(headingText.toLowerCase())) {
+                        namedCard = true;
+                        break;
                       }
                       node = node.parentElement;
                     }
+                    if (!namedCard) continue;
+                    if (isDisconnect) {
+                      return { state: 'connected', source: 'dom',
+                        evidence: 'card-control:' + ct.slice(0, 40) };
+                    }
+                    sawConnectBtn = true;
                   }
                   if (sawConnectBtn) {
                     return { state: 'not_connected', source: 'dom',
@@ -1397,7 +1994,7 @@ class AccountWebActivity : AppCompatActivity() {
                     var guard = 0;
                     while (idx >= 0 && guard++ < 20) {
                       var win = text.slice(Math.max(0, idx - 200), idx + 350);
-                      if (connRe.test(win)) return 'connected';
+                      if (connRe.test(win)) sawConnect = sawConnect; // page text never confirms
                       if (/\b(connect|hubungkan)\b/i.test(win)) sawConnect = true;
                       idx = lower.indexOf(term, idx + term.length);
                     }
@@ -1407,28 +2004,55 @@ class AccountWebActivity : AppCompatActivity() {
 
                 function kickAsync() {
                   if (typeof fetch !== 'function') return;
-                  if (window.__maamConnVerifyBusy === slug) return;
-                  window.__maamConnVerifyBusy = slug;
+                  var busy = window.__maamConnVerifyBusy;
+                  if (busy && busy.slug === slug &&
+                      Date.now() - busy.ts < 10000) return;
+                  window.__maamConnVerifyBusy =
+                    { slug: slug, ts: Date.now() };
                   var urls = [];
                   try {
                     var entries = performance.getEntriesByType('resource');
                     for (var i = 0; i < entries.length; i++) {
                       var u = entries[i].name || '';
-                      if (u.indexOf(location.origin + '/') !== 0) continue;
-                      var path = u.slice(location.origin.length)
-                        .split('?')[0].toLowerCase();
+                      var parsed;
+                      try { parsed = new URL(u); } catch (_) { continue; }
+                      var hostOk = parsed.origin === location.origin ||
+                        parsed.hostname === 'agent.meta.ai' ||
+                        parsed.hostname === 'muse.ai';
+                      if (!hostOk) continue;
+                      var path = parsed.pathname.toLowerCase();
                       if (!/connector|vault/.test(path)) continue;
                       if (/(connect\/|oauth|authorize|callback|disconnect|logout|delete)/.test(path)) continue;
                       if (urls.indexOf(u) < 0) urls.push(u);
                     }
                   } catch (_) {}
-                  var apiUrl = location.origin + '/api/connectors';
-                  if (urls.indexOf(apiUrl) < 0) urls.push(apiUrl);
-                  urls = urls.slice(0, 6);
+                  var candidates = [
+                    location.origin + '/api/connectors',
+                    'https://agent.meta.ai/api/connectors',
+                    'https://muse.ai/api/connectors'
+                  ];
+                  for (var c = 0; c < candidates.length; c++) {
+                    if (urls.indexOf(candidates[c]) < 0) {
+                      urls.push(candidates[c]);
+                    }
+                  }
+                  urls = urls.slice(0, 8);
                   var done = function () {
-                    if (window.__maamConnVerifyBusy === slug) {
+                    var b = window.__maamConnVerifyBusy;
+                    if (b && b.slug === slug) {
                       window.__maamConnVerifyBusy = null;
                     }
+                  };
+                  var fetchTimed = function (url, options) {
+                    options = options || {};
+                    if (typeof AbortController === 'function') {
+                      var controller = new AbortController();
+                      options.signal = controller.signal;
+                      setTimeout(function () {
+                        try { controller.abort(); } catch (_) {}
+                      }, 6000);
+                    }
+                    return fetch(url, options);
                   };
                   var store = function (state, source, evidence) {
                     window.__maamConnVerify = {
@@ -1437,7 +2061,7 @@ class AccountWebActivity : AppCompatActivity() {
                     };
                   };
                   var tryPage = function () {
-                    fetch(location.origin + '/connectors', {
+                    fetchTimed(location.origin + '/connectors', {
                       method: 'GET', credentials: 'include',
                       cache: 'no-store', headers: { Accept: 'text/html' }
                     }).then(function (r) {
@@ -1453,17 +2077,24 @@ class AccountWebActivity : AppCompatActivity() {
                   var tryNext = function (idx) {
                     if (idx >= urls.length) { tryPage(); return; }
                     var url = urls[idx];
-                    fetch(url, {
+                    var statusCode = 0;
+                    fetchTimed(url, {
                       method: 'GET', credentials: 'include',
                       cache: 'no-store',
                       headers: { Accept: 'application/json' }
                     }).then(function (r) {
+                      statusCode = r ? r.status : 0;
                       return r && r.ok ? r.text() : null;
                     }).then(function (text) {
                       var st = text ? parseJsonStatus(text) : null;
                       if (st) {
+                        var evidencePath = url;
+                        try {
+                          var pu = new URL(url);
+                          evidencePath = pu.hostname + pu.pathname;
+                        } catch (_) {}
                         store(st, 'api',
-                          url.slice(location.origin.length).split('?')[0]);
+                          'GET ' + evidencePath + ' ' + statusCode);
                         done();
                       } else {
                         tryNext(idx + 1);
@@ -1474,6 +2105,10 @@ class AccountWebActivity : AppCompatActivity() {
                 }
 
                 var prev = window.__maamConnVerify;
+                if (prev && (!prev.ts || Date.now() - prev.ts > 90000)) {
+                  prev = null;
+                  window.__maamConnVerify = null;
+                }
                 var result = { state: 'unknown', source: 'none', evidence: '' };
                 if (prev && prev.slug === slug && prev.source === 'api' &&
                     (prev.state === 'connected' ||
@@ -1486,8 +2121,7 @@ class AccountWebActivity : AppCompatActivity() {
                     result = dom;
                   } else if (prev && prev.slug === slug &&
                       prev.source === 'page' &&
-                      (prev.state === 'connected' ||
-                       prev.state === 'not_connected')) {
+                      prev.state === 'not_connected') {
                     result = { state: prev.state, source: 'page',
                       evidence: prev.evidence || '' };
                   }
@@ -1507,6 +2141,13 @@ class AccountWebActivity : AppCompatActivity() {
         AccountSessionLanguage.init(this)
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        // Edge-to-edge + our own IME inset padding (buildNativeHierarchy)
+        // replaces adjustResize; keeping both double-counted the
+        // keyboard height and squeezed the WebView (and the site's
+        // bottom bar) on some OEM builds.
+        window.setSoftInputMode(
+            android.view.WindowManager.LayoutParams
+                .SOFT_INPUT_ADJUST_NOTHING)
         AccountSessionCoordinator.attachActivity(this)
         buildNativeHierarchy()
         WindowCompat.getInsetsController(window, window.decorView).apply {
@@ -1898,6 +2539,30 @@ class AccountWebActivity : AppCompatActivity() {
             setOnClickListener { onConnectorRetryClicked() }
         }
 
+        connectorCheckBtn = Button(this).apply {
+            textSize = 12f
+            isAllCaps = false
+            visibility = View.GONE
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = dp(44)
+            minimumHeight = dp(44)
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            setOnClickListener { onConnectorCheckClicked() }
+        }
+
+        connectorDiagBtn = Button(this).apply {
+            textSize = 12f
+            isAllCaps = false
+            visibility = View.GONE
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = dp(44)
+            minimumHeight = dp(44)
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            setOnClickListener { showConnectorDiagnostics() }
+        }
+
         val closeBannerBtn = Button(this).apply {
             text = "✕"
             textSize = 12f
@@ -1913,7 +2578,9 @@ class AccountWebActivity : AppCompatActivity() {
         downloadBannerRoot.addView(downloadBannerText)
         downloadBannerRoot.addView(downloadOpenBtn)
         downloadBannerRoot.addView(downloadDirBtn)
+        downloadBannerRoot.addView(connectorCheckBtn)
         downloadBannerRoot.addView(connectorRetryBtn)
+        downloadBannerRoot.addView(connectorDiagBtn)
         downloadBannerRoot.addView(closeBannerBtn)
 
         fullscreenContainer = FrameLayout(this).apply {
@@ -1934,16 +2601,39 @@ class AccountWebActivity : AppCompatActivity() {
                 WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
             )
             val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
-            // Clamp insets to sane bounds: a bogus huge top inset (seen
+            val imeVisible = insets.isVisible(WindowInsetsCompat.Type.ime())
+            val navBars = insets.getInsets(
+                WindowInsetsCompat.Type.navigationBars())
+            // Clamp insets to sane bounds: a bogus huge inset (seen
             // on-device as the toolbar floating mid-screen over a blank
             // page) must never push the bar down or squeeze the webview
-            // to nothing. Real status bars/cutouts are well under 80dp.
+            // to nothing. Real status/navigation bars are well under
+            // 80dp. The old bottom clamp (half the root height) let a
+            // bogus or stale IME inset pad the content frame by up to
+            // half the screen, shrinking the WebView viewport until
+            // the site's own bottom bar (chat/feed/ideas/tasks/apps/
+            // menu, fixed to the viewport bottom) was squeezed out.
+            // Now: bottom padding is the navigation-bar inset, or the
+            // IME inset only while the keyboard is actually visible.
+            // With SOFT_INPUT_ADJUST_NOTHING (onCreate) the window is
+            // not also resized for the keyboard, so the IME height is
+            // counted exactly once and the WebView fills precisely to
+            // above the system navigation bar / keyboard.
             val topInset = sysBars.top.coerceIn(0, dp(80))
             val leftInset = sysBars.left.coerceIn(0, dp(80))
             val rightInset = sysBars.right.coerceIn(0, dp(80))
-            val maxBottom = if (root.height > 0) root.height / 2 else dp(400)
-            val bottomInset = maxOf(sysBars.bottom, ime.bottom)
-                .coerceIn(0, maxBottom)
+            val navBottom = navBars.bottom.coerceIn(0, dp(80))
+            val maxIme = if (root.height > 0) {
+                (root.height * 3) / 5
+            } else {
+                dp(400)
+            }
+            val imeBottom = if (imeVisible) {
+                ime.bottom.coerceIn(0, maxIme)
+            } else {
+                0
+            }
+            val bottomInset = maxOf(navBottom, imeBottom)
             val topBarLp = topBar.layoutParams as LinearLayout.LayoutParams
             topBarLp.height = dp(56) + topInset
             topBar.layoutParams = topBarLp
@@ -2017,6 +2707,10 @@ class AccountWebActivity : AppCompatActivity() {
         if (!spec.proxyUrl.isNullOrBlank()) RecentAccountPages.discardAll()
 
         currentSpec = spec
+        lastKnownAccountEmail = null
+        lastKnownAccountEmailUuid = null
+        lastKnownAccountEmailSource = ""
+        capturedIdentityHint = null
         currentExtensionScript = spec.extensionScript
         extensionPanel.updateData(spec.extensionPanelJson)
         updateExtensionsButton()
@@ -2031,6 +2725,8 @@ class AccountWebActivity : AppCompatActivity() {
         downloadOpenBtn.text = AccountSessionLanguage.text("打开", "Open")
         downloadDirBtn.text = AccountSessionLanguage.text("下载目录", "Downloads")
         connectorRetryBtn.text = AccountSessionLanguage.textIdEn("Coba lagi", "Retry")
+        connectorCheckBtn.text = AccountSessionLanguage.textIdEn("Cek status", "Check status")
+        connectorDiagBtn.text = AccountSessionLanguage.textIdEn("Detail", "Details")
         loadingView.visibility = View.VISIBLE
 
         val cached = if (hasMultiProfile) RecentAccountPages.take(this, spec) else null
@@ -2073,6 +2769,14 @@ class AccountWebActivity : AppCompatActivity() {
 
             var mainLoadFailed = false
             created.webViewClient = object : WebViewClient() {
+                override fun shouldInterceptRequest(
+                    view: WebView,
+                    request: WebResourceRequest,
+                ): WebResourceResponse? {
+                    observeConnectRequest(request)
+                    return null
+                }
+
                 override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
                     if (view !== mainWebView || currentSpec !== spec) return
                     mainLoadFailed = false
@@ -2101,6 +2805,13 @@ class AccountWebActivity : AppCompatActivity() {
                     request: WebResourceRequest,
                 ): Boolean {
                     if (!request.isForMainFrame) {
+                        val subUri = request.url
+                        if (subUri != null && connectIntentArmed(spec) &&
+                            AccountSessionCoordinator.isExternalAuthUrl(subUri)
+                        ) {
+                            return openExternalAuthTab(
+                                spec, subUri, isPopup = false)
+                        }
                         return false
                     }
                     if (!ownsMainView(view, spec)) return true
@@ -2464,11 +3175,26 @@ class AccountWebActivity : AppCompatActivity() {
         )
 
         popup.webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(
+                view: WebView,
+                request: WebResourceRequest,
+            ): WebResourceResponse? {
+                observeConnectRequest(request)
+                return null
+            }
+
             override fun shouldOverrideUrlLoading(
                 view: WebView,
                 request: WebResourceRequest,
             ): Boolean {
                 if (!request.isForMainFrame) {
+                    val subUri = request.url
+                    if (subUri != null && connectIntentArmed(spec) &&
+                        AccountSessionCoordinator.isExternalAuthUrl(subUri)
+                    ) {
+                        return openExternalAuthTab(
+                            spec, subUri, isPopup = true)
+                    }
                     return false
                 }
                 if (view !== popupWebView || !AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) {
@@ -2656,6 +3382,7 @@ class AccountWebActivity : AppCompatActivity() {
         val loggedOut: Boolean,
         val typed: String,
         val email: String,
+        val emailSource: String,
         val avatar: String,
         val quotaText: String,
         val quotaPct: Int?,
@@ -2699,8 +3426,13 @@ class AccountWebActivity : AppCompatActivity() {
                             capturedIdentityHint = parsed.typed
                         }
                         if (parsed.auth) {
-                            if (parsed.email.contains("@")) {
+                            if (parsed.email.contains("@") &&
+                                currentSpec?.uuid == spec.uuid
+                            ) {
                                 lastKnownAccountEmail = parsed.email.trim()
+                                lastKnownAccountEmailUuid = spec.uuid
+                                lastKnownAccountEmailSource =
+                                    parsed.emailSource
                             }
                             consecutiveLoggedOut = 0
                             probeAwaitingConfirm = false
@@ -2751,6 +3483,7 @@ class AccountWebActivity : AppCompatActivity() {
                 loggedOut = obj.optBoolean("loggedOut", false),
                 typed = obj.optString("typed", ""),
                 email = obj.optString("email", ""),
+                emailSource = obj.optString("emailSource", ""),
                 avatar = obj.optString("avatar", ""),
                 quotaText = obj.optString("quotaText", ""),
                 quotaPct = if (pctRaw in 0..100) pctRaw else null,
@@ -2822,6 +3555,7 @@ class AccountWebActivity : AppCompatActivity() {
             flushAccountCookies(popup)
             popup.setDownloadListener(null)
             popup.removeJavascriptInterface(ANDROID_DOWNLOAD_BRIDGE_NAME)
+            popup.removeJavascriptInterface("__maamConnectIntent")
             popup.destroy()
             mainWebView?.evaluateJavascript(
                 "try{window.dispatchEvent(new Event('focus'));" +
@@ -2851,7 +3585,25 @@ class AccountWebActivity : AppCompatActivity() {
         cancelPendingWebPermissionRequest()
         hideFullscreenCustomView()
         capturedIdentityHint = null
+        lastKnownAccountEmail = null
+        lastKnownAccountEmailUuid = null
+        lastKnownAccountEmailSource = ""
+        connectIntentAtMs = 0L
+        connectIntentLabel = ""
+        connectIntentSource = ""
+        connectIntentSpecUuid = ""
+        lastConnectorSlug = ""
+        lastConnectorLabel = ""
+        lastConnectorReturnUrl = ""
+        lastConnectorVerifyState = ""
+        lastConnectorSpecUuid = ""
+        bannerKind = ""
         mainInputEnabled = false
+        if (view != null) {
+            // Drop content contexts/ports; hidden extension
+            // backgrounds keep running while the process lives.
+            ExtensionRuntimeManager.unregisterWebView(view)
+        }
         extensionPanel.dismissAll()
         extensionToggleTimeout?.let { uiHandler.removeCallbacks(it) }
         extensionToggleTimeout = null
@@ -2861,6 +3613,8 @@ class AccountWebActivity : AppCompatActivity() {
         view.setDownloadListener(null)
         view.removeJavascriptInterface(ANDROID_DOWNLOAD_BRIDGE_NAME)
         view.removeJavascriptInterface("__diehaoDesktop")
+        view.removeJavascriptInterface("__maamExtNative")
+        view.removeJavascriptInterface("__maamConnectIntent")
         if (retain && spec != null) {
             view.visibility = View.INVISIBLE
             view.clearFocus()
@@ -3061,8 +3815,28 @@ class AccountWebActivity : AppCompatActivity() {
             if (isPopup) spec.extensionScript else currentExtensionScript ?: spec.extensionScript,
         )
         wv.addJavascriptInterface(blobBridge, ANDROID_DOWNLOAD_BRIDGE_NAME)
+        wv.addJavascriptInterface(connectIntentBridge, "__maamConnectIntent")
+        if (WebViewFeature.isFeatureSupported(
+                WebViewFeature.DOCUMENT_START_SCRIPT)
+        ) {
+            runCatching {
+                WebViewCompat.addDocumentStartJavaScript(
+                    wv, CONNECT_INTENT_SCRIPT, setOf("*"))
+            }
+        }
         if (!isPopup) {
             wv.addJavascriptInterface(desktopBridge, "__diehaoDesktop")
+            // Content-script broker bridge. The content runtime
+            // captures and deletes it at document start; the broker
+            // validates extension/context/type on every envelope.
+            wv.addJavascriptInterface(
+                ExtensionRuntimeManager.contentBridge(
+                    wv, extensionHostActions),
+                "__maamExtNative",
+            )
+            ExtensionRuntimeManager.registerAccount(
+                wv, extensionHostActions)
+            ExtensionRuntimeManager.attachBackgrounds(this)
         }
         wv.setDownloadListener(DownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
             handleDownloadRequest(wv, spec, url, userAgent, contentDisposition, mimeType, isPopup)
@@ -3124,14 +3898,28 @@ class AccountWebActivity : AppCompatActivity() {
             "(()=>{const t=(document.body&&document.body.innerText)||'';" +
                 "return /disallowed_useragent|browser or app may not be secure/i.test(t);})()",
         ) { raw ->
-            if (raw == "true") {
-                showDownloadStatus(
-                    AccountSessionLanguage.text(
-                        "Google menolak login di WebView aplikasi. Tutup popup ini, lalu ketuk tombol Connect lagi — halaman connect akan terbuka di browser HP.",
-                        "Google refused sign-in inside the app WebView. Close this popup and tap Connect again — the connect page will open in your phone browser.",
-                    ),
-                    canOpen = false, showDir = false, isError = true, autoHide = false,
-                )
+            if (raw == "true" && !isFinishing && !isDestroyed) {
+                diag("google-disallowed-useragent host=" + (uri.host ?: ""))
+                // Honest: Google refuses WebView OAuth. Do not replay
+                // this possibly one-time URL; send the user back to
+                // tap Connect again and choose the phone browser.
+                AlertDialog.Builder(this)
+                    .setTitle(AccountSessionLanguage.textIdEn(
+                        "Google menolak WebView",
+                        "Google refused the WebView"))
+                    .setMessage(AccountSessionLanguage.textIdEn(
+                        "Google menolak login di WebView aplikasi (disallowed_useragent). Link ini mungkin sekali pakai, jadi tidak dibuka ulang diam-diam. Tutup popup, ketuk Connect lagi, lalu pilih Browser HP.",
+                        "Google refused sign-in inside the app WebView (disallowed_useragent). This link may be one-time, so it is not replayed silently. Close the popup, tap Connect again, then choose Phone browser.",
+                    ))
+                    .setPositiveButton(AccountSessionLanguage.textIdEn(
+                        "Tutup popup", "Close popup")) { _, _ ->
+                        if (popupWebView != null) destroyPopupWebView()
+                    }
+                    .setNegativeButton(AccountSessionLanguage.textIdEn(
+                        "Detail diagnostik", "Diagnostic details")) { _, _ ->
+                        showConnectorDiagnostics()
+                    }
+                    .show()
             }
         }
     }
@@ -3143,7 +3931,10 @@ class AccountWebActivity : AppCompatActivity() {
         return try {
             startActivity(intent)
             true
-        } catch (_: ActivityNotFoundException) {
+        } catch (t: ActivityNotFoundException) {
+            diag(
+                "open-external-failed host=" + (uri.host ?: "") +
+                    " error=" + t.javaClass.simpleName)
             showDownloadStatus(
                 AccountSessionLanguage.text(
                     "Tidak ada browser untuk membuka link ini",
@@ -3181,6 +3972,10 @@ class AccountWebActivity : AppCompatActivity() {
     ): Boolean {
         if (!AccountSessionCoordinator.isExternalAuthUrl(uri)) return false
         if (AccountSessionCoordinator.isConnectorConnectUrl(uri)) return true
+        // A Connect tap (or observed connect POST) within 30s arms
+        // external routing from any page, including chat cards whose
+        // async window.open lost its gesture token.
+        if (connectIntentArmed(spec)) return true
         // Primary sign-in to the provider itself must stay in-app: its
         // session cookie has to land in this account's WebView profile,
         // unlike a connector connection which is stored server-side.
@@ -3214,16 +4009,21 @@ class AccountWebActivity : AppCompatActivity() {
         return false
     }
 
-    /** Identity of the Muse account in this WebView, for user-facing text. */
-    private fun accountIdentityForDialog(spec: AndroidAccountSessionSpec): String {
-        lastKnownAccountEmail?.takeIf { it.contains("@") }?.let { return it }
-        capturedIdentityHint?.trim()?.takeIf { it.contains("@") }?.let { return it }
-        AccountSessionCoordinator.currentActiveSpec()
-            ?.takeIf { it.uuid == spec.uuid }
-            ?.alias?.trim()?.takeIf { it.isNotEmpty() }
-            ?.let { return it }
-        return spec.alias.trim()
-    }
+    /**
+     * Trusted email for this exact account, or null when not yet
+     * detected. Only API/data-email probe evidence bound to this
+     * uuid counts; typed input, chat text, and account alias are
+     * never presented as the account email.
+     */
+    private fun trustedAccountEmail(
+        spec: AndroidAccountSessionSpec,
+    ): String? =
+        lastKnownAccountEmail?.takeIf {
+            it.contains("@") && lastKnownAccountEmailUuid == spec.uuid
+        }
+
+    private fun accountIdentityForDialog(spec: AndroidAccountSessionSpec): String =
+        trustedAccountEmail(spec) ?: ""
 
     /**
      * Entry point for a user-triggered connect/OAuth navigation.
@@ -3257,7 +4057,9 @@ class AccountWebActivity : AppCompatActivity() {
         val needsConfirm = !originIsProviderLogin && (
             AccountSessionCoordinator.isConnectorConnectUrl(uri) ||
                 (slug.isNotEmpty() &&
-                    AccountSessionCoordinator.pageHintsConnectFlow(mainWebView?.url))
+                    (connectIntentArmed(spec) ||
+                        AccountSessionCoordinator.pageHintsConnectFlow(
+                            mainWebView?.url)))
             )
         if (!needsConfirm) {
             return launchExternalAuthTab(spec, uri, isPopup, slug)
@@ -3270,88 +4072,216 @@ class AccountWebActivity : AppCompatActivity() {
         }
         val label = AccountSessionCoordinator.connectorLabelFor(slug)
             .ifEmpty { AccountSessionLanguage.textIdEn("Konektor", "Connector") }
-        val identity = accountIdentityForDialog(spec)
-        val identityLine = when {
-            identity.contains("@") -> AccountSessionLanguage.textIdEn(
-                "Akun tujuan di Multi Muse: $identity",
-                "Target account in Multi Muse: $identity",
+        val email = trustedAccountEmail(spec)
+        val identityLine = if (email != null) {
+            AccountSessionLanguage.textIdEn(
+                "Akun tujuan di Multi Muse: $email",
+                "Target account in Multi Muse: $email",
             )
-            identity.isNotEmpty() -> AccountSessionLanguage.textIdEn(
-                "Akun tujuan di Multi Muse: $identity (cek emailnya di halaman akun ini)",
-                "Target account in Multi Muse: $identity (check its email on this account page)",
-            )
-            else -> AccountSessionLanguage.textIdEn(
-                "Akun tujuan: akun Muse yang sedang terbuka ini (cek emailnya di halaman akun)",
-                "Target account: this open Muse account (check its email on the account page)",
-            )
-        }
-        val sameEmail = if (identity.contains("@")) {
-            identity
         } else {
             AccountSessionLanguage.textIdEn(
-                "email akun ini",
-                "this account's email",
+                "Email akun ini belum terdeteksi. Cek emailnya di menu akun/profil halaman Muse ini sebelum lanjut — jangan tebak dari teks chat.",
+                "This account's email has not been detected yet. Check it in the account/profile menu on this Muse page before continuing — do not guess it from chat text.",
             )
         }
+        val sameEmail = email ?: AccountSessionLanguage.textIdEn(
+            "email akun yang sedang terbuka ini (cek di menu akun/profil)",
+            "the email of this open account (check the account/profile menu)",
+        )
+        val isGoogle = slug.startsWith("google") || slug == "gmail" ||
+            (uri.host ?: "").contains("google")
         val message = AccountSessionLanguage.textIdEn(
             "Connector terhubung ke akun Muse yang login di browser HP / aplikasi yang membuka halaman connect — bukan otomatis ke akun ini.\n\n" +
                 "$identityLine\n\n" +
-                "Di browser HP pastikan:\n" +
-                "1. Login Muse dengan email yang sama: $sameEmail\n" +
-                "2. Saat diminta, pilih akun Google / email yang sama.\n\n" +
-                "Satu langkah manual ini yang menentukan $label menempel ke akun yang benar. " +
-                "Setelah selesai, kembali ke aplikasi — status $label diperiksa otomatis dari akun ini.",
+                "Browser HP (disarankan" +
+                (if (isGoogle) ", wajib untuk Google" else "") +
+                "): pastikan login Muse dengan $sameEmail, lalu pilih akun Google / email yang sama saat diminta.\n\n" +
+                "Di aplikasi ini: connect berjalan di profil akun ini, jadi binding-nya pasti ke akun ini" +
+                (if (isGoogle) ", tapi Google bisa menolak login di WebView (disallowed_useragent)" else "") +
+                ".",
             "The connector attaches to the Muse account signed in inside the phone browser / app that opens the connect page — not automatically to this account.\n\n" +
                 "$identityLine\n\n" +
-                "In the phone browser make sure:\n" +
-                "1. You are signed in to Muse with the same email: $sameEmail\n" +
-                "2. When asked, pick the same Google account / email.\n\n" +
-                "This one manual step decides whether $label lands on the right account. " +
-                "When done, return to the app — $label status is checked automatically from this account.",
+                "Phone browser (recommended" +
+                (if (isGoogle) ", required for Google" else "") +
+                "): make sure Muse there uses $sameEmail, then pick the same Google account / email when asked.\n\n" +
+                "In this app: the connect flow runs in this account's profile, so binding is certain" +
+                (if (isGoogle) ", but Google may refuse WebView sign-in (disallowed_useragent)" else "") +
+                ".",
         )
-        externalAuthDialog = AlertDialog.Builder(this)
-            .setTitle(
-                AccountSessionLanguage.textIdEn(
-                    "Hubungkan $label?",
-                    "Connect $label?",
-                ),
-            )
-            .setMessage(message)
-            .setPositiveButton(
-                AccountSessionLanguage.textIdEn("Lanjut", "Continue"),
-            ) { _, _ ->
-                externalAuthDialog = null
-                if (currentSpec !== spec || isFinishing || isDestroyed) {
-                    return@setPositiveButton
-                }
-                if (!launchExternalAuthTab(spec, uri, isPopup, slug)) {
-                    // No phone browser took it: run the flow in-app in
-                    // this account's own profile instead of dropping it.
-                    val target = if (isPopup) popupWebView else mainWebView
-                    target?.loadUrl(uri.toString())
+        diag(
+            "dialog slug=$slug host=" + (uri.host ?: "") + " path=" +
+                pathTemplate(uri.path.orEmpty()) +
+                " intentSource=$connectIntentSource intentAgeMs=" +
+                (System.currentTimeMillis() - connectIntentAtMs) +
+                " identity=" + (email?.let { maskEmail(it) } ?: "unknown") +
+                " identitySource=" +
+                lastKnownAccountEmailSource.ifEmpty { "none" })
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), dp(4))
+        }
+        container.addView(TextView(this).apply {
+            text = message
+            textSize = 14f
+        })
+        var dialogRef: AlertDialog? = null
+        fun choiceButton(text: String, action: () -> Unit): Button =
+            Button(this).apply {
+                this.text = text
+                isAllCaps = false
+                minHeight = dp(48)
+                minimumHeight = dp(48)
+                setOnClickListener {
+                    dialogRef?.dismiss()
+                    externalAuthDialog = null
+                    action()
                 }
             }
-            .setNegativeButton(
-                AccountSessionLanguage.textIdEn("Batal", "Cancel"),
-            ) { _, _ ->
-                externalAuthDialog = null
-                // Closing the popup tells the opener page the connect
-                // was cancelled instead of leaving it waiting.
-                if (isPopup) destroyPopupWebView()
+        container.addView(choiceButton(
+            AccountSessionLanguage.textIdEn(
+                "Browser HP (disarankan)", "Phone browser (recommended)"),
+        ) {
+            diag("dialog-choice=browser slug=$slug")
+            if (currentSpec !== spec || isFinishing || isDestroyed) {
+                return@choiceButton
+            }
+            if (!launchExternalAuthTab(spec, uri, isPopup, slug)) {
+                diag("launch-failed slug=$slug fallback=in-app-offered")
                 showConnectorStatus(
                     AccountSessionLanguage.textIdEn(
-                        "Connect $label dibatalkan — belum ada yang terhubung.",
-                        "Connect $label cancelled — nothing was connected.",
+                        "Tidak ada browser HP yang bisa membuka connect. Coba lagi dan pilih Di aplikasi ini, atau Salin link.",
+                        "No phone browser could open the connect page. Try again and choose In this app, or Copy link.",
                     ),
-                    isError = false, showRetry = false, autoHide = true,
+                    isError = true, showRetry = true, autoHide = false,
                 )
+                lastConnectorSlug = slug
+                lastConnectorLabel = label
+                lastConnectorReturnUrl = mainWebView?.url ?: spec.entryUrl
+                lastConnectorVerifyState = "manual"
+                lastConnectorSpecUuid = spec.uuid
             }
-            .setOnCancelListener {
-                externalAuthDialog = null
-                if (isPopup) destroyPopupWebView()
+        })
+        container.addView(choiceButton(
+            AccountSessionLanguage.textIdEn(
+                "Di aplikasi ini", "In this app"),
+        ) {
+            diag("dialog-choice=in-app slug=$slug")
+            if (currentSpec !== spec || isFinishing || isDestroyed) {
+                return@choiceButton
             }
-            .show()
+            lastConnectorSlug = slug
+            lastConnectorLabel = label
+            lastConnectorReturnUrl = mainWebView?.url ?: spec.entryUrl
+            lastConnectorVerifyState = "unknown"
+            lastConnectorSpecUuid = spec.uuid
+            val target = if (isPopup && popupWebView != null) {
+                popupAuthFlow = true
+                popupWebView
+            } else {
+                mainWebView
+            }
+            target?.loadUrl(uri.toString())
+            showConnectorStatus(
+                AccountSessionLanguage.textIdEn(
+                    "Connect $label di aplikasi ini (profil akun ini). Setelah selesai, ketuk Cek status.",
+                    "Connecting $label in this app (this account's profile). When done, tap Check status.",
+                ),
+                isError = false, showRetry = false, autoHide = false,
+            )
+        })
+        container.addView(choiceButton(
+            AccountSessionLanguage.textIdEn(
+                "Salin link connect", "Copy connect link"),
+        ) {
+            diag("dialog-choice=copy-link slug=$slug")
+            val clipboard = getSystemService(
+                android.content.Context.CLIPBOARD_SERVICE)
+                as? android.content.ClipboardManager
+            clipboard?.setPrimaryClip(
+                android.content.ClipData.newPlainText(
+                    "connect-link", uri.toString()))
+            if (isPopup) destroyPopupWebView()
+            showConnectorStatus(
+                AccountSessionLanguage.textIdEn(
+                    "Link connect $label disalin. Buka di browser HP yang login Muse dengan $sameEmail.",
+                    "$label connect link copied. Open it in the phone browser signed in to Muse as $sameEmail.",
+                ),
+                isError = false, showRetry = false, autoHide = true,
+            )
+        })
+        container.addView(choiceButton(
+            AccountSessionLanguage.textIdEn(
+                "Detail diagnostik", "Diagnostic details"),
+        ) {
+            diag("dialog-choice=diagnostics slug=$slug")
+            showConnectorDiagnostics()
+        })
+        container.addView(choiceButton(
+            AccountSessionLanguage.textIdEn("Batal", "Cancel"),
+        ) {
+            diag("dialog-choice=cancel slug=$slug")
+            cancelConnectorAttempt(spec, slug, label, isPopup)
+        })
+        val scroll = android.widget.ScrollView(this).apply {
+            addView(container)
+        }
+        val dialog = try {
+            AlertDialog.Builder(this)
+                .setTitle(
+                    AccountSessionLanguage.textIdEn(
+                        "Hubungkan $label?", "Connect $label?"))
+                .setView(scroll)
+                .setOnCancelListener {
+                    // Back button = cancel, same as Batal.
+                    externalAuthDialog = null
+                    diag("dialog-choice=cancel-back slug=$slug")
+                    cancelConnectorAttempt(spec, slug, label, isPopup)
+                }
+                .create()
+        } catch (t: Throwable) {
+            diag("dialog-show-failed slug=$slug error=" +
+                t.javaClass.simpleName)
+            return false
+        }
+        dialogRef = dialog
+        externalAuthDialog = dialog
+        try {
+            dialog.show()
+        } catch (t: Throwable) {
+            externalAuthDialog = null
+            diag("dialog-show-failed slug=$slug error=" +
+                t.javaClass.simpleName)
+            return false
+        }
         return true
+    }
+
+    private fun cancelConnectorAttempt(
+        spec: AndroidAccountSessionSpec,
+        slug: String,
+        label: String,
+        isPopup: Boolean,
+    ) {
+        if (isPopup) destroyPopupWebView()
+        // Cancel ends this attempt's pending return (only its own
+        // account/slug), so a later resume does not verify a flow
+        // the user abandoned.
+        if (pendingExternalAuth?.uuid == spec.uuid &&
+            (slug.isEmpty() ||
+                pendingExternalAuth?.connectorSlug == slug)
+        ) {
+            pendingExternalAuth = null
+            externalAuthLeftApp = false
+            AccountSessionCoordinator.clearPendingExternalAuth(
+                applicationContext, spec.uuid)
+        }
+        showConnectorStatus(
+            AccountSessionLanguage.textIdEn(
+                "Connect $label dibatalkan — belum ada yang terhubung.",
+                "Connect $label cancelled — nothing was connected.",
+            ),
+            isError = false, showRetry = false, autoHide = true,
+        )
     }
 
     /**
@@ -3408,8 +4338,16 @@ class AccountWebActivity : AppCompatActivity() {
         // already lives. Refresh-on-return below is armed either way, so
         // coming back re-reads the server-side Connected status. When no
         // app claims the URL, fall through to the Custom Tab / browser.
-        val nativeAppLabel = AccountSessionCoordinator.tryOpenNativeAuthApp(this, uri)
+        diag(
+            "launch slug=$connectorSlug host=" + (uri.host ?: "") +
+                " path=" + pathTemplate(uri.path.orEmpty()) +
+                " intentSource=$connectIntentSource")
+        val nativeLaunch =
+            AccountSessionCoordinator.tryOpenNativeAuthApp(this, uri)
+        diag("native-app " + nativeLaunch.detail)
+        val nativeAppLabel = nativeLaunch.label
         if (nativeAppLabel != null) {
+            lastExternalAuthLaunchAtMs = System.currentTimeMillis()
             showDownloadStatus(
                 AccountSessionLanguage.textIdEn(
                     "Dibuka di aplikasi $nativeAppLabel — selesaikan otorisasi di sana, lalu kembali ke aplikasi; status konektor diperiksa otomatis",
@@ -3422,9 +4360,11 @@ class AccountWebActivity : AppCompatActivity() {
         val customTabPkg = runCatching {
             CustomTabsClient.getPackageName(this, null)
         }.getOrNull()
+        diag("custom-tab package=" + (customTabPkg ?: "none"))
         var launched = false
+        var launchDetail = ""
         if (!customTabPkg.isNullOrBlank()) {
-            launched = runCatching {
+            try {
                 val tab = CustomTabsIntent.Builder()
                     .setShowTitle(true)
                     .setShareState(CustomTabsIntent.SHARE_STATE_OFF)
@@ -3432,20 +4372,56 @@ class AccountWebActivity : AppCompatActivity() {
                     .build()
                 tab.intent.`package` = customTabPkg
                 tab.launchUrl(this, uri)
-            }.isSuccess
+                launched = true
+                launchDetail = "custom-tab:$customTabPkg"
+            } catch (t: Throwable) {
+                launchDetail = "custom-tab-failed:$customTabPkg:" +
+                    t.javaClass.simpleName
+            }
         }
         if (!launched) {
-            launched = runCatching {
-                startActivity(
-                    Intent(Intent.ACTION_VIEW, uri).apply {
-                        addCategory(Intent.CATEGORY_BROWSABLE)
-                    },
-                )
-            }.isSuccess
+            // Browser-only fallback: pin to the Custom Tab browser
+            // package when known, else a chooser over browsers that
+            // resolve the URL — never a random non-browser app.
+            launched = try {
+                val viewIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+                    addCategory(Intent.CATEGORY_BROWSABLE)
+                    if (!customTabPkg.isNullOrBlank()) {
+                        `package` = customTabPkg
+                    }
+                }
+                if (!customTabPkg.isNullOrBlank()) {
+                    startActivity(viewIntent)
+                    launchDetail = "browser-pinned:$customTabPkg"
+                } else {
+                    val browsers = packageManager.queryIntentActivities(
+                        viewIntent, 0)
+                    if (browsers.isEmpty()) {
+                        throw ActivityNotFoundException("no browser")
+                    }
+                    startActivity(
+                        Intent.createChooser(
+                            viewIntent,
+                            AccountSessionLanguage.textIdEn(
+                                "Buka connect di browser",
+                                "Open connect in a browser")))
+                    launchDetail = "browser-chooser:" + browsers.size
+                }
+                true
+            } catch (t: Throwable) {
+                launchDetail += " fallback-failed:" +
+                    t.javaClass.simpleName
+                false
+            }
+        }
+        diag("launch-result launched=$launched $launchDetail")
+        if (launched) {
+            lastExternalAuthLaunchAtMs = System.currentTimeMillis()
         }
         if (!launched) {
             pendingExternalAuth = null
-            AccountSessionCoordinator.clearPendingExternalAuth(applicationContext)
+            AccountSessionCoordinator.clearPendingExternalAuth(
+                applicationContext, spec.uuid)
             showDownloadStatus(
                 AccountSessionLanguage.textIdEn(
                     "Tidak ada browser HP untuk membuka halaman connect, dilanjutkan di aplikasi",
@@ -3477,38 +4453,47 @@ class AccountWebActivity : AppCompatActivity() {
      * recorded at launch.
      */
     fun markExternalAuthReturned(connectorSlug: String = "") {
-        if (pendingExternalAuth == null) {
-            val spec = currentSpec ?: return
-            val restored =
-                AccountSessionCoordinator.loadPendingExternalAuth(applicationContext)
-            pendingExternalAuth = if (restored != null && restored.uuid == spec.uuid) {
-                restored
-            } else {
-                AccountSessionCoordinator.PendingExternalAuth(
-                    uuid = spec.uuid,
-                    returnUrl = mainWebView?.url?.takeIf { it.isNotBlank() }
-                        ?: spec.entryUrl,
-                    authHost = "",
-                    launchedAtMs = System.currentTimeMillis() - 2_000L,
-                )
-            }
+        val spec = currentSpec ?: return
+        if (pendingExternalAuth?.uuid != spec.uuid) {
+            // Restore only this account's record; never fabricate a
+            // pending return and never adopt another account's.
+            pendingExternalAuth =
+                AccountSessionCoordinator.loadPendingExternalAuth(
+                    applicationContext, spec.uuid)
+        }
+        val pending = pendingExternalAuth
+        if (pending == null) {
+            diag(
+                "return-callback slug=" +
+                    connectorSlug.ifEmpty { "?" } +
+                    " no-pending-for-account")
+            return
         }
         if (connectorSlug.isNotEmpty() &&
-            pendingExternalAuth?.connectorSlug != connectorSlug
+            pending.connectorSlug.isEmpty()
         ) {
-            val updated = pendingExternalAuth?.copy(
+            val updated = pending.copy(
                 connectorSlug = connectorSlug,
                 connectorLabel =
                     AccountSessionCoordinator.connectorLabelFor(connectorSlug),
             )
-            if (updated != null) {
-                pendingExternalAuth = updated
-                AccountSessionCoordinator.savePendingExternalAuth(
-                    applicationContext,
-                    updated,
-                )
-            }
+            pendingExternalAuth = updated
+            AccountSessionCoordinator.savePendingExternalAuth(
+                applicationContext, updated)
+        } else if (connectorSlug.isNotEmpty() &&
+            pending.connectorSlug != connectorSlug
+        ) {
+            // Callback names a different connector: keep the launch
+            // record authoritative, note the mismatch.
+            diag(
+                "return-callback slug-mismatch launch=" +
+                    pending.connectorSlug + " callback=" + connectorSlug)
         }
+        diag(
+            "return slug=" +
+                (pendingExternalAuth?.connectorSlug ?: "?") +
+                " ageMs=" +
+                (System.currentTimeMillis() - pending.launchedAtMs))
         externalAuthLeftApp = true
         if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
             checkExternalAuthReturn()
@@ -3524,32 +4509,32 @@ class AccountWebActivity : AppCompatActivity() {
      * return we nudge the opener page (focus/visibility/online, for
      * status pollers) and then verify the real connector status from
      * inside this account's own session: scheduled refresh+probe at
-     * 0/3/8/15s, stopping as soon as Connected is actually observed.
+     * 0/3/8/15/30/60s, stopping as soon as Connected is actually
+     * observed. Pending stays armed until then (or cancel/TTL), and
+     * every resume re-triggers the check.
      * The banner reports only what was observed — never an assumed
      * success. If the main frame was left stranded on an auth host, it
      * is sent back to the recorded return URL first.
      */
     private fun checkExternalAuthReturn() {
         val spec = currentSpec ?: return
-        val pending = pendingExternalAuth
-            ?: AccountSessionCoordinator.loadPendingExternalAuth(applicationContext)
+        val pending = pendingExternalAuth?.takeIf { it.uuid == spec.uuid }
+            ?: AccountSessionCoordinator.loadPendingExternalAuth(
+                applicationContext, spec.uuid)
                 ?.also { pendingExternalAuth = it }
             ?: return
-        if (pending.uuid != spec.uuid) {
-            // Another account's pending return; leave it for that account
-            // (it expires via TTL) and never refresh the wrong session.
-            if (pendingExternalAuth?.uuid != spec.uuid) pendingExternalAuth = null
-            return
-        }
         val ageMs = System.currentTimeMillis() - pending.launchedAtMs
         if (!externalAuthLeftApp && ageMs < 5_000L) {
             // Just launched (or a stale record from this same open): we
             // have not been to the browser and back yet.
             return
         }
-        pendingExternalAuth = null
+        // Pending stays armed until Connected is confirmed, the user
+        // cancels, or TTL expiry; every later resume re-checks.
         externalAuthLeftApp = false
-        AccountSessionCoordinator.clearPendingExternalAuth(applicationContext)
+        diag(
+            "return-check slug=" + pending.connectorSlug.ifEmpty { "?" } +
+                " ageMs=$ageMs")
         if (popupWebView != null) destroyPopupWebView()
         AccountSessionCoordinator.emitExternalAuthReturned(
             spec,
@@ -3620,7 +4605,7 @@ class AccountWebActivity : AppCompatActivity() {
     }
 
     /**
-     * Refresh+probe at 0/3/8/15s after return. Each probe reads the
+     * Refresh+probe at 0/3/8/15/30/60s after return. Each probe reads the
      * status from inside this account's session (see
      * [buildConnectorProbeScript]); between probes the connectors page
      * is reloaded so a late server-side completion becomes visible.
@@ -3634,7 +4619,8 @@ class AccountWebActivity : AppCompatActivity() {
     ) {
         cancelConnectorVerification()
         val seq = connectorVerifySeq
-        val delaysMs = longArrayOf(0L, 3_000L, 8_000L, 15_000L)
+        val delaysMs = longArrayOf(
+            0L, 3_000L, 8_000L, 15_000L, 30_000L, 60_000L)
         for ((index, delay) in delaysMs.withIndex()) {
             val runnable = Runnable {
                 if (seq != connectorVerifySeq || isFinishing || isDestroyed ||
@@ -3713,6 +4699,13 @@ class AccountWebActivity : AppCompatActivity() {
         returnUrl: String,
         source: String,
     ) {
+        diag("connected slug=$lastConnectorSlug source=$source")
+        if (pendingExternalAuth?.uuid == spec.uuid) {
+            pendingExternalAuth = null
+            externalAuthLeftApp = false
+            AccountSessionCoordinator.clearPendingExternalAuth(
+                applicationContext, spec.uuid)
+        }
         val proof = if (source == "api") {
             AccountSessionLanguage.textIdEn(
                 "terkonfirmasi server",
@@ -3731,7 +4724,17 @@ class AccountWebActivity : AppCompatActivity() {
             ),
             isError = false, showRetry = false, autoHide = true,
         )
-        refreshPageForConnectorVerify(spec, returnUrl)
+        // Reload/refetch so the chat surface picks the connector up.
+        val view = mainWebView
+        val current = view?.url
+        if (view != null && !current.isNullOrBlank() &&
+            AccountSessionCoordinator.hostMatchesAllowed(
+                Uri.parse(current), spec.allowedHosts)
+        ) {
+            view.reload()
+        } else {
+            refreshPageForConnectorVerify(spec, returnUrl)
+        }
     }
 
     /** Final probe did not observe Connected: report honestly, name the
@@ -3741,6 +4744,7 @@ class AccountWebActivity : AppCompatActivity() {
         label: String,
         state: String,
     ) {
+        diag("verify-finished slug=$lastConnectorSlug state=$state")
         val identity = accountIdentityForDialog(spec)
         val sameEmail = if (identity.contains("@")) {
             identity
@@ -3773,6 +4777,38 @@ class AccountWebActivity : AppCompatActivity() {
         )
     }
 
+    /** Manual "Cek status": probe now, whatever the schedule says. */
+    private fun onConnectorCheckClicked() {
+        val spec = currentSpec ?: return
+        val slug = lastConnectorSlug.ifEmpty {
+            pendingExternalAuth?.takeIf { it.uuid == spec.uuid }
+                ?.connectorSlug.orEmpty()
+        }
+        if (slug.isEmpty() || lastConnectorSpecUuid != spec.uuid &&
+            pendingExternalAuth?.uuid != spec.uuid
+        ) {
+            showConnectorDiagnostics()
+            return
+        }
+        val label = lastConnectorLabel.ifEmpty {
+            AccountSessionCoordinator.connectorLabelFor(slug)
+        }
+        diag("manual-check slug=$slug")
+        showConnectorStatus(
+            AccountSessionLanguage.textIdEn(
+                "Memeriksa status $label di akun ini…",
+                "Checking $label status on this account…",
+            ),
+            isError = false, showRetry = false, autoHide = false,
+        )
+        lastConnectorSlug = slug
+        lastConnectorLabel = label
+        lastConnectorSpecUuid = spec.uuid
+        scheduleConnectorVerification(
+            spec, slug, label,
+            lastConnectorReturnUrl.ifEmpty { spec.entryUrl })
+    }
+
     private fun onConnectorRetryClicked() {
         val spec = currentSpec ?: return
         if (spec.uuid != lastConnectorSpecUuid || lastConnectorSlug.isEmpty()) {
@@ -3781,6 +4817,21 @@ class AccountWebActivity : AppCompatActivity() {
         }
         val label = lastConnectorLabel.ifEmpty {
             AccountSessionCoordinator.connectorLabelFor(lastConnectorSlug)
+        }
+        if (lastConnectorVerifyState == "manual" &&
+            lastConnectorSlug.isNotEmpty()
+        ) {
+            // Manual path after a detected click with no navigation:
+            // open the known connect URL through the same-account
+            // dialog (browser HP / in-app / copy link).
+            openExternalAuthTab(
+                spec,
+                Uri.parse(
+                    "https://agent.meta.ai/connectors/connect/" +
+                        lastConnectorSlug),
+                isPopup = false,
+            )
+            return
         }
         if (lastConnectorVerifyState == "unknown") {
             // Status was inconclusive: run the verification again.
@@ -3837,24 +4888,51 @@ class AccountWebActivity : AppCompatActivity() {
             callback("unknown", "none")
             return
         }
-        view.evaluateJavascript(buildConnectorProbeScript(slug, label)) { raw ->
-            var state = "unknown"
-            var source = "none"
-            if (!raw.isNullOrBlank() && raw != "null") {
-                runCatching {
-                    val decoded = JSONTokener(raw).nextValue() as? String
-                    if (decoded != null) {
-                        val obj = JSONObject(decoded)
-                        state = obj.optString("state", "unknown")
-                        source = obj.optString("source", "none")
+        val script = buildConnectorProbeScript(slug, label)
+        fun evaluate(stage: Int) {
+            val current = mainWebView
+            if (current == null || currentSpec !== spec) {
+                callback("unknown", "none")
+                return
+            }
+            current.evaluateJavascript(script) { raw ->
+                var state = "unknown"
+                var source = "none"
+                var evidence = ""
+                if (!raw.isNullOrBlank() && raw != "null") {
+                    runCatching {
+                        val decoded = JSONTokener(raw).nextValue() as? String
+                        if (decoded != null) {
+                            val obj = JSONObject(decoded)
+                            state = obj.optString("state", "unknown")
+                            source = obj.optString("source", "none")
+                            evidence = obj.optString("evidence", "")
+                        }
                     }
                 }
+                if (state != "connected" && state != "not_connected") {
+                    state = "unknown"
+                }
+                // Connected only counts from the API tier or a
+                // scoped connector-card DOM read, never page text.
+                if (state == "connected" && source == "page") {
+                    state = "unknown"
+                }
+                diag(
+                    "probe slug=$slug stage=$stage state=$state " +
+                        "source=$source evidence=" +
+                        evidence.take(80)
+                            .replace(Regex("[^A-Za-z0-9 _./:-]"), ""))
+                if (state == "unknown" && stage == 0) {
+                    // The probe kicked async fetches; read their
+                    // stored result before any reload wipes it.
+                    uiHandler.postDelayed({ evaluate(1) }, 3_000L)
+                } else {
+                    callback(state, source)
+                }
             }
-            if (state != "connected" && state != "not_connected") {
-                state = "unknown"
-            }
-            callback(state, source)
         }
+        evaluate(0)
     }
 
     /**
@@ -3977,7 +5055,7 @@ class AccountWebActivity : AppCompatActivity() {
                     // same phone-browser routing as the first popup.
                     (AccountSessionCoordinator.isConnectorConnectUrl(uri) ||
                         (AccountSessionCoordinator.isStrongOAuthUrl(uri) &&
-                            (popupUserGesture ||
+                            (popupUserGesture || connectIntentArmed(spec) ||
                                 AccountSessionCoordinator.pageHintsConnectFlow(
                                     mainWebView?.url,
                                 )))) &&
@@ -4806,6 +5884,16 @@ class AccountWebActivity : AppCompatActivity() {
         isError: Boolean,
         autoHide: Boolean,
     ) {
+        // A sticky connector verdict (retry/check visible) is not
+        // overwritten by a download status.
+        if (bannerKind == "connector" &&
+            downloadBannerRoot.visibility == View.VISIBLE &&
+            connectorRetryBtn.visibility == View.VISIBLE
+        ) {
+            diag("download-banner-suppressed connector-sticky")
+            return
+        }
+        bannerKind = "download"
         cancelDownloadBannerTimer()
         downloadBannerText.maxLines = 2
         downloadBannerText.text = text
@@ -4815,6 +5903,8 @@ class AccountWebActivity : AppCompatActivity() {
         downloadOpenBtn.visibility = if (canOpen) View.VISIBLE else View.GONE
         downloadDirBtn.visibility = if (showDir) View.VISIBLE else View.GONE
         connectorRetryBtn.visibility = View.GONE
+        connectorCheckBtn.visibility = View.GONE
+        connectorDiagBtn.visibility = View.GONE
         downloadBannerRoot.visibility = View.VISIBLE
         if (autoHide) {
             val task = Runnable { hideDownloadBanner() }
@@ -4834,6 +5924,7 @@ class AccountWebActivity : AppCompatActivity() {
         showRetry: Boolean,
         autoHide: Boolean,
     ) {
+        bannerKind = "connector"
         cancelDownloadBannerTimer()
         downloadBannerText.maxLines = 6
         downloadBannerText.text = text
@@ -4843,6 +5934,10 @@ class AccountWebActivity : AppCompatActivity() {
         downloadOpenBtn.visibility = View.GONE
         downloadDirBtn.visibility = View.GONE
         connectorRetryBtn.visibility = if (showRetry) View.VISIBLE else View.GONE
+        connectorCheckBtn.visibility =
+            if (showRetry || isError) View.VISIBLE else View.GONE
+        connectorDiagBtn.visibility =
+            if (showRetry || isError) View.VISIBLE else View.GONE
         downloadBannerRoot.visibility = View.VISIBLE
         if (autoHide) {
             val task = Runnable { hideDownloadBanner() }
@@ -4858,6 +5953,9 @@ class AccountWebActivity : AppCompatActivity() {
 
     private fun hideDownloadBanner() {
         cancelDownloadBannerTimer()
+        bannerKind = ""
+        connectorCheckBtn.visibility = View.GONE
+        connectorDiagBtn.visibility = View.GONE
         downloadBannerRoot.visibility = View.GONE
     }
 
