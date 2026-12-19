@@ -686,6 +686,8 @@ export const english = {
   "搜索账号或群聊": "Search accounts or groups",
   "{0} 提醒": "{0} notifications",
   "代理池管理": "Proxy pools",
+  "自动审批": "Auto Approval",
+  "AI 助手请求批准时自动批准": "Automatically approve when an AI agent asks for approval",
   "为协议请求与账号分配代理池": "Assign pools to direct connections and accounts",
   "自动审批 · 协议直连 · 代理池": "Approvals · Direct connections · Proxies",
   "自动审批 · 协议直连": "Approvals · Direct connections",
