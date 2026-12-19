@@ -1,6 +1,6 @@
 # Contoh Ekstensi Browser / Sample Browser Extension
 
-Ekstensi contoh untuk menguji fitur **Ekstensi Browser** di Muse Multi App.
+Ekstensi contoh untuk menguji fitur **Ekstensi Browser** di Multi Muse.
 Content script-nya menampilkan badge kecil di pojok kanan bawah halaman akun
 dan menghitung kunjungan dengan `chrome.storage.local`.
 
@@ -9,10 +9,10 @@ dan menghitung kunjungan dengan `chrome.storage.local`.
 1. Zip isi folder ini (file `manifest.json`, `content.js`, `content.css`
    harus di root zip, bukan di dalam folder lagi), misalnya jadi
    `contoh-ekstensi.zip`. Salin file itu ke HP (folder Download).
-2. Di Muse Multi App: **Saya → Ekstensi Browser → Pasang dari file
+2. Di Multi Muse: **Saya → Ekstensi Browser → Pasang dari file
    .zip / .crx**, lalu pilih `contoh-ekstensi.zip`.
-3. Harus muncul pemberitahuan "Berhasil dipasang: Contoh Ekstensi Muse
-   Multi App" dan ekstensinya tampil di daftar dengan keterangan
+3. Harus muncul pemberitahuan "Berhasil dipasang: Contoh Ekstensi Multi
+   Muse" dan ekstensinya tampil di daftar dengan keterangan
    "Berjalan di: *://*/*".
 4. Buka halaman akun apa pun (mis. Muse). Badge
    "Ekstensi contoh jalan ✓ (kunjungan ke-1, …)" harus muncul di pojok
@@ -33,7 +33,7 @@ cocok dengan pola `matches` di manifest-nya.
 
 ---
 
-Sample extension for testing Muse Multi App's **Browser Extensions**
+Sample extension for testing Multi Muse's **Browser Extensions**
 feature. Zip the contents of this folder (manifest at the zip root),
 install it from **Me → Browser Extensions → Install from .zip / .crx
 file**, then open any account page: a small badge should appear in the

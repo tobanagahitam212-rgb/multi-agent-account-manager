@@ -1,4 +1,4 @@
-// Sample content script for Muse Multi App's browser-extension subset.
+// Sample content script for Multi Muse's browser-extension subset.
 // It proves three things on an account page: the script was injected,
 // chrome.storage.local works, and window.chrome is available.
 (() => {
