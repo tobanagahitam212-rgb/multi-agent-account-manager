@@ -1,6 +1,5 @@
 package com.hendra.musemultiapp
 
-import com.hendra.musemultiapp.session.BuildConfig
 
 import android.app.Activity
 import android.content.ClipData
@@ -494,26 +493,31 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                         extensionsRoot = args.extensionsRoot,
                     )
 
-                    // GeckoView spike build only: route the account browser
-                    // to GeckoAccountActivity. Reflection keeps the light
-                    // build free of any GeckoView compile/runtime reference.
-                    if (BuildConfig.GECKO_ENABLED) {
-                        val geckoClass = Class.forName("com.hendra.musemultiapp.GeckoAccountActivity")
-                        val intent = Intent(activity, geckoClass).apply {
+                    // Register the spec first so the WebView fallback can
+                    // open this same account if GeckoView fails to start.
+                    val existing = AccountSessionCoordinator.beginSession(spec)
+                    if (!AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) {
+                        invoke.reject(AccountSessionLanguage.text("切换请求已过期", "Switch request expired"))
+                        return@runOnUiThread
+                    }
+
+                    // GeckoView is the account browser in the main APK:
+                    // every account opens in GeckoAccountActivity with a
+                    // per-account contextId for cookie/storage isolation.
+                    // Any start failure falls through to the WebView
+                    // browser below instead of leaving a blank screen.
+                    try {
+                        val geckoIntent = Intent(activity, GeckoAccountActivity::class.java).apply {
                             addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
                             putExtra("gecko_uuid", args.uuid)
                             putExtra("gecko_entry_url", args.entryUrl)
                             putExtra("gecko_alias", args.alias)
                         }
-                        activity.startActivity(intent)
+                        activity.startActivity(geckoIntent)
                         invoke.resolve(JSObject())
                         return@runOnUiThread
-                    }
-
-                    val existing = AccountSessionCoordinator.beginSession(spec)
-                    if (!AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) {
-                        invoke.reject(AccountSessionLanguage.text("切换请求已过期", "Switch request expired"))
-                        return@runOnUiThread
+                    } catch (t: Throwable) {
+                        android.util.Log.e("MultiMuse", "GeckoView start failed, WebView fallback", t)
                     }
                     if (existing != null && !existing.isFinishing && !existing.isDestroyed) {
                         existing.bindSessionSpec(spec)
