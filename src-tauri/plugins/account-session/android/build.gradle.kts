@@ -33,9 +33,31 @@ abstract class BuildSingBox @Inject constructor(
     }
 }
 
+// GeckoView spike (arm64): opt-in via MULTI_MUSE_GECKO=1 or
+// -PmultiMuseGecko=true. The light build excludes the spike sources and
+// never resolves GeckoView, so the engine (~90 MB) is not packaged and
+// BuildConfig.GECKO_ENABLED stays false.
+val geckoEnabled = providers.environmentVariable("MULTI_MUSE_GECKO").orNull == "1" ||
+    providers.gradleProperty("multiMuseGecko").orNull == "true"
+val geckoVersion = "162.0.20261214154921"
+
+if (geckoEnabled) {
+    repositories {
+        maven { url = uri("https://maven.mozilla.org/maven2") }
+    }
+}
+
 android {
     namespace = "com.hendra.musemultiapp.session"
     compileSdk = 36
+
+    buildFeatures {
+        buildConfig = true
+    }
+
+    defaultConfig {
+        buildConfigField("boolean", "GECKO_ENABLED", geckoEnabled.toString())
+    }
 
     defaultConfig {
         minSdk = 24
@@ -60,6 +82,10 @@ androidComponents.onVariants { variant ->
     variant.sources.jniLibs?.addGeneratedSourceDirectory(task, BuildSingBox::outputDirectory)
 }
 
+if (!geckoEnabled) {
+    android.sourceSets.getByName("main").kotlin.exclude("**/Gecko*.kt")
+}
+
 kotlin {
     compilerOptions {
         jvmTarget = JvmTarget.JVM_17
@@ -74,4 +100,7 @@ dependencies {
     implementation("androidx.webkit:webkit:1.18.0")
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
     implementation(project(":tauri-android"))
+    if (geckoEnabled) {
+        implementation("org.mozilla.geckoview:geckoview-arm64-v8a:$geckoVersion")
+    }
 }
