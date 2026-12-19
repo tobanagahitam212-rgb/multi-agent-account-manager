@@ -94,6 +94,20 @@ kotlin {
     }
 }
 
+// GeckoView 162 depends on kotlin-stdlib 2.4.21 (metadata 2.4.0),
+// but the generated Tauri project compiles with Kotlin 2.2.0, which
+// only reads metadata up to 2.3.0 and fails compileReleaseKotlin.
+// Pin only the compile classpath to the compiler's stdlib; the app
+// runtime classpath still resolves 2.4.21, so GeckoView keeps the
+// stdlib it was built against and our 2.2-compiled code runs on it.
+configurations.configureEach {
+    if (name.endsWith("CompileClasspath")) {
+        resolutionStrategy {
+            force("org.jetbrains.kotlin:kotlin-stdlib:2.2.21")
+        }
+    }
+}
+
 dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.appcompat:appcompat:1.7.0")
