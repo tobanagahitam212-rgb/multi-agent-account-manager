@@ -1868,4 +1868,5 @@ export const english = {
   "Deteksi & buat akun": "Detect & create account",
   "URL tidak valid. Gunakan alamat HTTPS publik, misalnya https://chatgpt.com/": "Invalid URL. Use a public HTTPS address, e.g. https://chatgpt.com/",
   "Gagal menyiapkan akun untuk situs ini.": "Failed to set up an account for this site.",
+  "Deteksi & lanjutkan": "Detect & continue",
 } as const;

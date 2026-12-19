@@ -1067,4 +1067,8 @@ export const indonesian = {
   "URL tidak valid. Gunakan alamat HTTPS publik, misalnya https://chatgpt.com/": "URL tidak valid. Gunakan alamat HTTPS publik, misalnya https://chatgpt.com/",
   "Gagal menyiapkan akun untuk situs ini.": "Gagal menyiapkan akun untuk situs ini.",
   "自动审批": "Persetujuan Otomatis",
+  "单个创建": "Buat Satu per Satu",
+  "批量导入 Cookie": "Impor Cookie Massal",
+  "独立代理（HTTP / HTTPS / SOCKS5，留空使用系统网络）": "Proxy khusus (HTTP / HTTPS / SOCKS5, kosongkan untuk jaringan sistem)",
+  "Deteksi & lanjutkan": "Deteksi & lanjutkan",
 } as const;
