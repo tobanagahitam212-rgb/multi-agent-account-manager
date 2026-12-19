@@ -262,12 +262,49 @@ jobs:
               dependencyResolutionManagement {
                   repositories {
                       maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2") }
+                      // GeckoView is only published to Mozilla's Maven repo.
+                      maven { url = uri("https://maven.mozilla.org/maven2/") }
                   }
               }
           }
           KTS
       - run: npm ci
       - run: npm run tauri -- android init --ci --skip-targets-install
+      - name: Register Mozilla Maven repository for GeckoView
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+          # The generated settings.gradle declares dependency repositories
+          # centrally (project repositories are ignored), and GeckoView is
+          # only published to Mozilla's Maven repo. Register it there, in
+          # the place Gradle actually resolves from, or fail immediately
+          # instead of after a long build that cannot find the artifact.
+          candidates = [pathlib.Path("src-tauri/gen/android/settings.gradle"),
+                        pathlib.Path("src-tauri/gen/android/settings.gradle.kts")]
+          settings = next((p for p in candidates if p.exists()), None)
+          if settings is None:
+              sys.exit("Generated settings.gradle(.kts) not found; cannot register Mozilla Maven repo")
+          txt = settings.read_text(encoding="utf-8")
+          drm = txt.find("dependencyResolutionManagement")
+          if drm < 0:
+              sys.exit(f"dependencyResolutionManagement not found in {settings}; cannot register Mozilla Maven repo")
+          if "maven.mozilla.org" in txt[drm:]:
+              print(f"Mozilla Maven repo already registered in {settings}")
+              sys.exit(0)
+          m = re.search(r"repositories\s*\{", txt[drm:])
+          if not m:
+              sys.exit(f"repositories block not found under dependencyResolutionManagement in {settings}")
+          insert_at = drm + m.end()
+          if settings.suffix == ".kts":
+              line = '\n        maven { url = uri("https://maven.mozilla.org/maven2/") }'
+          else:
+              line = "\n        maven { url 'https://maven.mozilla.org/maven2/' }"
+          txt = txt[:insert_at] + line + txt[insert_at:]
+          if "maven.mozilla.org" not in txt[drm:]:
+              sys.exit("Mozilla Maven repo patch did not apply")
+          settings.write_text(txt, encoding="utf-8")
+          print(f"Mozilla Maven repo registered in {settings} dependencyResolutionManagement")
+          PY
       - name: Set localized Android launcher name
         run: |
           python3 - <<'PY'
@@ -332,23 +369,10 @@ jobs:
           DIEHAO_SERVER_URL: ${{ secrets.DIEHAO_SERVER_URL }}
           DIEHAO_PRO_PUBLIC_KEY_B64: ${{ secrets.DIEHAO_PRO_PUBLIC_KEY_B64 }}
           MAAM_RELAY_URL: ${{ secrets.MAAM_RELAY_URL }}
+        # Single attempt, no network retries: fail fast so the real error
+        # is visible immediately instead of after five repeated builds.
         run: |
-          ok=0
-          delays=(30 60 120 180)
-          for attempt in 1 2 3 4 5; do
-            if npm run tauri -- android build --debug --apk --target aarch64 --ci; then
-              ok=1
-              break
-            fi
-            if [ "$attempt" -lt 5 ]; then
-              delay="${delays[$((attempt - 1))]}"
-              echo "Android debug APK build failed on attempt $attempt, retrying in ${delay}s..." >&2
-              sleep "$delay"
-            fi
-          done
-          if [ "$ok" -ne 1 ]; then
-            exit 1
-          fi
+          npm run tauri -- android build --debug --apk --target aarch64 --ci
           debug_apk=$(find src-tauri/gen/android/app/build/outputs/apk -path '*/debug/*.apk' | head -n 1)
           : "${debug_apk:?Missing debug APK}"
           cp "$debug_apk" "$RUNNER_TEMP/account-manager-debug.apk"
@@ -358,23 +382,10 @@ jobs:
           DIEHAO_SERVER_URL: ${{ secrets.DIEHAO_SERVER_URL }}
           DIEHAO_PRO_PUBLIC_KEY_B64: ${{ secrets.DIEHAO_PRO_PUBLIC_KEY_B64 }}
           MAAM_RELAY_URL: ${{ secrets.MAAM_RELAY_URL }}
+        # Single attempt, no network retries: fail fast so the real error
+        # is visible immediately instead of after five repeated builds.
         run: |
-          ok=0
-          delays=(30 60 120 180)
-          for attempt in 1 2 3 4 5; do
-            if npm run tauri -- android build --apk --target aarch64 --ci; then
-              ok=1
-              break
-            fi
-            if [ "$attempt" -lt 5 ]; then
-              delay="${delays[$((attempt - 1))]}"
-              echo "Android release APK build failed on attempt $attempt, retrying in ${delay}s..." >&2
-              sleep "$delay"
-            fi
-          done
-          if [ "$ok" -ne 1 ]; then
-            exit 1
-          fi
+          npm run tauri -- android build --apk --target aarch64 --ci
       - name: Assert APK label is Multi Muse (no Diehao in generated resources)
         run: |
           python3 - <<'PY'
