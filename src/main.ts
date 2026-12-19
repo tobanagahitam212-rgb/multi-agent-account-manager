@@ -8205,8 +8205,8 @@ function formatGroupPickerHint(
 
 // ---- Browser extensions (Chrome subset) ----
 function browserExtensionWarningText(code: string): string {
-  if (code === "background_unsupported") {
-    return t("该扩展包含 background service worker/页面，WebView 不支持，该部分不会运行");
+  if (code === "background_runtime_subset" || code === "background_unsupported") {
+    return t("Background ekstensi berjalan tersembunyi selama aplikasi hidup dan terhubung ke popup serta content script. Batas WebView: proxy/VPN sistem, declarativeNetRequest penuh, webRequest blocking, dan devtools tidak didukung.");
   }
   if (code === "popup_unsupported") {
     return t("Popup tersedia dari tombol puzzle di toolbar atas saat akun dibuka");
@@ -11517,7 +11517,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <div class="ext-form-head">
             <div class="modal-title">${tHtml("浏览器扩展")}</div>
           </div>
-          <div class="modal-hint">${tHtml("Content script (JS/CSS) berjalan di halaman akun. Ketuk ikon puzzle di toolbar atas saat akun dibuka untuk melihat ekstensi aktif, membuka popup/options-nya, dan menyalakan/mematikannya (halaman dimuat ulang). Background service worker, devtools, dan API Chrome lengkap tidak didukung WebView.")}</div>
+          <div class="modal-hint">${tHtml("Di Android, background service worker/script ekstensi aktif berjalan tersembunyi selama aplikasi hidup, terhubung ke popup/options dan content script di halaman akun, dengan storage bersama. Ketuk ikon puzzle di toolbar atas saat akun dibuka untuk membuka popup/options dan menyalakan/mematikan ekstensi. Batas WebView: proxy/VPN sistem, declarativeNetRequest penuh, webRequest blocking, devtools, dan API Chrome di luar subset runtime tidak didukung; API yang mustahil gagal dengan lastError, bukan menggantung.")}</div>
           <div class="modal-hint">${tHtml("Ekstensi hanya berjalan di situs yang cocok dengan pola matches di manifest-nya (mis. *://*/* atau *://*.claude.ai/*). Ekstensi khusus situs lain tidak akan berpengaruh di halaman akun.")}</div>
           ${
             ext.error

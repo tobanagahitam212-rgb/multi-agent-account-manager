@@ -70,6 +70,8 @@ export interface BrowserExtensionContentScript {
   css: string[];
   runAt: string;
   allFrames: boolean;
+  matchAboutBlank?: boolean;
+  matchOriginAsFallback?: boolean;
 }
 
 export interface BrowserExtensionMeta {
@@ -87,6 +89,11 @@ export interface BrowserExtensionMeta {
   sourceUrl?: string | null;
   popupPath?: string | null;
   optionsPath?: string | null;
+  backgroundKind?: string | null;
+  backgroundScripts?: string[];
+  backgroundPage?: string | null;
+  backgroundType?: string | null;
+  backgroundPersistent?: boolean | null;
 }
 
 export interface BrowserBridgeUpdateResponse {
