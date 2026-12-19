@@ -1,0 +1,325 @@
+name: GeckoView spike (arm64)
+
+# Separate spike build: packages GeckoView so WebExtensions run in a real
+# engine. Produces its own artifact and never publishes to the main
+# release. The light build (release.yml) is unchanged.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  geckoview-spike:
+    name: GeckoView spike (arm64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      NDK_VERSION: 28.2.13676358
+      BUILD_TOOLS: 36.0.0
+      SINGBOX_ANDROID_ABIS: arm64-v8a
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: z
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+      CARGO_PROFILE_RELEASE_PANIC: abort
+      CARGO_PROFILE_RELEASE_STRIP: "true"
+      APK_VARIANT: release
+      MULTI_MUSE_GECKO: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check optional private extension overlay
+        id: pro_overlay
+        env:
+          PRO_REPO_DEPLOY_KEY: ${{ secrets.PRO_REPO_DEPLOY_KEY }}
+          PRO_REPO_TOKEN: ${{ secrets.PRO_REPO_TOKEN }}
+          PRO_REPO: ${{ secrets.PRO_REPO }}
+        shell: bash
+        run: |
+          if [ -n "$PRO_REPO" ] && [ -n "$PRO_REPO_DEPLOY_KEY" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "auth=ssh" >> "$GITHUB_OUTPUT"
+          elif [ -n "$PRO_REPO" ] && [ -n "$PRO_REPO_TOKEN" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "auth=token" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "auth=none" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Checkout private extension overlay (SSH)
+        if: steps.pro_overlay.outputs.auth == 'ssh'
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ secrets.PRO_REPO }}
+          ssh-key: ${{ secrets.PRO_REPO_DEPLOY_KEY }}
+          path: .pro-overlay
+          persist-credentials: false
+      - name: Checkout private extension overlay (Token)
+        if: steps.pro_overlay.outputs.auth == 'token'
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ secrets.PRO_REPO }}
+          token: ${{ secrets.PRO_REPO_TOKEN }}
+          path: .pro-overlay
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - name: Apply private extension overlay
+        if: steps.pro_overlay.outputs.enabled == 'true'
+        shell: bash
+        run: node .pro-overlay/scripts/apply-pro.mjs
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.25.x'
+          cache-dependency-path: src-tauri/mobile-sing-box/go.sum
+      - name: Install Android SDK and NDK
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;$BUILD_TOOLS" "ndk;$NDK_VERSION"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ./src-tauri -> target
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', 'src-tauri/plugins/**/build.gradle.kts') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+      - name: Prefer Google mirror of Maven Central (429 fallback)
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/maven-mirror.init.gradle.kts <<'KTS'
+          // Maven Central rate-limits GitHub runners (HTTP 429) while Gradle
+          // resolves the Kotlin plugin. Try Google's official read-only
+          // mirror of Maven Central first, then the normal repositories.
+          // Dependencies themselves are unchanged.
+          beforeSettings {
+              pluginManagement {
+                  repositories {
+                      maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2") }
+                      gradlePluginPortal()
+                      google()
+                      mavenCentral()
+                  }
+              }
+          }
+          settingsEvaluated {
+              dependencyResolutionManagement {
+                  repositories {
+                      maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2") }
+                  }
+              }
+          }
+          KTS
+      - run: npm ci
+      - run: npm run tauri -- android init --ci --skip-targets-install
+      - name: Set localized Android launcher name
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+          res_dir = pathlib.Path("src-tauri/gen/android/app/src/main/res")
+          # Every locale variant (values, values-zh, ...) gets the same launcher name;
+          # a leftover Diehao/叠号 in any strings.xml fails the build instead of shipping.
+          for strings in sorted(res_dir.glob("values*/strings.xml")):
+              txt = strings.read_text(encoding="utf-8")
+              for key in ("app_name", "main_activity_title"):
+                  txt = re.sub(rf'(<string name="{key}">)[^<]*(</string>)', r'\1Multi Muse\2', txt)
+              txt = txt.replace("Muse Multi App", "Multi Muse").replace("Diehao", "Multi Muse").replace("叠号", "Multi Muse")
+              strings.write_text(txt, encoding="utf-8")
+          zh_dir = res_dir / "values-zh"
+          zh_dir.mkdir(parents=True, exist_ok=True)
+          base = (res_dir / "values" / "strings.xml").read_text(encoding="utf-8")
+          (zh_dir / "strings.xml").write_text(base, encoding="utf-8")
+          bad = [str(s) for s in res_dir.glob("values*/strings.xml")
+                 if any(old in s.read_text(encoding="utf-8") for old in ("Muse Multi App", "Diehao", "叠号"))]
+          if bad:
+              sys.exit(f"Launcher name still branded Diehao in: {bad}")
+          gradle = pathlib.Path("src-tauri/gen/android/app/build.gradle.kts").read_text(encoding="utf-8")
+          if "com.hendra.musemultiapp" not in gradle:
+              sys.exit("applicationId is not com.hendra.musemultiapp; side-by-side install would clash")
+          print("Launcher name Multi Muse, applicationId com.hendra.musemultiapp verified")
+          PY
+      - name: Pin Android compileSdk/targetSdk to 36
+        run: |
+          python3 - <<'PY'
+          import pathlib, re
+          p = pathlib.Path("src-tauri/gen/android/app/build.gradle.kts")
+          txt = p.read_text(encoding="utf-8")
+          txt = re.sub(r"\bcompileSdk\s*=\s*\d+", "compileSdk = 36", txt)
+          txt = re.sub(r"\btargetSdk\s*=\s*\d+", "targetSdk = 36", txt)
+          if "isMinifyEnabled = true" not in txt:
+              txt = txt.replace(
+                  'getByName("release") {',
+                  'getByName("release") {\n            isMinifyEnabled = true\n            isShrinkResources = true',
+                  1,
+              )
+          if "useLegacyPackaging = true" not in txt:
+              txt = txt.replace(
+                  "    compileOptions {",
+                  "    packaging {\n        jniLibs {\n            useLegacyPackaging = true\n        }\n    }\n    compileOptions {",
+                  1,
+              )
+          p.write_text(txt, encoding="utf-8")
+          PY
+      - name: Build test APK
+        if: env.APK_VARIANT == 'debug'
+        env:
+          DIEHAO_SERVER_URL: ${{ secrets.DIEHAO_SERVER_URL }}
+          DIEHAO_PRO_PUBLIC_KEY_B64: ${{ secrets.DIEHAO_PRO_PUBLIC_KEY_B64 }}
+          MAAM_RELAY_URL: ${{ secrets.MAAM_RELAY_URL }}
+        run: |
+          ok=0
+          delays=(30 60 120 180)
+          for attempt in 1 2 3 4 5; do
+            if npm run tauri -- android build --debug --apk --target aarch64 --ci; then
+              ok=1
+              break
+            fi
+            if [ "$attempt" -lt 5 ]; then
+              delay="${delays[$((attempt - 1))]}"
+              echo "Android debug APK build failed on attempt $attempt, retrying in ${delay}s..." >&2
+              sleep "$delay"
+            fi
+          done
+          if [ "$ok" -ne 1 ]; then
+            exit 1
+          fi
+          debug_apk=$(find src-tauri/gen/android/app/build/outputs/apk -path '*/debug/*.apk' | head -n 1)
+          : "${debug_apk:?Missing debug APK}"
+          cp "$debug_apk" "$RUNNER_TEMP/account-manager-debug.apk"
+      - name: Build release APK
+        if: env.APK_VARIANT == 'release'
+        env:
+          DIEHAO_SERVER_URL: ${{ secrets.DIEHAO_SERVER_URL }}
+          DIEHAO_PRO_PUBLIC_KEY_B64: ${{ secrets.DIEHAO_PRO_PUBLIC_KEY_B64 }}
+          MAAM_RELAY_URL: ${{ secrets.MAAM_RELAY_URL }}
+        run: |
+          ok=0
+          delays=(30 60 120 180)
+          for attempt in 1 2 3 4 5; do
+            if npm run tauri -- android build --apk --target aarch64 --ci; then
+              ok=1
+              break
+            fi
+            if [ "$attempt" -lt 5 ]; then
+              delay="${delays[$((attempt - 1))]}"
+              echo "Android release APK build failed on attempt $attempt, retrying in ${delay}s..." >&2
+              sleep "$delay"
+            fi
+          done
+          if [ "$ok" -ne 1 ]; then
+            exit 1
+          fi
+      - name: Assert APK label is Multi Muse (no Diehao in generated resources)
+        run: |
+          python3 - <<'PY'
+          import pathlib, sys
+          # The beforeBuildCommand sync script rewrites labels during the build,
+          # so re-check the generated tree AFTER building, not just before.
+          roots = [pathlib.Path("src-tauri/gen/android/app/src/main/res"),
+                   pathlib.Path("src-tauri/gen/android/app/src/main/AndroidManifest.xml")]
+          bad = []
+          for root in roots:
+              files = root.rglob("*.xml") if root.is_dir() else [root]
+              for f in files:
+                  if f.exists() and any(old in f.read_text(encoding="utf-8", errors="ignore")
+                                        for old in ("Muse Multi App", "Diehao", "叠号")):
+                      bad.append(str(f))
+          if bad:
+              sys.exit(f"Generated Android resources still branded Diehao: {bad}")
+          print("Generated Android resources clean of Diehao/叠号")
+          PY
+          apk=$(find "$RUNNER_TEMP" -maxdepth 1 -name 'account-manager-debug.apk' | head -n 1)
+          if [ -z "$apk" ]; then
+            apk=$(find src-tauri/gen/android/app/build/outputs/apk -path '*/release/*-unsigned.apk' | head -n 1)
+          fi
+          : "${apk:?Missing built APK for label assert}"
+          aapt2="$ANDROID_HOME/build-tools/$BUILD_TOOLS/aapt2"
+          "$aapt2" dump badging "$apk" > "$RUNNER_TEMP/badging.txt"
+          grep -E "^application-label" "$RUNNER_TEMP/badging.txt"
+          grep -q "^application-label:'Multi Muse'$" "$RUNNER_TEMP/badging.txt"
+          if grep -E "^application-label" "$RUNNER_TEMP/badging.txt" | grep -vq ":'Multi Muse'$"; then
+            echo "APK application label is not Multi Muse in every locale" >&2
+            exit 1
+          fi
+          if "$aapt2" dump resources "$apk" | grep -qiE 'muse multi app|diehao|叠号'; then
+            echo "Compiled APK resources still contain Diehao/叠号" >&2
+            exit 1
+          fi
+          echo "APK label Multi Muse verified in compiled resources"
+      - name: Sign release APK
+        if: env.APK_VARIANT == 'release'
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          umask 077
+          keystore="$RUNNER_TEMP/android-release.keystore"
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "No keystore secret configured; generating a community signing key for this build."
+            export ANDROID_KEY_ALIAS="muse-multi-app"
+            export ANDROID_KEYSTORE_PASSWORD="$(openssl rand -hex 16)"
+            export ANDROID_KEY_PASSWORD="$ANDROID_KEYSTORE_PASSWORD"
+            keytool -genkeypair -keystore "$keystore" -alias "$ANDROID_KEY_ALIAS" -keyalg RSA -keysize 2048 -validity 10000 -storepass "$ANDROID_KEYSTORE_PASSWORD" -keypass "$ANDROID_KEY_PASSWORD" -dname "CN=Multi Muse, O=Community, C=CA"
+          fi
+          aligned="$RUNNER_TEMP/account-manager-aligned.apk"
+          trap 'rm -f "$keystore" "$aligned"' EXIT
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            printf %s "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          fi
+          unsigned=$(find src-tauri/gen/android/app/build/outputs/apk -path '*/release/*-unsigned.apk' | head -n 1)
+          : "${unsigned:?Missing unsigned APK}"
+          "$ANDROID_HOME/build-tools/$BUILD_TOOLS/zipalign" -P 16 -f 4 "$unsigned" "$aligned"
+          "$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" sign \
+            --ks "$keystore" --ks-key-alias "$ANDROID_KEY_ALIAS" \
+            --ks-pass env:ANDROID_KEYSTORE_PASSWORD --key-pass env:ANDROID_KEY_PASSWORD \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out "$RUNNER_TEMP/account-manager-release.apk" \
+            "$aligned"
+      - name: Verify APK signature
+        run: |
+          apk=$(find "$RUNNER_TEMP" -maxdepth 1 -name 'account-manager-*.apk' | head -n 1)
+          : "${apk:?Missing built APK}"
+          if [ "$APK_VARIANT" = "release" ]; then
+            verify_out=$("$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" verify --min-sdk-version 23 --verbose "$apk")
+            echo "$verify_out"
+            echo "$verify_out" | grep -q "Verified using v1 scheme (JAR signing): true"
+            echo "$verify_out" | grep -q "Verified using v2 scheme (APK Signature Scheme v2): true"
+            echo "$verify_out" | grep -q "Verified using v3 scheme (APK Signature Scheme v3): true"
+          else
+            "$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" verify --verbose "$apk"
+          fi
+      - name: Report spike APK size
+        run: |
+          apk=$(find "$RUNNER_TEMP" -maxdepth 1 -name 'account-manager-*.apk' | head -n 1)
+          : "${apk:?Missing spike APK}"
+          size=$(stat -c%s "$apk")
+          echo "GeckoView spike APK: $apk"
+          echo "Size bytes: $size"
+          echo "Size MiB: $(awk "BEGIN {printf \"%.1f\", $size/1048576}")"
+          echo "### GeckoView spike APK" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Size: $size bytes" >> "$GITHUB_STEP_SUMMARY"
+          mv "$apk" "$RUNNER_TEMP/multi-muse-geckoview-spike-arm64.apk"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android-geckoview-spike-arm64
+          path: ${{ runner.temp }}/multi-muse-geckoview-spike-arm64.apk
+          if-no-files-found: error
+
