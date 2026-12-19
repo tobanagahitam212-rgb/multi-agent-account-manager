@@ -1630,9 +1630,13 @@ class AccountWebActivity : AppCompatActivity() {
 
         val column = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            // Toolbar pinned to the very top, webview fills the rest —
+            // exactly the pre-regression arrangement.
+            gravity = Gravity.TOP
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
+                Gravity.TOP,
             )
         }
 
@@ -1644,7 +1648,7 @@ class AccountWebActivity : AppCompatActivity() {
             minimumHeight = dp(52)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
+                dp(56),
             )
         }
 
@@ -1662,6 +1666,10 @@ class AccountWebActivity : AppCompatActivity() {
             minimumHeight = dp(44)
             gravity = Gravity.CENTER
             setPadding(dp(8), dp(4), dp(8), dp(4))
+            layoutParams = LinearLayout.LayoutParams(
+                dp(44),
+                dp(44),
+            )
             contentDescription = AccountSessionLanguage.textIdEn(
                 "Kembali ke daftar akun",
                 "Back to accounts",
@@ -1678,7 +1686,7 @@ class AccountWebActivity : AppCompatActivity() {
         val topBarSpacer = View(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 0,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
+                dp(44),
                 1f,
             )
         }
@@ -1703,6 +1711,10 @@ class AccountWebActivity : AppCompatActivity() {
                 null, null, null,
             )
             setPadding(dp(10), dp(4), dp(10), dp(4))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                dp(44),
+            )
             contentDescription = AccountSessionLanguage.textIdEn(
                 "Ekstensi browser",
                 "Browser extensions",
@@ -1715,6 +1727,10 @@ class AccountWebActivity : AppCompatActivity() {
             isAllCaps = false
             minHeight = dp(44)
             minimumHeight = dp(44)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                dp(44),
+            )
             setOnClickListener {
                 val target = popupWebView ?: mainWebView
                 if (target != null) {
@@ -1918,25 +1934,37 @@ class AccountWebActivity : AppCompatActivity() {
                 WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
             )
             val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+            // Clamp insets to sane bounds: a bogus huge top inset (seen
+            // on-device as the toolbar floating mid-screen over a blank
+            // page) must never push the bar down or squeeze the webview
+            // to nothing. Real status bars/cutouts are well under 80dp.
+            val topInset = sysBars.top.coerceIn(0, dp(80))
+            val leftInset = sysBars.left.coerceIn(0, dp(80))
+            val rightInset = sysBars.right.coerceIn(0, dp(80))
+            val maxBottom = if (root.height > 0) root.height / 2 else dp(400)
             val bottomInset = maxOf(sysBars.bottom, ime.bottom)
-            topBar.minimumHeight = dp(52) + sysBars.top
+                .coerceIn(0, maxBottom)
+            val topBarLp = topBar.layoutParams as LinearLayout.LayoutParams
+            topBarLp.height = dp(56) + topInset
+            topBar.layoutParams = topBarLp
+            topBar.minimumHeight = dp(56) + topInset
             topBar.setPadding(
-                dp(10) + sysBars.left,
-                dp(6) + sysBars.top,
-                dp(12) + sysBars.right,
+                dp(10) + leftInset,
+                dp(6) + topInset,
+                dp(12) + rightInset,
                 dp(6),
             )
-            popupHeader.minimumHeight = dp(48) + sysBars.top
+            popupHeader.minimumHeight = dp(48) + topInset
             popupHeader.setPadding(
-                dp(12) + sysBars.left,
-                dp(6) + sysBars.top,
-                dp(10) + sysBars.right,
+                dp(12) + leftInset,
+                dp(6) + topInset,
+                dp(10) + rightInset,
                 dp(6),
             )
-            contentFrame.setPadding(sysBars.left, 0, sysBars.right, bottomInset)
-            popupWebContainer.setPadding(sysBars.left, 0, sysBars.right, bottomInset)
+            contentFrame.setPadding(leftInset, 0, rightInset, bottomInset)
+            popupWebContainer.setPadding(leftInset, 0, rightInset, bottomInset)
             val lp = downloadBannerRoot.layoutParams as FrameLayout.LayoutParams
-            lp.setMargins(sysBars.left + dp(10), 0, sysBars.right + dp(10), bottomInset + dp(10))
+            lp.setMargins(leftInset + dp(10), 0, rightInset + dp(10), bottomInset + dp(10))
             downloadBannerRoot.layoutParams = lp
             WindowInsetsCompat.CONSUMED
         }
@@ -2114,6 +2142,11 @@ class AccountWebActivity : AppCompatActivity() {
                     }
 
                     committedAuthority = if (mainLoadFailed) null else uri.encodedAuthority
+                    // Profile binding and allowed host were just verified
+                    // above, so reveal here as well: the browser must open
+                    // like it did before, even if the manager round-trip
+                    // (updateAccountTitle) is delayed or lost.
+                    revealCommittedSession(spec.switchSeq, spec.viewInstanceId, "")
                     AccountSessionCoordinator.emitPageCommitVisible(spec, url)
                 }
 
@@ -2249,6 +2282,20 @@ class AccountWebActivity : AppCompatActivity() {
             }
 
             mainWebView = created
+            uiHandler.postDelayed({
+                if (!isDestroyed && !isFinishing &&
+                    mainWebView === created && currentSpec === spec &&
+                    created.visibility != View.VISIBLE
+                ) {
+                    val currentUrl = created.url
+                    val uri = currentUrl?.let(Uri::parse)
+                    if (uri != null &&
+                        AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts)
+                    ) {
+                        revealCommittedSession(spec.switchSeq, spec.viewInstanceId, "")
+                    }
+                }
+            }, 10_000)
             mainWebContainer.addView(
                 created,
                 FrameLayout.LayoutParams(
@@ -2281,6 +2328,7 @@ class AccountWebActivity : AppCompatActivity() {
                             created.evaluateJavascript(extJs, null)
                         }
                         committedAuthority = Uri.parse(restoredUrl).encodedAuthority
+                        revealCommittedSession(spec.switchSeq, spec.viewInstanceId, "")
                         AccountSessionCoordinator.emitPageCommitVisible(spec, restoredUrl)
                     }
                 }
