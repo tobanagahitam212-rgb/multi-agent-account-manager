@@ -66,12 +66,12 @@ for sdk_dep in ("CoreFoundation.framework", "SystemConfiguration.framework", "li
             text = text.replace(anchor, f"{anchor}      {dep_line}\n", 1)
 
 text = text.replace("      PRODUCT_NAME: 叠号\n", "      PRODUCT_NAME: AccountManager\n")
-text = text.replace("      PRODUCT_NAME: Muse Multi App\n", "      PRODUCT_NAME: AccountManager\n")
-text = text.replace("        CFBundleDisplayName: 叠号\n", "        CFBundleDisplayName: Muse Multi App\n")
+text = text.replace("      PRODUCT_NAME: Multi Muse\n", "      PRODUCT_NAME: AccountManager\n")
+text = text.replace("        CFBundleDisplayName: 叠号\n", "        CFBundleDisplayName: Multi Muse\n")
 if "        CFBundleDisplayName:" not in text:
     text = text.replace(
         "        LSRequiresIPhoneOS: true\n",
-        "        CFBundleDisplayName: Muse Multi App\n        LSRequiresIPhoneOS: true\n",
+        "        CFBundleDisplayName: Multi Muse\n        LSRequiresIPhoneOS: true\n",
         1,
     )
 for key in ("LSSupportsOpeningDocumentsInPlace", "UIFileSharingEnabled"):

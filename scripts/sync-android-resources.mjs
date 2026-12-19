@@ -10,7 +10,7 @@ const destination = new URL("../src-tauri/gen/android/app/src/main/res/", import
 const manifestPath = new URL("../src-tauri/gen/android/app/src/main/AndroidManifest.xml", import.meta.url);
 const configPath = new URL("../src-tauri/tauri.conf.json", import.meta.url);
 const { productName } = JSON.parse(readFileSync(configPath, "utf8"));
-const appLabel = (productName || "Muse Multi App")
+const appLabel = (productName || "Multi Muse")
   .replaceAll("&", "&amp;")
   .replaceAll("<", "&lt;")
   .replaceAll(">", "&gt;");
@@ -23,6 +23,7 @@ const replaceLabels = (xml) =>
       /(<string name="(?:app_name|main_activity_title)">)[^<]*(<\/string>)/g,
       (_match, openingTag, closingTag) => `${openingTag}"${appLabel}"${closingTag}`,
     )
+    .replaceAll("Muse Multi App", appLabel)
     .replaceAll("Diehao", appLabel)
     .replaceAll("叠号", appLabel);
 
@@ -62,13 +63,13 @@ if (existsSync(manifestPath)) xmlFiles.push(manifestPath);
 const branded = [];
 for (const file of xmlFiles) {
   const xml = readFileSync(file, "utf8");
-  if (xml.includes("Diehao") || xml.includes("叠号")) {
+  if (xml.includes("Muse Multi App") || xml.includes("Diehao") || xml.includes("叠号")) {
     writeFileSync(file, replaceLabels(xml));
   }
   const after = readFileSync(file, "utf8");
-  if (after.includes("Diehao") || after.includes("叠号")) branded.push(file.pathname);
+  if (after.includes("Muse Multi App") || after.includes("Diehao") || after.includes("叠号")) branded.push(file.pathname);
 }
 if (branded.length > 0) {
-  throw new Error(`Android launcher/resources still branded Diehao/叠号 in: ${branded.join(", ")}`);
+  throw new Error(`Android launcher/resources still branded with an old app name in: ${branded.join(", ")}`);
 }
-console.log(`Android launcher label set to "${productName || "Muse Multi App"}" for all locales`);
+console.log(`Android launcher label set to "${productName || "Multi Muse"}" for all locales`);
