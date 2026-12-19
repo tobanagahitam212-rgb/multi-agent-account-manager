@@ -82,8 +82,14 @@ androidComponents.onVariants { variant ->
     variant.sources.jniLibs?.addGeneratedSourceDirectory(task, BuildSingBox::outputDirectory)
 }
 
-if (!geckoEnabled) {
-    android.sourceSets.getByName("main").kotlin.exclude("**/Gecko*.kt")
+// AGP 9's Kotlin source set only exposes `directories` (no exclude
+// patterns), so the spike sources live in src/gecko/java, outside the
+// default src/main/java root. Registering that directory only when the
+// spike is enabled keeps Gecko*.kt out of the light build entirely.
+if (geckoEnabled) {
+    android.sourceSets.named("main") {
+        kotlin.directories += "src/gecko/java"
+    }
 }
 
 kotlin {
