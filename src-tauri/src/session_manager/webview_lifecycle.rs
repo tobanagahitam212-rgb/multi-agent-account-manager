@@ -3341,14 +3341,12 @@ impl SessionManager {
       (spec, target_entry_url, resolved_mobile_proxy, desktop_bridge_script)
     };
 
-    // Browser-extension content scripts ride the same channel so they are
-    // delivered even when no remote-control host is online. The Kotlin
-    // plugin evaluates this onPageFinished, so document_start is
-    // best-effort on mobile (it runs right after load finishes).
-    let desktop_bridge_script = crate::chrome_extensions::merge_into_bridge_script(
-      desktop_bridge_script,
-      &self.app_data_dir().await,
-    );
+    // Browser-extension content scripts travel on their own channel so
+    // they are delivered even when no remote-control host is online, and
+    // so Android/iOS can register them as document-start scripts (real
+    // document_start) instead of only evaluating on page finish.
+    let extension_script =
+      crate::chrome_extensions::extension_script_option(&self.app_data_dir().await);
 
     let timezone_init_script = Self::build_mobile_session_init_script(
       account.timezone.as_deref(),
@@ -3367,6 +3365,7 @@ impl SessionManager {
       timezone: account.timezone.clone(),
       timezone_init_script,
       desktop_bridge_script,
+      extension_script,
       switch_seq: expected_seq,
       view_instance_id,
       is_cold_start,

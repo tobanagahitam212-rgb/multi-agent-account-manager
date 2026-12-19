@@ -3245,6 +3245,25 @@ impl SessionManager {
       tauri::async_runtime::spawn(async move {
         let _ = crate::platform::mobile::eval_active_webview_js(&app_sync, seq, &sync_js).await;
       });
+      // Android system GPS: push the same coordinates to the official
+      // mock-location test providers. Silently no-ops (with the refusal
+      // surfaced in the dialog status check) until the user picks this
+      // app as the mock location app in Developer Options.
+      #[cfg(target_os = "android")]
+      if let Some(fl) = &next_fake_location {
+        let app_mock = app.clone();
+        let fl = fl.clone();
+        tauri::async_runtime::spawn(async move {
+          let _ = crate::platform::mobile::set_mock_location(
+            &app_mock,
+            fl.enabled,
+            fl.latitude_e6 as f64 / 1_000_000.0,
+            fl.longitude_e6 as f64 / 1_000_000.0,
+            fl.accuracy_m as f64,
+          )
+          .await;
+        });
+      }
     }
 
     if snap.settings.reply_notification_enabled {
