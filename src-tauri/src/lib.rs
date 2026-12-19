@@ -1051,10 +1051,10 @@ async fn set_app_language(
     let (toggle, quit, tooltip) = match language.as_str() {
       "id" => (
         "Tampilkan / Sembunyikan Jendela",
-        "Keluar Muse Multi App",
-        "Muse Multi App",
+        "Keluar Multi Muse",
+        "Multi Muse",
       ),
-      _ => ("Show / Hide Window", "Quit Muse Multi App", "Muse Multi App"),
+      _ => ("Show / Hide Window", "Quit Multi Muse", "Multi Muse"),
     };
     let items = app.state::<TrayItems>();
     items.toggle.set_text(toggle).map_err(|err| err.to_string())?;
@@ -1065,7 +1065,7 @@ async fn set_app_language(
   }
 
   #[cfg(mobile)]
-  platform::mobile::set_ui_language(&app, english).await?;
+  platform::mobile::set_ui_language(&app, english, &language).await?;
 
   Ok(())
 }
@@ -3415,7 +3415,7 @@ pub fn run() {
 
         let toggle_item = MenuItem::with_id(app, "tray_toggle", "Tampilkan / Sembunyikan Jendela", true, None::<&str>)?;
         let sep_item = PredefinedMenuItem::separator(app)?;
-        let quit_item = MenuItem::with_id(app, "tray_quit", "Keluar Muse Multi App", true, None::<&str>)?;
+        let quit_item = MenuItem::with_id(app, "tray_quit", "Keluar Multi Muse", true, None::<&str>)?;
         let tray_menu = Menu::with_items(app, &[&toggle_item, &sep_item, &quit_item])?;
         let tray_icon = match app.default_window_icon().cloned() {
           Some(icon) => icon,
@@ -3424,7 +3424,7 @@ pub fn run() {
         let _tray = TrayIconBuilder::with_id("main-tray")
           .icon(tray_icon)
           .menu(&tray_menu)
-          .tooltip("Muse Multi App")
+          .tooltip("Multi Muse")
           .show_menu_on_left_click(false)
           .on_menu_event(|app_handle, event| match event.id().as_ref() {
             "tray_toggle" => SessionManager::toggle_main_window(app_handle),

@@ -4494,7 +4494,7 @@ fn ensure_cue_callback_scheme_registered(app_data_dir: &Path) -> Result<(), Stri
     let _ = std::process::Command::new(lsreg).args(["-u"]).arg(&legacy_relay).output();
     let _ = std::fs::remove_dir_all(&legacy_relay);
   }
-  let relay_app = relay_dir.join("Muse Multi App.app");
+  let relay_app = relay_dir.join("Multi Muse.app");
   let plist_path = relay_app.join("Contents/Info.plist");
   let marker_path = relay_app.join("Contents/Resources/relay-version");
   if relay_app.exists()
@@ -4538,8 +4538,8 @@ fn ensure_cue_callback_scheme_registered(app_data_dir: &Path) -> Result<(), Stri
     r#"[{"CFBundleURLName":"Cue Auth Callback","CFBundleURLSchemes":["cuedev"]}]"#;
   let plutil_args: [&[&str]; 5] = [
     &["-replace", "CFBundleIdentifier", "-string", "com.hendra.musemultiapp.cue-relay"],
-    &["-replace", "CFBundleName", "-string", "Muse Multi App"],
-    &["-replace", "CFBundleDisplayName", "-string", "Muse Multi App"],
+    &["-replace", "CFBundleName", "-string", "Multi Muse"],
+    &["-replace", "CFBundleDisplayName", "-string", "Multi Muse"],
     &["-replace", "LSUIElement", "-bool", "true"],
     &["-replace", "CFBundleURLTypes", "-json", url_types_json],
   ];
@@ -4878,9 +4878,9 @@ where
               return;
             }
             #[cfg(target_os = "android")]
-            let body_html = "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Muse Multi App</title></head><body style=\"font-family:-apple-system,BlinkMacSystemFont,sans-serif;text-align:center;padding:64px 20px;color:#111\"><h3>Otorisasi Hark selesai / Hark authorization complete</h3><p style=\"color:#666;margin-bottom:20px\">Kembali otomatis ke Muse Multi App…</p><a href=\"hark-desktop://oauth-done\" style=\"display:inline-block;padding:10px 22px;background:#07c160;color:#fff;border-radius:8px;text-decoration:none;font-weight:600\">Kembali ke Muse Multi App</a><script>try{window.location.replace('hark-desktop://oauth-done');}catch(e){}setTimeout(function(){window.close()},500);</script></body></html>";
+            let body_html = "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Multi Muse</title></head><body style=\"font-family:-apple-system,BlinkMacSystemFont,sans-serif;text-align:center;padding:64px 20px;color:#111\"><h3>Otorisasi Hark selesai / Hark authorization complete</h3><p style=\"color:#666;margin-bottom:20px\">Kembali otomatis ke Multi Muse…</p><a href=\"hark-desktop://oauth-done\" style=\"display:inline-block;padding:10px 22px;background:#07c160;color:#fff;border-radius:8px;text-decoration:none;font-weight:600\">Kembali ke Multi Muse</a><script>try{window.location.replace('hark-desktop://oauth-done');}catch(e){}setTimeout(function(){window.close()},500);</script></body></html>";
             #[cfg(not(target_os = "android"))]
-            let body_html = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Muse Multi App</title></head><body style=\"font-family:-apple-system,BlinkMacSystemFont,sans-serif;text-align:center;padding:64px 20px;color:#111\"><h3>Otorisasi Hark selesai / Hark authorization complete</h3><p style=\"color:#666\">Kembali ke Muse Multi App, halaman ini boleh ditutup.</p><script>setTimeout(function(){window.close()},500)</script></body></html>";
+            let body_html = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Multi Muse</title></head><body style=\"font-family:-apple-system,BlinkMacSystemFont,sans-serif;text-align:center;padding:64px 20px;color:#111\"><h3>Otorisasi Hark selesai / Hark authorization complete</h3><p style=\"color:#666\">Kembali ke Multi Muse, halaman ini boleh ditutup.</p><script>setTimeout(function(){window.close()},500)</script></body></html>";
             let resp = format!(
               "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
               body_html.len(),

@@ -6,11 +6,17 @@
 //! extensions whose **content scripts** (JS/CSS) are injected into account
 //! pages, plus a small `chrome.*` shim
 //! (`runtime.id/getURL/sendMessage/onMessage`, `storage.local`, `i18n`).
+//! The Android account toolbar (puzzle button) lists installed extensions
+//! and opens each extension's popup (`action.default_popup` /
+//! `browser_action.default_popup`) or options page in an in-app dialog
+//! WebView serving the installed files, with its own `chrome.*` shim
+//! (`storage`, `runtime`, `tabs`, `scripting` subset; see
+//! `ExtensionPanel.kt`).
 //!
 //! Not supported (WebView limitation, surfaced in the UI): background
-//! service workers/pages, extension popups/options pages, devtools panels,
-//! and the full Chrome API surface. Content scripts run in the page world,
-//! not Chrome's isolated world.
+//! service workers/pages, devtools panels, and the full Chrome API
+//! surface. Content scripts run in the page world, not Chrome's isolated
+//! world.
 //!
 //! Layout on disk: `<app_data_dir>/browser-extensions/<id>/` containing the
 //! unzipped extension files plus a `meta.json` written by this module.
@@ -81,6 +87,15 @@ pub struct BrowserExtensionMeta {
   /// used by the UI's update button. `None` for file installs.
   #[serde(default)]
   pub source_url: Option<String>,
+  /// `action.default_popup` / `browser_action.default_popup` /
+  /// `page_action.default_popup` from the manifest, when present.
+  /// `#[serde(default)]` so metas written before popup support still load;
+  /// the account panel re-derives it from `manifest.json` in that case.
+  #[serde(default)]
+  pub popup_path: Option<String>,
+  /// `options_page` / `options_ui.page` from the manifest, when present.
+  #[serde(default)]
+  pub options_path: Option<String>,
 }
 
 fn extensions_root(app_data_dir: &Path) -> PathBuf {
@@ -333,6 +348,76 @@ fn pick_icon_path(manifest: &serde_json::Value) -> Option<String> {
         .get("browser_action")
         .and_then(|a| a.get("default_icon"))
         .and_then(from_value)
+    })
+}
+
+/// Normalize a manifest page path (`default_popup`, `options_page`, ...):
+/// strip the leading slash and any query/fragment, refuse absolute URLs and
+/// `..` traversal. The account panel serves exactly this relative path
+/// from the extension's installed folder.
+fn normalize_page_path(raw: &str) -> Option<String> {
+  let trimmed = raw.trim();
+  if trimmed.is_empty() || trimmed.contains("://") || trimmed.starts_with("//") {
+    return None;
+  }
+  let path = trimmed
+    .split(['?', '#'])
+    .next()
+    .unwrap_or("")
+    .trim_start_matches('/')
+    .replace('\\', "/");
+  if path.is_empty()
+    || path
+      .split('/')
+      .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+  {
+    return None;
+  }
+  Some(path)
+}
+
+/// Popup page declared by the manifest, in Chrome's precedence order:
+/// MV3 `action`, then MV2 `browser_action`, then `page_action`.
+pub fn parse_popup_path(manifest: &serde_json::Value) -> Option<String> {
+  ["action", "browser_action", "page_action"]
+    .iter()
+    .find_map(|key| {
+      manifest
+        .get(key)
+        .and_then(|a| a.get("default_popup"))
+        .and_then(|v| v.as_str())
+        .and_then(normalize_page_path)
+    })
+}
+
+/// Options page declared by the manifest: `options_ui.page` (MV2/MV3)
+/// takes precedence over the legacy `options_page` string.
+pub fn parse_options_path(manifest: &serde_json::Value) -> Option<String> {
+  manifest
+    .get("options_ui")
+    .and_then(|o| o.get("page"))
+    .and_then(|v| v.as_str())
+    .and_then(normalize_page_path)
+    .or_else(|| {
+      manifest
+        .get("options_page")
+        .and_then(|v| v.as_str())
+        .and_then(normalize_page_path)
+    })
+}
+
+/// `action.default_title` / `browser_action.default_title`, shown as the
+/// popup header subtitle when it differs from the extension name.
+fn parse_default_title(manifest: &serde_json::Value) -> Option<String> {
+  ["action", "browser_action", "page_action"]
+    .iter()
+    .find_map(|key| {
+      manifest
+        .get(key)
+        .and_then(|a| a.get("default_title"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !s.starts_with("__MSG_"))
     })
 }
 
@@ -804,18 +889,11 @@ pub fn install_extension_package_bytes(
   if has_background {
     warnings.push("background_unsupported".to_string());
   }
-  let has_popup = ["action", "browser_action", "page_action"]
-    .iter()
-    .any(|key| {
-      manifest
-        .get(key)
-        .and_then(|a| a.get("default_popup"))
-        .is_some()
-    });
-  if has_popup {
-    warnings.push("popup_unsupported".to_string());
-  }
-  if content_scripts.is_empty() {
+  let popup_path = parse_popup_path(&manifest);
+  let options_path = parse_options_path(&manifest);
+  // A popup/options-only extension is usable from the account toolbar's
+  // puzzle panel, so only warn when it can do nothing at all in-app.
+  if content_scripts.is_empty() && popup_path.is_none() && options_path.is_none() {
     warnings.push("no_content_scripts".to_string());
   }
   for script in &content_scripts {
@@ -924,6 +1002,8 @@ pub fn install_extension_package_bytes(
     installed_at_ms: now_ms(),
     chrome_id,
     source_url: source_url.map(|u| u.to_string()),
+    popup_path,
+    options_path,
   };
   if let Err(err) = write_meta(&tmp_dir, &meta) {
     let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -1344,9 +1424,12 @@ pub fn build_extension_runtime_js(app_data_dir: &Path) -> String {
   let mut resource_budget = MAX_RESOURCE_TOTAL_BYTES;
 
   for meta in list_extensions(app_data_dir) {
-    if !meta.enabled || meta.content_scripts.is_empty() {
+    if !meta.enabled {
       continue;
     }
+    // Enabled popup/options-only extensions (no content scripts) still get
+    // a minimal payload entry below: the runtime's popup->content dispatch
+    // helper must exist on the account page even when nothing is injected.
     let dir = root.join(&meta.id);
     let mut scripts: Vec<serde_json::Value> = Vec::new();
     for script in &meta.content_scripts {
@@ -1410,10 +1493,11 @@ pub fn build_extension_runtime_js(app_data_dir: &Path) -> String {
         "css": css_files,
       }));
     }
-    if scripts.is_empty() {
-      continue;
-    }
-    let resources = collect_resources(&dir, &mut resource_budget);
+    let resources = if scripts.is_empty() {
+      HashMap::new()
+    } else {
+      collect_resources(&dir, &mut resource_budget)
+    };
     payload.push(serde_json::json!({
       "id": meta.id,
       "chromeId": meta.chrome_id,
@@ -1438,7 +1522,7 @@ pub fn build_extension_runtime_js(app_data_dir: &Path) -> String {
 /// Extension runtime for the mobile account WebView, delivered on its own
 /// channel (`extension_script`) so Android can register it as a
 /// document-start script and iOS as an atDocumentStart user script.
-/// `None` when no enabled extension has content scripts.
+/// `None` when no extension is enabled.
 #[cfg(mobile)]
 pub fn extension_script_option(app_data_dir: &Path) -> Option<String> {
   let ext_js = build_extension_runtime_js(app_data_dir);
@@ -1447,6 +1531,78 @@ pub fn extension_script_option(app_data_dir: &Path) -> Option<String> {
   } else {
     Some(ext_js)
   }
+}
+
+/// Absolute path of the extensions root (`<app_data_dir>/browser-extensions`).
+/// Passed to the Android account activity so its puzzle panel/popup serves
+/// files from exactly the storage this module manages — the native side
+/// never guesses where Tauri put the app data dir.
+pub fn extensions_root_path(app_data_dir: &Path) -> String {
+  extensions_root(app_data_dir).to_string_lossy().to_string()
+}
+
+/// JSON array describing every installed extension for the Android account
+/// toolbar's puzzle panel: identity, enabled state, icon, popup/options
+/// page, i18n messages and the manifest (for the popup shim's
+/// `chrome.runtime.getManifest()`). Popup/options paths are re-derived
+/// from `manifest.json` when the stored meta predates popup support, so
+/// extensions installed before this feature still open their popup.
+/// This reads the same `meta.json` + installed folders as the manager UI;
+/// there is no second source of truth.
+pub fn build_extension_panel_json(app_data_dir: &Path) -> String {
+  let root = extensions_root(app_data_dir);
+  let mut items: Vec<serde_json::Value> = Vec::new();
+  for meta in list_extensions(app_data_dir) {
+    let dir = root.join(&meta.id);
+    let manifest = read_extension_file(&dir, "manifest.json")
+      .and_then(|raw| parse_manifest_json(&raw).ok());
+    let popup_path = meta
+      .popup_path
+      .clone()
+      .or_else(|| manifest.as_ref().and_then(parse_popup_path));
+    let options_path = meta
+      .options_path
+      .clone()
+      .or_else(|| manifest.as_ref().and_then(parse_options_path));
+    let default_title = manifest.as_ref().and_then(parse_default_title);
+    // Cap the manifest handed to the popup shim; huge manifests (long
+    // web_accessible_resources lists etc.) fall back to the fields popup
+    // code realistically reads.
+    let manifest_value = match &manifest {
+      Some(value)
+        if serde_json::to_string(value).map(|s| s.len()).unwrap_or(usize::MAX)
+          <= 128 * 1024 =>
+      {
+        value.clone()
+      }
+      _ => serde_json::json!({
+        "name": meta.name,
+        "version": meta.version,
+        "description": meta.description,
+        "manifest_version": meta.manifest_version,
+      }),
+    };
+    items.push(serde_json::json!({
+      "id": meta.id,
+      "chromeId": meta.chrome_id,
+      "name": meta.name,
+      "version": meta.version,
+      "description": meta.description,
+      "enabled": meta.enabled,
+      "manifestVersion": meta.manifest_version,
+      "iconDataUrl": meta.icon_data_url,
+      "popupPath": popup_path,
+      "optionsPath": options_path,
+      "defaultTitle": default_title,
+      "hasContentScripts": !meta.content_scripts.is_empty(),
+      "contentScriptMatches": meta.content_scripts.iter()
+        .flat_map(|cs| cs.matches.iter().cloned()).collect::<Vec<_>>(),
+      "warnings": meta.warnings,
+      "messages": load_i18n_messages(&dir),
+      "manifest": manifest_value,
+    }));
+  }
+  serde_json::to_string(&items).unwrap_or_else(|_| "[]".to_string())
 }
 
 const EXTENSION_RUNTIME_JS: &str = r#"
@@ -1677,7 +1833,7 @@ const EXTENSION_RUNTIME_JS: &str = r#"
                 returned.then(done, () => done(undefined));
               }
             } catch (err) {
-              console.warn('[Muse Multi App extension]', ext.name, 'onMessage listener error', err);
+              console.warn('[Multi Muse extension]', ext.name, 'onMessage listener error', err);
             }
             if (settled) break;
           }
@@ -1701,7 +1857,7 @@ const EXTENSION_RUNTIME_JS: &str = r#"
       onInstalled: makeEvent(),
       onStartup: makeEvent(),
       connect() {
-        throw new Error('chrome.runtime.connect is not supported in the Muse Multi App WebView subset (no background worker)');
+        throw new Error('chrome.runtime.connect is not supported in the Multi Muse WebView subset (no background worker)');
       },
     };
     const messages = ext.messages || {};
@@ -1746,6 +1902,80 @@ const EXTENSION_RUNTIME_JS: &str = r#"
     return shim;
   }
 
+  // ---- Popup/options bridge (Android puzzle panel) ----
+  // The extension popup runs in its own dialog WebView; the native side
+  // forwards chrome.tabs.sendMessage / chrome.runtime.sendMessage and
+  // chrome.scripting.executeScript here by evaluating these helpers on
+  // the account page, then polls `root.responses[requestId]` (a JSON
+  // string) via evaluateJavascript's result callback. Responses are
+  // deleted by the poller; the timeout below only bounds memory when the
+  // popup was closed mid-flight.
+  root.responses = root.responses || Object.create(null);
+  function storePopupResponse(requestId, value) {
+    try {
+      root.responses[requestId] = JSON.stringify(value);
+    } catch (_) {
+      root.responses[requestId] = JSON.stringify({ ok: false, error: 'Response is not JSON-serializable' });
+    }
+    setTimeout(() => { delete root.responses[requestId]; }, 15000);
+  }
+  root.dispatchPopupMessage = function (extId, requestId, messageJson) {
+    const ext = EXTS.find((e) => e.id === extId);
+    const listeners = (ext && root.listeners[ext.id]) || [];
+    if (!ext || listeners.length === 0) {
+      storePopupResponse(requestId, { ok: true, hasListener: false, response: null });
+      return;
+    }
+    let message = null;
+    try { message = JSON.parse(messageJson); } catch (_) {}
+    const sender = { id: ext.chromeId || ext.id, url: location.href, tab: { id: 1, url: location.href, title: document.title } };
+    const shim = makeChrome(ext);
+    let settled = false;
+    const done = (response) => {
+      if (settled) return;
+      settled = true;
+      storePopupResponse(requestId, {
+        ok: true,
+        hasListener: true,
+        response: response === undefined ? null : response,
+      });
+    };
+    let keepOpen = false;
+    for (const listener of listeners.slice()) {
+      try {
+        const returned = withChrome(shim, () => listener(message, sender, done));
+        if (returned === true) keepOpen = true;
+        if (returned && typeof returned.then === 'function') {
+          keepOpen = true;
+          returned.then(done, () => done(undefined));
+        }
+      } catch (err) {
+        console.warn('[Multi Muse extension]', ext.name, 'popup onMessage listener error', err);
+      }
+      if (settled) break;
+    }
+    if (!settled && !keepOpen) done(undefined);
+  };
+  root.evalPopupCode = function (requestId, code) {
+    let result;
+    try {
+      // Global-scope eval: scripting.executeScript funcs/files run in the
+      // page world here (same subset limitation as content scripts).
+      result = (0, eval)(String(code));
+    } catch (err) {
+      storePopupResponse(requestId, { ok: false, error: String((err && err.message) || err) });
+      return;
+    }
+    if (result && typeof result.then === 'function') {
+      result.then(
+        (value) => storePopupResponse(requestId, { ok: true, result: value === undefined ? null : value }),
+        (err) => storePopupResponse(requestId, { ok: false, error: String((err && err.message) || err) })
+      );
+    } else {
+      storePopupResponse(requestId, { ok: true, result: result === undefined ? null : result });
+    }
+  };
+
   function runScript(ext, scriptIndex, script) {
     if (window.top !== window && !script.allFrames) return;
     let url;
@@ -1775,7 +2005,7 @@ const EXTENSION_RUNTIME_JS: &str = r#"
           }, { once: true });
         }
       } catch (err) {
-        console.warn('[Muse Multi App extension]', ext.name, css.path, err);
+        console.warn('[Multi Muse extension]', ext.name, css.path, err);
       }
     }
     const chromeShim = makeChrome(ext);
@@ -1785,7 +2015,7 @@ const EXTENSION_RUNTIME_JS: &str = r#"
           file.code + '\n//# sourceURL=maam-extension://' + ext.id + '/' + file.path);
         withChrome(chromeShim, () => fn(chromeShim, chromeShim));
       } catch (err) {
-        console.warn('[Muse Multi App extension]', ext.name, file.path, err);
+        console.warn('[Multi Muse extension]', ext.name, file.path, err);
       }
     }
   }
@@ -1821,7 +2051,7 @@ const EXTENSION_RUNTIME_JS: &str = r#"
     for (const ext of EXTS) {
       (ext.scripts || []).forEach((script, index) => {
         try { schedule(ext, index, script); } catch (err) {
-          console.warn('[Muse Multi App extension]', ext.name, err);
+          console.warn('[Multi Muse extension]', ext.name, err);
         }
       });
     }
@@ -1882,7 +2112,8 @@ mod tests {
           "name": "__MSG_appName__",
           "version": "1.2.3",
           "default_locale": "en",
-          "action": { "default_popup": "popup.html" },
+          "action": { "default_popup": "popup.html", "default_title": "Sample Popup" },
+          "options_ui": { "page": "options.html" },
           "background": { "service_worker": "bg.js" },
           "content_scripts": [{
             "matches": ["*://*.claude.ai/*"],
@@ -1894,6 +2125,8 @@ mod tests {
         }"#,
       ),
       ("content.js", "window.__sampleExt = true;"),
+      ("popup.html", "<html><body>popup</body></html>"),
+      ("options.html", "<html><body>options</body></html>"),
       ("content.css", "body { outline: 1px solid red; }"),
       (
         "_locales/en/messages.json",
@@ -1925,12 +2158,17 @@ mod tests {
       vec!["*://claude.ai/logout*".to_string()]
     );
     assert!(meta.warnings.contains(&"background_unsupported".to_string()));
-    assert!(meta.warnings.contains(&"popup_unsupported".to_string()));
+    // Popups open from the account toolbar puzzle panel now.
+    assert!(!meta.warnings.contains(&"popup_unsupported".to_string()));
+    assert_eq!(meta.popup_path.as_deref(), Some("popup.html"));
+    assert_eq!(meta.options_path.as_deref(), Some("options.html"));
     assert!(meta.chrome_id.is_none());
     let runtime = build_extension_runtime_js(&dir);
     assert!(runtime.contains("window.__sampleExt = true;"));
     assert!(runtime.contains("Hi $1"));
     assert!(runtime.contains("excludeMatches"));
+    assert!(runtime.contains("dispatchPopupMessage"));
+    assert!(runtime.contains("evalPopupCode"));
     let _ = std::fs::remove_dir_all(&dir);
   }
 
@@ -2048,6 +2286,83 @@ mod tests {
     .unwrap()
     .unwrap();
     assert_eq!(meta.name, "Sample Ext");
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn parses_popup_and_options_paths() {
+    let mv3: serde_json::Value = serde_json::json!({
+      "action": { "default_popup": "/ui/popup.html?x=1" },
+      "options_ui": { "page": "options.html" },
+      "options_page": "legacy.html"
+    });
+    assert_eq!(parse_popup_path(&mv3).as_deref(), Some("ui/popup.html"));
+    assert_eq!(parse_options_path(&mv3).as_deref(), Some("options.html"));
+    let mv2: serde_json::Value = serde_json::json!({
+      "browser_action": { "default_popup": "pop.html" },
+      "options_page": "opts.html"
+    });
+    assert_eq!(parse_popup_path(&mv2).as_deref(), Some("pop.html"));
+    assert_eq!(parse_options_path(&mv2).as_deref(), Some("opts.html"));
+    let page_action: serde_json::Value =
+      serde_json::json!({ "page_action": { "default_popup": "page.html" } });
+    assert_eq!(parse_popup_path(&page_action).as_deref(), Some("page.html"));
+    // Traversal / absolute URLs are refused, empty means no popup.
+    let evil: serde_json::Value = serde_json::json!({
+      "action": { "default_popup": "../secret.html" },
+      "browser_action": { "default_popup": "https://example.com/p.html" }
+    });
+    assert_eq!(parse_popup_path(&evil), None);
+    assert_eq!(parse_popup_path(&serde_json::json!({})), None);
+    assert_eq!(parse_options_path(&serde_json::json!({})), None);
+  }
+
+  #[test]
+  fn panel_json_derives_popup_for_legacy_meta() {
+    let dir = temp_dir("panel");
+    let meta = install_extension_package_bytes(&dir, "sample.zip", &sample_zip(), None).unwrap();
+    // Simulate a meta.json written before popup support existed.
+    let meta_path = extensions_root(&dir).join(&meta.id).join("meta.json");
+    let mut raw: serde_json::Value =
+      serde_json::from_str(&std::fs::read_to_string(&meta_path).unwrap()).unwrap();
+    raw.as_object_mut().unwrap().remove("popupPath");
+    raw.as_object_mut().unwrap().remove("optionsPath");
+    std::fs::write(&meta_path, raw.to_string()).unwrap();
+    let panel: serde_json::Value =
+      serde_json::from_str(&build_extension_panel_json(&dir)).unwrap();
+    let item = &panel.as_array().unwrap()[0];
+    assert_eq!(item["id"], meta.id);
+    assert_eq!(item["popupPath"], "popup.html");
+    assert_eq!(item["optionsPath"], "options.html");
+    assert_eq!(item["defaultTitle"], "Sample Popup");
+    assert_eq!(item["enabled"], true);
+    assert_eq!(item["hasContentScripts"], true);
+    assert_eq!(item["messages"]["appName"], "Sample Ext");
+    assert!(extensions_root_path(&dir).ends_with("browser-extensions"));
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn popup_only_extension_still_gets_runtime_dispatch() {
+    let dir = temp_dir("popup-only");
+    let zip = make_zip(&[
+      (
+        "manifest.json",
+        r#"{"manifest_version":3,"name":"Popup Only","version":"1.0","action":{"default_popup":"popup.html"}}"#,
+      ),
+      ("popup.html", "<html><body>hi</body></html>"),
+    ]);
+    let meta = install_extension_package_bytes(&dir, "popup.zip", &zip, None).unwrap();
+    assert!(meta.warnings.is_empty(), "{:?}", meta.warnings);
+    let runtime = build_extension_runtime_js(&dir);
+    assert!(runtime.contains("dispatchPopupMessage"));
+    assert!(runtime.contains("Popup Only"));
+    // Disabling removes it from the runtime payload entirely.
+    set_extension_enabled(&dir, &meta.id, false).unwrap();
+    assert!(build_extension_runtime_js(&dir).is_empty());
+    let panel: serde_json::Value =
+      serde_json::from_str(&build_extension_panel_json(&dir)).unwrap();
+    assert_eq!(panel.as_array().unwrap()[0]["enabled"], false);
     let _ = std::fs::remove_dir_all(&dir);
   }
 
