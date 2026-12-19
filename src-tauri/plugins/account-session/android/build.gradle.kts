@@ -64,7 +64,9 @@ android {
     }
 
     defaultConfig {
-        minSdk = 24
+        // GeckoView 162 AAR declares minSdk 26; a lower app/plugin
+        // minSdk fails manifest merger. Pixel 6 (API 31+) is unaffected.
+        minSdk = 26
         consumerProguardFiles("consumer-rules.pro")
     }
 
