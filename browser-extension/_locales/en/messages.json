@@ -1,11 +1,11 @@
 {
   "extName": {
-    "message": "Muse Multi App Browser Companion"
+    "message": "Multi Muse Browser Companion"
   },
   "extDesc": {
-    "message": "Connect to local Muse Multi App Desktop so Muse, Hark, Cue, Dot, Xiaodou and custom models can safely read pages and automate Chrome."
+    "message": "Connect to local Multi Muse Desktop so Muse, Hark, Cue, Dot, Xiaodou and custom models can safely read pages and automate Chrome."
   },
   "actionTitle": {
-    "message": "Open Muse Multi App Side Panel"
+    "message": "Open Multi Muse Side Panel"
   }
 }
