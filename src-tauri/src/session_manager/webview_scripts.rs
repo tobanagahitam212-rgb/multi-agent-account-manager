@@ -345,6 +345,8 @@ pub(super) const WEBVIEW_AUTO_APPROVE_WATCHER_JS: &str = r#"      if (!window.__
           const role = (b.getAttribute('role') || '').toLowerCase();
           if (role === 'tab' || role === 'switch' || role === 'menuitem' || role === 'menuitemcheckbox' || role === 'menuitemradio') return false;
           if (b.hasAttribute('aria-pressed') || b.hasAttribute('aria-selected')) return false;
+          if (b.hasAttribute('aria-haspopup') || b.hasAttribute('aria-controls')) return false;
+          if (b.closest && b.closest('[role="tablist"], [role="menu"], [role="menubar"], [data-testid*="review" i], [class*="review-panel" i], [class*="status-panel" i]')) return false;
           if (b.closest && b.closest('nav, aside, header, [role="tablist"], [data-hatch-status-panel-card]')) return false;
           if (b.closest && (b.closest('[data-dh-pill]') || b.closest('[data-dh-desktop-card]'))) return false;
           return isElVisible(b);
@@ -429,8 +431,8 @@ pub(super) const WEBVIEW_AUTO_APPROVE_WATCHER_JS: &str = r#"      if (!window.__
                     const allShortAmbiguous = approveBtns.length > 0 && approveBtns.every((x) => SHORT_AMBIGUOUS_BTN_RE.test(getBtnLabel(x)));
                     const promptMatched = PROMPT_RE.test(txt);
                     const contextOk = allShortAmbiguous
-                      ? (hasReject || (isModal && promptMatched))
-                      : (hasReject || (isModal && promptMatched) || (promptMatched && txt.length < 1800));
+                      ? (isModal && (hasReject || promptMatched))
+                      : (hasReject || (isModal && promptMatched));
                     if (approveBtns.length > 0 && contextOk) {
                       const cand = { box: cur, approveBtns, text: txt };
                       if (isModal) {
@@ -444,6 +446,11 @@ pub(super) const WEBVIEW_AUTO_APPROVE_WATCHER_JS: &str = r#"      if (!window.__
                 cur = cur.parentElement;
               }
               const chosen = bestModal || bestFallback;
+              const blockingDialogOpen = visibleDialogs.some((d) => {
+                const dt = (d.textContent || '');
+                return /设置|邀请成员|邀请好友|settings|invite/i.test(dt) && !(chosen && d.contains(chosen.box));
+              });
+              if (blockingDialogOpen && !(chosen && visibleDialogs.some((d) => d.contains(chosen.box)))) continue;
               if (chosen && !seenBoxes.has(chosen.box)) {
                 const picked = pickPreferredApproveBtn(chosen.approveBtns);
                 if (picked) {
@@ -477,7 +484,7 @@ pub(super) const WEBVIEW_AUTO_APPROVE_WATCHER_JS: &str = r#"      if (!window.__
           let clickedAny = false;
           for (const target of targets) {
             const last = clickedAt.get(target.button) || 0;
-            if (now - last < 1500) continue;
+            if (now - last < 10000) continue;
             clickedAt.set(target.button, now);
             lastAutoApproveClickMs = now;
             dispatchApproveClick(target.button);
