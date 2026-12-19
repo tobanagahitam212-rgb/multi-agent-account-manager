@@ -3783,6 +3783,47 @@ impl SessionManager {
           self.emit_snapshot(app, &snap);
         }
       }
+      MobileSessionEvent::ExternalAuthReturned {
+        provider_id,
+        uuid,
+        switch_seq,
+        view_instance_id,
+        auth_host,
+        connector_slug,
+      } => {
+        // Return from a connector/OAuth external tab. Refresh the
+        // originating account's status so the manager reflects the
+        // post-connect state; this does not claim the connector is
+        // Connected — that proof stays with the Android verification.
+        eprintln!(
+          "[connector] external auth returned provider={provider_id} slug={} host={}",
+          connector_slug.as_deref().unwrap_or("-"),
+          auth_host.as_deref().unwrap_or("-"),
+        );
+        let active_key_opt = {
+          let locked = self.inner.lock().await;
+          locked
+            .active_slot
+            .as_ref()
+            .filter(|s| {
+              s.switch_seq == switch_seq
+                && s.view_instance_id == view_instance_id
+                && s.account_key.uuid == uuid
+            })
+            .map(|s| s.account_key.clone())
+        };
+        if let Some(ak) = active_key_opt {
+          let mgr_ret = Arc::clone(self);
+          let app_ret = app.clone();
+          tauri::async_runtime::spawn(async move {
+            let _ = mgr_ret
+              .refresh_lightweight_account_status(&app_ret, ak, true)
+              .await;
+          });
+        } else {
+          self.emit_current_snapshot(app).await;
+        }
+      }
       MobileSessionEvent::OAuthCallback { url } => {
         let trimmed = url.trim().to_string();
         if let Some(payload) = crate::protocol_hark::parse_hark_callback_url(&trimmed) {

@@ -2883,14 +2883,26 @@ impl SessionManager {
       let app_clone = app.clone();
       let channel = tauri::ipc::Channel::new(move |body| {
         if let tauri::ipc::InvokeResponseBody::Json(raw_json) = body {
-          if let Ok(evt) =
-            serde_json::from_str::<crate::platform::mobile::MobileSessionEvent>(&raw_json)
-          {
-            let mgr_inner = Arc::clone(&mgr);
-            let app_inner = app_clone.clone();
-            tauri::async_runtime::spawn(async move {
-              mgr_inner.handle_mobile_event(&app_inner, evt).await;
-            });
+          match serde_json::from_str::<crate::platform::mobile::MobileSessionEvent>(&raw_json) {
+            Ok(evt) => {
+              let mgr_inner = Arc::clone(&mgr);
+              let app_inner = app_clone.clone();
+              tauri::async_runtime::spawn(async move {
+                mgr_inner.handle_mobile_event(&app_inner, evt).await;
+              });
+            }
+            Err(err) => {
+              // Never drop a mobile event silently: an unknown kind
+              // (e.g. externalAuthReturned before it had a variant)
+              // once made connector returns invisible to the manager.
+              // Log only the kind + error, never the payload (URLs may
+              // carry OAuth parameters).
+              let kind = serde_json::from_str::<serde_json::Value>(&raw_json)
+                .ok()
+                .and_then(|v| v.get("kind").and_then(|k| k.as_str()).map(str::to_string))
+                .unwrap_or_else(|| "<unparseable>".to_string());
+              eprintln!("[mobile-event] dropped unknown event kind={kind}: {err}");
+            }
           }
         }
         Ok(())
