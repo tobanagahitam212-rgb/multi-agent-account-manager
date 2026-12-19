@@ -55,6 +55,7 @@ private struct OpenSessionArgs: Decodable {
   let viewInstanceId: UInt64
   let isColdStart: Bool
   let desktopBridgeScript: String?
+  let extensionScript: String?
 }
 
 private struct EvalJsArgs: Decodable {
@@ -433,7 +434,8 @@ public class AccountSessionPlugin: Plugin {
         switchSeq: args.switchSeq,
         viewInstanceId: args.viewInstanceId,
         isColdStart: args.isColdStart,
-        desktopBridgeScript: args.desktopBridgeScript
+        desktopBridgeScript: args.desktopBridgeScript,
+        extensionScript: args.extensionScript
       )
       guard let parsedUuid = UUID(uuidString: spec.uuid) else {
         invoke.reject(AccountSessionLanguage.text("账号资料 UUID 无效", "Invalid account profile UUID"))

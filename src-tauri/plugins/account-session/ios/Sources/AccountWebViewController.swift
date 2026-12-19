@@ -19,6 +19,7 @@ struct MobileAccountSessionSpec {
   let viewInstanceId: UInt64
   let isColdStart: Bool
   let desktopBridgeScript: String?
+  let extensionScript: String?
 }
 
 private final class WeakScriptMessageProxy: NSObject, WKScriptMessageHandler {
@@ -745,6 +746,13 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     if let bridgeScript = spec.desktopBridgeScript, !bridgeScript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
       config.userContentController.addUserScript(
         WKUserScript(source: bridgeScript, injectionTime: .atDocumentEnd, forMainFrameOnly: true)
+      )
+    }
+    // Browser-extension content scripts at document start (all frames;
+    // the runtime enforces match patterns and all_frames itself).
+    if let extScript = spec.extensionScript, !extScript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      config.userContentController.addUserScript(
+        WKUserScript(source: extScript, injectionTime: .atDocumentStart, forMainFrameOnly: false)
       )
     }
 
