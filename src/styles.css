@@ -15479,3 +15479,411 @@ body.wx-split-dragging {
   overflow-y: auto;
   padding-right: 4px;
 }
+
+/* ---------------------------------------------------------------------------
+   UI polish layer: precise toggles/buttons, smooth + light motion.
+   Visual language, colors, and font stay with the source app; this layer only
+   normalizes geometry, hit areas, alignment, and motion cost.
+   --------------------------------------------------------------------------- */
+:root {
+  --ui-radius-sm: 8px;
+  --ui-radius-md: 10px;
+  --ui-radius-lg: 14px;
+  --ui-control-h: 40px;
+  --ui-touch-h: 44px;
+  --ui-switch-w: 46px;
+  --ui-switch-h: 28px;
+  --ui-switch-knob: 22px;
+  --ui-ease: cubic-bezier(0.22, 0.61, 0.36, 1);
+  --ui-dur-fast: 120ms;
+  --ui-dur: 180ms;
+  --ui-focus-ring: 0 0 0 3px var(--primary-soft);
+  --ui-shadow-card: 0 4px 14px rgba(15, 23, 42, 0.07);
+  --ui-shadow-menu: 0 8px 22px rgba(15, 23, 42, 0.12);
+}
+
+/* One switch everywhere (Auto Approval, Change Location, Browser Extensions,
+   settings, MCP, filters). The native checkbox stays for semantics/events;
+   only its rendering becomes a precise switch with a 48x44 touch area. */
+.setting-checkbox {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  flex: 0 0 auto;
+  width: 48px;
+  height: var(--ui-touch-h);
+  margin: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  vertical-align: middle;
+  -webkit-tap-highlight-color: transparent;
+}
+.setting-checkbox::before {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: var(--ui-switch-w);
+  height: var(--ui-switch-h);
+  transform: translate(-50%, -50%);
+  border-radius: 999px;
+  background: #cbd5e1;
+  box-shadow: inset 0 0 0 1px rgba(15, 23, 42, 0.08);
+  transition: background-color var(--ui-dur) var(--ui-ease);
+}
+.setting-checkbox::after {
+  content: "";
+  position: absolute;
+  left: calc(50% - var(--ui-switch-w) / 2 + 3px);
+  top: 50%;
+  width: var(--ui-switch-knob);
+  height: var(--ui-switch-knob);
+  transform: translateY(-50%);
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.22);
+  transition: transform var(--ui-dur) var(--ui-ease);
+}
+.setting-checkbox:checked::before {
+  background: var(--primary);
+  box-shadow: inset 0 0 0 1px rgba(0, 84, 189, 0.35);
+}
+.setting-checkbox:checked::after {
+  transform: translate(calc(var(--ui-switch-w) - var(--ui-switch-knob) - 6px), -50%);
+}
+.setting-checkbox:active::after {
+  transform: translateY(-50%) scale(0.94);
+}
+.setting-checkbox:checked:active::after {
+  transform: translate(calc(var(--ui-switch-w) - var(--ui-switch-knob) - 6px), -50%) scale(0.94);
+}
+.setting-checkbox:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+:root[data-theme="dark"] .setting-checkbox::before {
+  background: #475569;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.1);
+}
+:root[data-theme="dark"] .setting-checkbox:checked::before {
+  background: var(--primary);
+}
+
+/* Rows that carry a switch: label and switch share one center line, same
+   padding/radius everywhere, whole row stays tappable. */
+.setting-row,
+.filter-cfg-row {
+  min-height: 56px;
+  padding: 6px 8px 6px 12px;
+  gap: 12px;
+  border-radius: var(--ui-radius-md);
+  align-items: center;
+}
+.setting-label {
+  line-height: 1.35;
+}
+.me-cell {
+  min-height: 56px;
+  padding: 8px 10px 8px 14px;
+  gap: 12px;
+  align-items: center;
+  transition: background-color var(--ui-dur-fast) var(--ui-ease);
+}
+.wx-mobile .me-cell {
+  min-height: 58px;
+  padding: 8px 12px 8px 16px;
+}
+.me-cell-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+}
+.me-cell-label {
+  line-height: 1.3;
+}
+.me-cell-sub {
+  line-height: 1.35;
+}
+.me-cell-arrow {
+  width: 20px;
+  text-align: center;
+}
+.browser-ext-item {
+  align-items: center;
+}
+
+/* Buttons: one geometry for primary/secondary/danger, precise press feedback
+   via transform only (no layout work), visible keyboard focus. */
+.btn,
+.icon-btn {
+  min-height: var(--ui-control-h);
+  height: auto;
+  padding: 0 16px;
+  border-radius: var(--ui-radius-sm);
+  line-height: 1.2;
+  transition:
+    background-color var(--ui-dur-fast) var(--ui-ease),
+    border-color var(--ui-dur-fast) var(--ui-ease),
+    color var(--ui-dur-fast) var(--ui-ease),
+    transform var(--ui-dur-fast) var(--ui-ease),
+    opacity var(--ui-dur-fast) var(--ui-ease);
+  -webkit-tap-highlight-color: transparent;
+}
+.btn:active:not(:disabled),
+.icon-btn:active:not(:disabled),
+.mini-btn:active:not(:disabled),
+.notify-preset-btn:active:not(:disabled) {
+  transform: scale(0.98);
+}
+.btn.primary,
+.icon-btn.primary {
+  box-shadow: 0 1px 4px rgba(0, 100, 224, 0.16);
+}
+.mini-btn {
+  min-height: 36px;
+  padding: 0 12px;
+  border-radius: var(--ui-radius-sm);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  line-height: 1.2;
+  transition:
+    background-color var(--ui-dur-fast) var(--ui-ease),
+    border-color var(--ui-dur-fast) var(--ui-ease),
+    color var(--ui-dur-fast) var(--ui-ease),
+    transform var(--ui-dur-fast) var(--ui-ease);
+  -webkit-tap-highlight-color: transparent;
+}
+.mini-test-btn {
+  min-height: var(--ui-control-h);
+  height: auto;
+}
+.notify-preset-btn {
+  min-height: 36px;
+  padding: 0 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.ghost-icon-btn,
+.wx-plus-btn {
+  width: 36px;
+  height: 36px;
+  flex: 0 0 36px;
+  border-radius: var(--ui-radius-sm);
+  transition:
+    background-color var(--ui-dur-fast) var(--ui-ease),
+    border-color var(--ui-dur-fast) var(--ui-ease),
+    color var(--ui-dur-fast) var(--ui-ease),
+    transform var(--ui-dur-fast) var(--ui-ease);
+  -webkit-tap-highlight-color: transparent;
+}
+.ghost-icon-btn:active,
+.wx-plus-btn:active {
+  transform: scale(0.96);
+}
+.action-icon-btn {
+  width: 32px;
+  height: 32px;
+  border-radius: 7px;
+  transition:
+    background-color var(--ui-dur-fast) var(--ui-ease),
+    color var(--ui-dur-fast) var(--ui-ease),
+    opacity var(--ui-dur-fast) var(--ui-ease),
+    transform var(--ui-dur-fast) var(--ui-ease);
+  -webkit-tap-highlight-color: transparent;
+}
+.action-icon-btn:active {
+  transform: scale(0.94);
+}
+.modal-footer {
+  gap: 10px;
+  align-items: center;
+}
+.modal-footer .btn {
+  min-height: var(--ui-touch-h);
+  min-width: 88px;
+  padding: 0 18px;
+}
+.modal-input {
+  min-height: var(--ui-touch-h);
+  height: auto;
+  padding: 10px 12px;
+  border-radius: var(--ui-radius-md);
+  line-height: 1.35;
+}
+.modal-check-row {
+  min-height: var(--ui-touch-h);
+  align-items: center;
+  gap: 10px;
+  margin: 0;
+  padding: 2px 0;
+}
+.modal-check-row input[type="checkbox"]:not(.setting-checkbox) {
+  width: 20px;
+  height: 20px;
+  margin: 0;
+  flex-shrink: 0;
+  accent-color: var(--primary);
+}
+
+/* Touch-first shells: important controls get the full 44px. */
+.mobile-shell .btn,
+.mobile-shell .icon-btn,
+.mobile-shell .mini-btn,
+.wx-mobile .btn,
+.wx-mobile .icon-btn,
+.wx-mobile .mini-btn {
+  min-height: var(--ui-touch-h);
+}
+.mobile-shell .ghost-icon-btn,
+.mobile-shell .wx-plus-btn,
+.wx-mobile .ghost-icon-btn,
+.wx-mobile .wx-plus-btn {
+  width: var(--ui-touch-h);
+  height: var(--ui-touch-h);
+  flex-basis: var(--ui-touch-h);
+}
+.mobile-shell .action-icon-btn,
+.wx-mobile .action-icon-btn {
+  width: 36px;
+  height: 36px;
+}
+
+/* Menus (+ menu, quick menu): even rows, aligned icons, light shadow. */
+.mobile-quick-menu,
+.wx-plus-menu {
+  padding: 6px;
+  border-radius: var(--ui-radius-lg);
+  box-shadow: var(--ui-shadow-menu);
+  animation: maam-fade-in var(--ui-dur) var(--ui-ease);
+}
+.wx-plus-menu {
+  border-radius: var(--ui-radius-md);
+}
+.mobile-quick-item,
+.wx-plus-item {
+  min-height: var(--ui-touch-h);
+  padding: 8px 12px;
+  gap: 11px;
+  border-radius: var(--ui-radius-md);
+  line-height: 1.3;
+  transition: background-color var(--ui-dur-fast) var(--ui-ease);
+  -webkit-tap-highlight-color: transparent;
+}
+.wx-plus-item {
+  min-height: 40px;
+  border-radius: var(--ui-radius-sm);
+}
+.mobile-quick-logo,
+.wx-plus-logo {
+  width: 20px;
+  height: 20px;
+  flex: 0 0 20px;
+}
+.wx-plus-icon {
+  width: 20px;
+  height: 20px;
+  flex: 0 0 20px;
+}
+
+/* Dialogs: no heavy backdrop blur on Android WebView, lighter shadow,
+   transform/opacity-only entrance. */
+.inline-modal {
+  background: rgba(248, 250, 252, 0.92);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+.inline-modal.animate-in {
+  animation: maam-fade-in var(--ui-dur) var(--ui-ease);
+}
+.modal-card {
+  border-radius: var(--ui-radius-lg);
+  padding: 18px;
+  gap: 12px;
+  box-shadow: var(--ui-shadow-card);
+}
+:root[data-theme="dark"] .inline-modal {
+  background: rgba(15, 23, 42, 0.92);
+}
+:root[data-theme="dark"] .modal-card {
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+}
+
+/* Account list: steady rows, no shadow growth on hover (paint cost). */
+.account-row {
+  padding: 9px 11px;
+  border-radius: var(--ui-radius-md);
+  box-shadow: none;
+  transition:
+    background-color var(--ui-dur-fast) var(--ui-ease),
+    border-color var(--ui-dur-fast) var(--ui-ease);
+}
+.account-row:hover,
+.account-row.active,
+.account-row.alert-extra.active,
+.account-row.alert-low.active,
+.account-row.alert-critical.active {
+  box-shadow: none;
+}
+.account-header {
+  min-height: 36px;
+  gap: 10px;
+}
+.rail-btn {
+  min-height: 56px;
+  border-radius: var(--ui-radius-md);
+}
+.rail-brand-img {
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.1);
+}
+.rail-btn.active .rail-logo-box {
+  box-shadow: none;
+}
+
+/* Visible keyboard focus on every interactive element. */
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+[tabindex]:focus-visible,
+.me-cell:focus-visible,
+.account-row:focus-visible,
+.mobile-quick-item:focus-visible,
+.wx-plus-item:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+.setting-checkbox:focus-visible {
+  outline: none;
+}
+.setting-checkbox:focus-visible::before {
+  box-shadow: var(--ui-focus-ring), inset 0 0 0 1px rgba(15, 23, 42, 0.08);
+}
+.modal-input:focus {
+  box-shadow: var(--ui-focus-ring);
+}
+
+/* Reduced motion: system preference and the app's own toggle both win. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+:root[data-reduce-motion="true"] *,
+:root[data-reduce-motion="true"] *::before,
+:root[data-reduce-motion="true"] *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
+}
