@@ -289,10 +289,14 @@ jobs:
               # Tauri's generated settings may omit the block entirely.
               # Append it at EOF so pluginManagement (which must stay
               # first) and include statements are left untouched.
+              # PREFER_SETTINGS (not FAIL_ON_PROJECT_REPOS): Tauri's
+              # generated build.gradle adds project google(), which
+              # FAIL_ON_PROJECT_REPOS rejects; settings repos must win
+              # so Mozilla is used, project repos ignored silently.
               if settings.suffix == ".kts":
                   block = (
                       "\ndependencyResolutionManagement {\n"
-                      "    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)\n"
+                      "    repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)\n"
                       "    repositories {\n"
                       "        google()\n"
                       "        mavenCentral()\n"
@@ -303,7 +307,7 @@ jobs:
               else:
                   block = (
                       "\ndependencyResolutionManagement {\n"
-                      "    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)\n"
+                      "    repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)\n"
                       "    repositories {\n"
                       "        google()\n"
                       "        mavenCentral()\n"
@@ -319,8 +323,28 @@ jobs:
               settings.write_text(txt, encoding="utf-8")
               print(f"dependencyResolutionManagement added with Mozilla Maven repo in {settings}")
               sys.exit(0)
+          # Tauri's generated build.gradle files add project repositories
+          # (google()). FAIL_ON_PROJECT_REPOS errors on those, and the
+          # Gradle default PREFER_PROJECT would ignore the settings
+          # repositories (including Mozilla) entirely. Force
+          # PREFER_SETTINGS: settings repositories win, project
+          # repositories are ignored without error.
+          drm_end = txt.find("\n}", drm)
+          segment = txt[drm:] if drm_end < 0 else txt[drm:drm_end]
+          if "RepositoriesMode.PREFER_SETTINGS" not in segment:
+              fixed = re.sub(
+                  r"repositoriesMode(?:\.set\(|\s*=\s*)RepositoriesMode\.(?:FAIL_ON_PROJECT_REPOS|PREFER_PROJECT)(\))?",
+                  r"repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)",
+                  segment, count=1)
+              if fixed == segment:
+                  brace = segment.find("{")
+                  fixed = (segment[:brace + 1]
+                           + "\n    repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)"
+                           + segment[brace + 1:])
+              txt = txt[:drm] + fixed + ("" if drm_end < 0 else txt[drm_end:])
           if "maven.mozilla.org" in txt[drm:]:
-              print(f"Mozilla Maven repo already registered in {settings}")
+              settings.write_text(txt, encoding="utf-8")
+              print(f"Mozilla Maven repo already registered in {settings} (PREFER_SETTINGS)")
               sys.exit(0)
           m = re.search(r"repositories\s*\{", txt[drm:])
           if not m:
