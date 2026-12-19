@@ -262,6 +262,20 @@ jobs:
                   }
               }
           }
+          // GeckoView 162 pulls kotlin-stdlib 2.4.21 (metadata 2.4.0);
+          // the generated project compiles with Kotlin 2.2.0 (reads up
+          // to 2.3.0), so every module's compile classpath is pinned
+          // to the compiler's stdlib. Runtime classpaths are untouched
+          // and still resolve 2.4.21 for GeckoView itself.
+          allprojects {
+              configurations.configureEach {
+                  if (name.endsWith("CompileClasspath")) {
+                      resolutionStrategy {
+                          force("org.jetbrains.kotlin:kotlin-stdlib:2.2.21")
+                      }
+                  }
+              }
+          }
           settingsEvaluated {
               dependencyResolutionManagement {
                   repositories {
