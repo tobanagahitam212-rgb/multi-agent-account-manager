@@ -315,6 +315,79 @@ const TIMEZONE_PRESETS: Array<{ label: string; value: string }> = [
   { label: "UTC", value: "UTC" },
 ];
 
+// CLI/MCP argument parser honoring quotes: --flag "two words" 'x y'
+// a\ b all stay single arguments; formatShellArgs is its inverse for
+// editing existing args without losing embedded spaces.
+function parseShellArgs(raw: string): string[] {
+  const out: string[] = [];
+  let cur = "";
+  let has = false;
+  let quote: string | null = null;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+      else if (ch === "\\" && quote === '"' && i + 1 < raw.length) {
+        cur += raw[i + 1];
+        i += 1;
+      } else cur += ch;
+      has = true;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+      has = true;
+    } else if (ch === "\\" && i + 1 < raw.length) {
+      cur += raw[i + 1];
+      i += 1;
+      has = true;
+    } else if (/\s/.test(ch)) {
+      if (has) {
+        out.push(cur);
+        cur = "";
+        has = false;
+      }
+    } else {
+      cur += ch;
+      has = true;
+    }
+  }
+  if (has) out.push(cur);
+  return out;
+}
+
+function formatShellArgs(args: string[]): string {
+  return args
+    .map((a) =>
+      a === "" || /[\s"'\\]/.test(a)
+        ? `"${a.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`
+        : a
+    )
+    .join(" ");
+}
+
+// Normalized comparison key for custom-site entry URLs; mirrors
+// providers::normalize_entry_url_key in Rust.
+function normalizeEntryUrlKey(raw: string): string | null {
+  let url: URL;
+  try {
+    url = new URL(raw.trim());
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "https:" || !url.hostname) return null;
+  const host = url.hostname.toLowerCase().replace(/\.+$/, "");
+  const port = url.port && url.port !== "443" ? `:${url.port}` : "";
+  const path = url.pathname.replace(/\/+$/, "");
+  return `https://${host}${port}${path}${url.search}`;
+}
+
+function entryUrlHostname(raw: string): string {
+  try {
+    return new URL(raw.trim()).hostname.toLowerCase().replace(/\.+$/, "");
+  } catch {
+    return "";
+  }
+}
+
 type ProxyPoolNodeTestResult = {
   nodeId?: string;
   proxy: string;
@@ -569,6 +642,10 @@ type ModalMode =
       mapCenterLat?: number;
       mapCenterLng?: number;
       mockActive?: boolean;
+      mockMoving?: boolean;
+      mockBearingDeg?: number;
+      mockLatitude?: number;
+      mockLongitude?: number;
       moveSpeedDraft?: string;
       tilesOffline?: boolean;
       mockStatus?: string;
@@ -731,6 +808,9 @@ type ModalMode =
   | {
       kind: "custom-provider";
       autoDetect?: boolean;
+      manualName?: boolean;
+      manualShortName?: boolean;
+      manualHosts?: boolean;
       nameDraft: string;
       shortNameDraft: string;
       entryUrlDraft: string;
@@ -2302,7 +2382,9 @@ function detectAgentFromUrl(raw: string): AutoDetectResult | null {
       return {
         name: entry.name,
         shortName: entry.shortName,
-        entryUrl: url.toString(),
+        // Known agent: always the catalog entry, not whatever deep
+        // link the user pasted (which also broke dedupe).
+        entryUrl: entry.entryUrl,
         allowedHosts: entry.allowedHosts,
         hostname,
         builtinProviderId: entry.builtinProviderId,
@@ -2814,6 +2896,8 @@ function clearHoverPrewarmTimer(): void {
 }
 
 let modal: ModalMode = { kind: "none" };
+let fakeLocationPollTimer: number | null = null;
+let fakeLocationPollOwner: object | null = null;
 let modalReturnStack: ModalMode[] = [];
 let optimisticSwitching: AccountKey | null = null;
 let busy = false;
@@ -8835,7 +8919,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <div class="sync-section-title">${tHtml("WebDAV 私有云配置")}</div>
             <div class="modal-hint">${tHtml("支持坚果云、Nextcloud、AList / OpenList、NAS 等标准 WebDAV，所有数据均在本机 AES-256-GCM 端到端加密后上传。")}</div>
             ${providerTabsHtml}
-            <input id="sync-webdav-url" class="modal-input" maxlength="512" placeholder="${tHtml("WebDAV 地址（如 https://dav.jianguoyun.com/dav/diehao/）")}" value="${escapeHtml(modal.webdavUrlDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />
+            <input id="sync-webdav-url" class="modal-input" maxlength="512" placeholder="${tHtml("WebDAV 地址（如 https://dav.jianguoyun.com/dav/multi-muse/）")}" value="${escapeHtml(modal.webdavUrlDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />
             <div class="sync-inline-row">
               <input id="sync-webdav-user" class="modal-input" maxlength="128" placeholder="${tHtml("用户名 / 邮箱")}" value="${escapeHtml(modal.webdavUserDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />
               <input id="sync-webdav-pass" class="modal-input" type="password" maxlength="256" placeholder="${tHtml("应用密码")}" value="${escapeHtml(modal.webdavPassDraft)}" autocomplete="off" ${busyAny ? "disabled" : ""} />
@@ -10943,10 +11027,13 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const eModal = modal;
     const saving = Boolean(eModal.saving);
     const agents = state.externalAgents ?? [];
-    const presetsHtml = EXTERNAL_AGENT_PRESETS.map(
-      (p, idx) =>
-        `<button class="skill-preset-chip" data-ext-preset-idx="${idx}" type="button" ${saving ? "disabled" : ""}>+ ${escapeHtml(t(p.label))}</button>`
-    ).join("");
+    const presetsHtml = EXTERNAL_AGENT_PRESETS.map((p, idx) => ({ p, idx }))
+      .filter(({ p }) => !isMobilePlatform(state.platform) || p.kind !== "local_cli")
+      .map(
+        ({ p, idx }) =>
+          `<button class="skill-preset-chip" data-ext-preset-idx="${idx}" type="button" ${saving ? "disabled" : ""}>+ ${escapeHtml(t(p.label))}</button>`
+      )
+      .join("");
     const listHtml =
       agents.length === 0
         ? `<div class="group-picker-empty">${tHtml("暂未配置 API 或本地 CLI 成员，可点击下方预设或手动添加。")}</div>`
@@ -11044,7 +11131,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               <span class="skill-editor-title">${eModal.editingId ? t("编辑成员") : t("新增直连成员")}</span>
               <div class="ext-kind-switch">
                 <button class="mini-btn ${eModal.formKind === "openai_api" ? "primary-text" : ""}" data-ext-kind="openai_api" type="button" ${saving ? "disabled" : ""}>OpenAI API</button>
-                <button class="mini-btn ${eModal.formKind === "local_cli" ? "primary-text" : ""}" data-ext-kind="local_cli" type="button" ${saving ? "disabled" : ""}>${tHtml("本地 CLI")}</button>
+                ${isDesktop ? `<button class="mini-btn ${eModal.formKind === "local_cli" ? "primary-text" : ""}" data-ext-kind="local_cli" type="button" ${saving ? "disabled" : ""}>${tHtml("本地 CLI")}</button>` : `<span class="mini-btn" aria-disabled="true" title="${tHtml("CLI lokal hanya tersedia di desktop")}">${tHtml("本地 CLI")} · ${tHtml("hanya desktop")}</span>`}
               </div>
             </div>
             <input id="ext-agent-name-input" class="modal-input" maxlength="40" placeholder="${tHtml("群聊显示名称（如：GPT-4o / Claude-Code / DeepSeek）")}" value="${escapeHtml(eModal.nameDraft)}" ${saving ? "disabled" : ""} />
@@ -11554,7 +11641,11 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                           ? `<div class="tpl-preview">${escapeHtml(item.description)}</div>`
                           : ""
                       }
-                      <div class="tpl-preview">${escapeHtml(t("{0} 个内容脚本", item.contentScripts.length))}</div>
+                      ${
+                        item.manifestVersion > 0
+                          ? `<div class="tpl-preview">${escapeHtml(t("{0} 个内容脚本", item.contentScripts.length))}</div>`
+                          : `<div class="tpl-preview">${escapeHtml(t("Ekstensi GeckoView \u00b7 detail manifest tidak tersedia dari runtime"))}</div>`
+                      }
                       ${
                         item.popupPath || item.optionsPath
                           ? `<div class="tpl-preview">${escapeHtml([item.popupPath ? t("Popup: {0}", item.popupPath) : "", item.optionsPath ? t("Options: {0}", item.optionsPath) : ""].filter(Boolean).join(" · "))}</div>`
@@ -11618,10 +11709,10 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <div class="modal-hint">${tHtml("虚拟定位说明")}</div>
           ${fl.error ? `<div class="modal-hint error-hint">${escapeHtml(tBackend(fl.error))}</div>` : ""}
           ${fl.notice ? `<div class="modal-hint">${escapeHtml(tBackend(fl.notice))}</div>` : ""}
-          ${(() => { const saved = currentFakeLocation(); return `
-          <div class="fake-map-status ${saved.enabled ? "is-on" : ""}" id="fake-location-status">
+          ${(() => { const saved = currentFakeLocation(); const realActive = fl.mockActive ?? saved.enabled; const liveLat = realActive && typeof fl.mockLatitude === "number" ? fl.mockLatitude.toFixed(6) : saved.enabled ? String(saved.latitudeE6 / 1e6) : fl.latitudeDraft; const liveLng = realActive && typeof fl.mockLongitude === "number" ? fl.mockLongitude.toFixed(6) : saved.enabled ? String(saved.longitudeE6 / 1e6) : fl.longitudeDraft; return `
+          <div class="fake-map-status ${realActive ? "is-on" : ""}" id="fake-location-status">
             <span class="fake-map-status-dot" aria-hidden="true"></span>
-            <span id="fake-location-status-text">${escapeHtml(saved.enabled ? t("Mock GPS aktif") : t("Mock GPS berhenti"))} — ${escapeHtml(saved.enabled ? saved.label : fl.label)} (${escapeHtml(saved.enabled ? String(saved.latitudeE6 / 1e6) : fl.latitudeDraft)}, ${escapeHtml(saved.enabled ? String(saved.longitudeE6 / 1e6) : fl.longitudeDraft)})</span>
+            <span id="fake-location-status-text">${escapeHtml(realActive ? t("Mock GPS aktif") : t("Mock GPS berhenti"))} — ${escapeHtml(saved.enabled ? saved.label : fl.label)} (${escapeHtml(liveLat)}, ${escapeHtml(liveLng)})${fl.mockMoving ? ` · ${escapeHtml(t("bergerak"))}` : ""}</span>
           </div>`; })()}
           <label class="ai-note-toggle-row ${fl.enabled ? "is-on" : ""}">
             <span class="ai-note-toggle-text">
@@ -15055,17 +15146,22 @@ async function openBrainModal(initialTab: "model" | "computer" | "mcp" | "gatewa
   await setModal(targetModal);
   if (!isMobilePlatform(snapshot?.platform)) {
     try {
-      const [perms, queueSt, mcpSt, gwSt] = await Promise.all([
+      // Queue status is fetched separately: its failure (e.g. ACL or
+      // desktop-only backend) must not take down the other statuses.
+      const queuePromise = invoke<DesktopQueueStatus>(
+        "get_desktop_queue_status"
+      ).catch(() => null);
+      const [perms, mcpSt, gwSt] = await Promise.all([
         invoke<DesktopPermissionStatus>("check_desktop_control_permissions"),
-        invoke<DesktopQueueStatus>("get_desktop_queue_status"),
         invoke<LocalMcpStatus>("get_local_mcp_status"),
         hasProExtensions()
           ? invoke<LocalGatewayStatus>("plugin:pro|get_local_gateway_status")
           : Promise.resolve<LocalGatewayStatus | null>(null),
       ]);
+      const queueSt = await queuePromise;
       if (modal === targetModal) {
         targetModal.cuPerms = perms;
-        targetModal.cuQueueStatus = queueSt;
+        if (queueSt) targetModal.cuQueueStatus = queueSt;
         targetModal.localMcpStatus = mcpSt;
         targetModal.localMcpEnabledDraft = mcpSt.enabled;
         targetModal.localMcpPortDraft = mcpSt.port;
@@ -15091,7 +15187,7 @@ async function openExternalAgentsModal(editAgent?: ExternalAgentRecord): Promise
     apiKeyDraft: editAgent?.apiKey ?? "",
     modelDraft: editAgent?.model ?? "",
     commandDraft: editAgent?.command ?? "",
-    argsDraft: editAgent ? editAgent.args.join(" ") : "",
+    argsDraft: editAgent ? formatShellArgs(editAgent.args) : "",
     workdirDraft: editAgent?.workdir ?? "",
     providerPresetDraft: editAgent?.providerPreset ?? "",
     supportsVisionDraft: Boolean(editAgent?.supportsVision),
@@ -24141,6 +24237,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     modal.proxyPoolNodeIdDraft = "";
     modal.proxyTestResult = null;
     modal.error = undefined;
+    const accountModal = modal;
+    if (accountModal.kind === "add" && accountModal.proxyPoolIdDraft) {
+      const pool = (state.proxyPools ?? []).find(
+        (pl) => pl.id === accountModal.proxyPoolIdDraft
+      );
+      if (pool?.timezone) accountModal.timezoneDraft = pool.timezone;
+    }
     render();
   });
 
@@ -25872,7 +25975,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const jsonSnippet = JSON.stringify(
       {
         mcpServers: {
-          "diehao-desktop": {
+          "multi-muse-desktop": {
             type: "http",
             url: endpoint,
             headers: token ? { Authorization: `Bearer ${token}` } : {},
@@ -25942,7 +26045,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         enabled: true,
         transport: cur.mcpTransportDraft,
         command: cur.mcpCommandDraft.trim(),
-        args: cur.mcpArgsDraft.trim() ? cur.mcpArgsDraft.trim().split(/\s+/) : [],
+        args: parseShellArgs(cur.mcpArgsDraft),
         url: cur.mcpUrlDraft.trim(),
         bearerToken: cur.mcpTokenDraft.trim(),
       };
@@ -26309,7 +26412,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       modal.apiKeyDraft = ext.apiKey;
       modal.modelDraft = ext.model;
       modal.commandDraft = ext.command;
-      modal.argsDraft = ext.args.join(" ");
+      modal.argsDraft = formatShellArgs(ext.args);
       modal.workdirDraft = ext.workdir ?? "";
       modal.providerPresetDraft = ext.providerPreset ?? "";
       modal.supportsVisionDraft = Boolean(ext.supportsVision);
@@ -26397,9 +26500,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     currentModal.error = undefined;
     render();
     try {
-      const args = currentModal.argsDraft.trim()
-        ? currentModal.argsDraft.trim().split(/\s+/)
-        : [];
+      const args = parseShellArgs(currentModal.argsDraft);
       const saved = await callCommand("upsert_external_agent", {
         id: currentModal.editingId,
         kind: currentModal.formKind,
@@ -26578,6 +26679,31 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             };
           }
           if (snapshot) syncViewModeFromSnapshot(snapshot);
+          if (res.failed > 0 && res.succeeded > 0) {
+            // Partial success: keep ONLY the failed items in the draft
+            // so pressing import again cannot duplicate the accounts
+            // that already succeeded.
+            const failedItems = items.filter((_, i) => {
+              const r = res.results.find((x) => x.index === i);
+              return !r || !r.ok;
+            });
+            const multiline = failedItems.some((it) =>
+              it.rawCookies.includes("\n")
+            );
+            currentModal.batchTextDraft = multiline
+              ? failedItems
+                  .map(
+                    (it) =>
+                      `${it.alias ? `# ${it.alias}\n` : ""}${it.rawCookies}`
+                  )
+                  .join("\n---\n")
+              : failedItems
+                  .map((it) =>
+                    it.alias ? `${it.alias}----${it.rawCookies}` : it.rawCookies
+                  )
+                  .join("\n");
+            currentModal.batchFiles = [];
+          }
           currentModal.batchResult = {
             total: res.total,
             succeeded: res.succeeded,
@@ -27086,11 +27212,20 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       setText("#fake-location-language-hint", t("Bahasa browser mengikuti kota: {0}", locale));
       setText("#fake-location-current", `${t("当前位置")}: ${flModal.label} (${flModal.latitudeDraft}, ${flModal.longitudeDraft})`);
       const saved = currentFakeLocation();
-      setText("#fake-location-status-text", saved.enabled
-        ? `${t("Mock GPS aktif")} — ${saved.label} (${saved.latitudeE6 / 1e6}, ${saved.longitudeE6 / 1e6})`
+      const realActive = flModal.mockActive ?? saved.enabled;
+      const liveLat =
+        realActive && typeof flModal.mockLatitude === "number"
+          ? flModal.mockLatitude.toFixed(6)
+          : String(saved.latitudeE6 / 1e6);
+      const liveLng =
+        realActive && typeof flModal.mockLongitude === "number"
+          ? flModal.mockLongitude.toFixed(6)
+          : String(saved.longitudeE6 / 1e6);
+      setText("#fake-location-status-text", realActive
+        ? `${t("Mock GPS aktif")} — ${saved.label} (${liveLat}, ${liveLng})${flModal.mockMoving ? ` · ${t("bergerak")}` : ""}`
         : `${t("Mock GPS berhenti")} — ${flModal.label} (${flModal.latitudeDraft}, ${flModal.longitudeDraft})`);
       const statusEl = document.querySelector<HTMLElement>("#fake-location-status");
-      if (statusEl) statusEl.classList.toggle("is-on", saved.enabled);
+      if (statusEl) statusEl.classList.toggle("is-on", realActive);
       const latInput = document.querySelector<HTMLInputElement>("#fake-location-lat");
       if (latInput && document.activeElement !== latInput) latInput.value = flModal.latitudeDraft;
       const lngInput = document.querySelector<HTMLInputElement>("#fake-location-lng");
@@ -27379,7 +27514,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         setFakeMapPoint(fakeMapWorldYToLat(worldY, zoom), fakeMapWorldXToLng(worldX, zoom));
       };
       mapEl.addEventListener("pointerup", endPointer);
-      mapEl.addEventListener("pointercancel", endPointer);
+      mapEl.addEventListener("pointercancel", (ev) => {
+        // A cancelled gesture (scroll takeover, palm rejection) is not
+        // a tap: clean up pointers without placing the pin.
+        pointers.delete(ev.pointerId);
+        if (pointers.size < 2) pinchDist = 0;
+        dragged = true;
+      });
       mapEl.addEventListener("wheel", (ev) => {
         if (flModal.busy) return;
         ev.preventDefault();
@@ -27471,6 +27612,109 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         render();
       }
     });
+    // Real mock status polling while this dialog is open: the status
+    // bar and (while moving) the pin follow get_mock_location_status,
+    // not the saved setting. One timer globally; it stops itself when
+    // the dialog closes.
+    const pollMockStatus = async () => {
+      if (modal.kind !== "fake-location") {
+        if (fakeLocationPollTimer !== null) {
+          window.clearInterval(fakeLocationPollTimer);
+          fakeLocationPollTimer = null;
+          fakeLocationPollOwner = null;
+        }
+        return;
+      }
+      try {
+        type MockStatus = {
+          mockActive: boolean;
+          moving?: boolean;
+          speedMps?: number;
+          bearingDeg?: number;
+          latitude?: number;
+          longitude?: number;
+          supported: boolean;
+          error?: string | null;
+        };
+        const status = await invoke<MockStatus>("get_mock_location_status");
+        if (modal.kind !== "fake-location") return;
+        if (!status.supported) return;
+        modal.mockActive = status.mockActive;
+        modal.mockMoving = Boolean(status.moving);
+        if (typeof status.bearingDeg === "number") {
+          modal.mockBearingDeg = status.bearingDeg;
+        }
+        if (status.mockActive && typeof status.latitude === "number" &&
+            typeof status.longitude === "number" &&
+            (status.latitude !== 0 || status.longitude !== 0)) {
+          modal.mockLatitude = status.latitude;
+          modal.mockLongitude = status.longitude;
+          if (status.moving && !modal.busy) {
+            // Follow the moving point so Terapkan stops HERE, unless
+            // the user is typing coordinates by hand.
+            const activeId = document.activeElement?.id;
+            if (activeId !== "fake-location-lat" &&
+                activeId !== "fake-location-lng") {
+              modal.latitudeDraft = status.latitude.toFixed(6);
+              modal.longitudeDraft = status.longitude.toFixed(6);
+            }
+          }
+        }
+        scheduleDrawFakeMap();
+      } catch {
+        // Status poll is best-effort; explicit actions surface errors.
+      }
+    };
+    if (fakeLocationPollTimer === null || fakeLocationPollOwner !== flModal) {
+      if (fakeLocationPollTimer !== null) {
+        window.clearInterval(fakeLocationPollTimer);
+      }
+      fakeLocationPollOwner = flModal;
+      void pollMockStatus();
+      fakeLocationPollTimer = window.setInterval(() => {
+        void pollMockStatus();
+      }, 1000);
+    }
+    document.querySelector<HTMLSelectElement>("#fake-location-move-speed")
+      ?.addEventListener("change", async (ev) => {
+        if (modal.kind !== "fake-location") return;
+        const speedMps = Number(
+          (ev.currentTarget as HTMLSelectElement).value
+        );
+        modal.moveSpeedDraft = String(speedMps);
+        // Changing speed mid-move applies immediately at the current
+        // bearing instead of waiting for the next joystick tap.
+        if (!modal.mockMoving) return;
+        try {
+          const status = await invoke<{
+            mockActive: boolean;
+            moving?: boolean;
+            latitude?: number;
+            longitude?: number;
+            supported: boolean;
+            error?: string | null;
+          }>("set_mock_movement", {
+            speedMps,
+            bearingDeg: modal.mockBearingDeg ?? 0,
+          });
+          if (modal.kind === "fake-location") {
+            modal.mockActive = status.mockActive;
+            modal.mockMoving = Boolean(status.moving);
+            if (typeof status.latitude === "number") {
+              modal.mockLatitude = status.latitude;
+            }
+            if (typeof status.longitude === "number") {
+              modal.mockLongitude = status.longitude;
+            }
+            scheduleDrawFakeMap();
+          }
+        } catch (err) {
+          if (modal.kind === "fake-location") {
+            modal.mockStatus = String(err);
+            render();
+          }
+        }
+      });
     document.querySelector("#fake-location-dev-settings-btn")?.addEventListener("click", async () => {
       if (modal.kind !== "fake-location" || modal.busy) return;
       try {
@@ -27495,6 +27739,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           type MockStatus = { mockActive: boolean; moving?: boolean; speedMps?: number; bearingDeg?: number; latitude?: number; longitude?: number; supported: boolean; error?: string | null };
           const status = await invoke<MockStatus>("set_mock_movement", { speedMps, bearingDeg });
           modal.mockActive = status.mockActive;
+          modal.mockMoving = Boolean(status.moving);
+          modal.mockBearingDeg = status.bearingDeg ?? bearingDeg;
+          if (typeof status.latitude === "number") modal.mockLatitude = status.latitude;
+          if (typeof status.longitude === "number") modal.mockLongitude = status.longitude;
           modal.mockStatus = !status.supported
             ? t("Gerakan mock GPS hanya tersedia di Android.")
             : status.error
@@ -27621,6 +27869,19 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       try {
         type MockStatus = { developerOptionsEnabled: boolean; mockActive: boolean; providers: string[]; error?: string | null; supported: boolean };
         const status = await invoke<MockStatus>("apply_mock_location");
+        if (enabled && status.mockActive) {
+          // Terapkan pins the point: stop any joystick movement here
+          // instead of drifting away from the applied coordinates.
+          try {
+            await invoke("set_mock_movement", {
+              speedMps: 0,
+              bearingDeg: modal.mockBearingDeg ?? 0,
+            });
+          } catch {
+            // Movement stop is best-effort; status poll shows truth.
+          }
+          if (modal.kind === "fake-location") modal.mockMoving = false;
+        }
         if (modal.kind === "fake-location") {
           modal.mockActive = status.mockActive;
           modal.mockStatus = !status.supported
@@ -28043,6 +28304,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelector("#note-delete-btn")?.addEventListener("click", async () => {
     const cur = modal;
     if (cur.kind !== "note-editor" || cur.saving || !cur.noteId) return;
+    if (!window.confirm(t("Hapus catatan ini? Tindakan ini tidak bisa dibatalkan."))) return;
     cur.saving = true;
     cur.error = undefined;
     render();
@@ -28093,6 +28355,19 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       ev.stopPropagation();
       const providerId = btn.dataset.deleteCustomProvider;
       if (!providerId) return;
+      const providerName =
+        (state.customProviders ?? []).find((cp) => cp.id === providerId)?.name ??
+        providerId;
+      if (
+        !window.confirm(
+          t(
+            "Hapus situs kustom \u201c{0}\u201d beserta semua akunnya? Tindakan ini tidak bisa dibatalkan.",
+            providerName
+          )
+        )
+      ) {
+        return;
+      }
       if (modal.kind === "custom-provider") {
         if (modal.saving) return;
         modal.saving = true;
@@ -28125,6 +28400,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       modal.shortNameDraft = preset.shortName;
       modal.entryUrlDraft = preset.entryUrl;
       modal.allowedHostsDraft = preset.allowedHosts;
+      modal.manualName = false;
+      modal.manualShortName = false;
+      modal.manualHosts = false;
       modal.error = undefined;
       render();
     });
@@ -28139,15 +28417,24 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       modal.shortNameDraft = preset.shortName;
       modal.entryUrlDraft = preset.entryUrl;
       modal.allowedHostsDraft = preset.allowedHosts;
+      modal.manualName = false;
+      modal.manualShortName = false;
+      modal.manualHosts = false;
       modal.error = undefined;
       render();
     });
   });
   document.querySelector<HTMLInputElement>("#custom-site-name")?.addEventListener("input", (ev) => {
-    if (modal.kind === "custom-provider") modal.nameDraft = (ev.currentTarget as HTMLInputElement).value;
+    if (modal.kind === "custom-provider") {
+      modal.nameDraft = (ev.currentTarget as HTMLInputElement).value;
+      modal.manualName = true;
+    }
   });
   document.querySelector<HTMLInputElement>("#custom-site-short")?.addEventListener("input", (ev) => {
-    if (modal.kind === "custom-provider") modal.shortNameDraft = (ev.currentTarget as HTMLInputElement).value;
+    if (modal.kind === "custom-provider") {
+      modal.shortNameDraft = (ev.currentTarget as HTMLInputElement).value;
+      modal.manualShortName = true;
+    }
   });
   document.querySelector<HTMLInputElement>("#custom-site-url")?.addEventListener("input", (ev) => {
     if (modal.kind !== "custom-provider") return;
@@ -28155,15 +28442,16 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     if (!modal.autoDetect) return;
     const detected = detectAgentFromUrl(modal.entryUrlDraft);
     if (detected) {
-      modal.nameDraft = detected.name;
-      modal.shortNameDraft = detected.shortName;
-      modal.allowedHostsDraft = detected.allowedHosts;
+      // Auto-detect fills only fields the user has not edited by hand.
+      if (!modal.manualName) modal.nameDraft = detected.name;
+      if (!modal.manualShortName) modal.shortNameDraft = detected.shortName;
+      if (!modal.manualHosts) modal.allowedHostsDraft = detected.allowedHosts;
       const nameInput = document.querySelector<HTMLInputElement>("#custom-site-name");
       const shortInput = document.querySelector<HTMLInputElement>("#custom-site-short");
       const hostsInput = document.querySelector<HTMLInputElement>("#custom-site-hosts");
-      if (nameInput) nameInput.value = detected.name;
-      if (shortInput) shortInput.value = detected.shortName;
-      if (hostsInput) hostsInput.value = detected.allowedHosts;
+      if (nameInput && !modal.manualName) nameInput.value = detected.name;
+      if (shortInput && !modal.manualShortName) shortInput.value = detected.shortName;
+      if (hostsInput && !modal.manualHosts) hostsInput.value = detected.allowedHosts;
     }
     const preview = document.querySelector("#auto-detect-preview");
     if (preview) {
@@ -28173,7 +28461,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     }
   });
   document.querySelector<HTMLInputElement>("#custom-site-hosts")?.addEventListener("input", (ev) => {
-    if (modal.kind === "custom-provider") modal.allowedHostsDraft = (ev.currentTarget as HTMLInputElement).value;
+    if (modal.kind === "custom-provider") {
+      modal.allowedHostsDraft = (ev.currentTarget as HTMLInputElement).value;
+      modal.manualHosts = true;
+    }
   });
   document.querySelector("#custom-site-save-btn")?.addEventListener("click", async () => {
     const cur = modal;
@@ -28200,8 +28491,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           .filter(Boolean);
         const name = cur.nameDraft.trim() || detected.name;
         const shortName = cur.shortNameDraft.trim() || detected.shortName;
+        const detectedKey = normalizeEntryUrlKey(detected.entryUrl);
         const existing = (snapshot?.customProviders ?? []).find(
-          (cp) => cp.entryUrl === detected.entryUrl
+          (cp) =>
+            (detectedKey !== null &&
+              normalizeEntryUrlKey(cp.entryUrl) === detectedKey) ||
+            entryUrlHostname(cp.entryUrl) === detected.hostname
         );
         let providerId = existing?.id;
         if (!providerId) {
@@ -28213,7 +28508,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           });
           syncViewModeFromSnapshot(snapshot);
           providerId = (snapshot.customProviders ?? []).find(
-            (cp) => cp.entryUrl === detected.entryUrl
+            (cp) =>
+              detectedKey !== null &&
+              normalizeEntryUrlKey(cp.entryUrl) === detectedKey
           )?.id;
         }
         if (!providerId) throw new Error(t("Gagal menyiapkan akun untuk situs ini."));
@@ -28228,6 +28525,25 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         .split(/[\s,，]+/)
         .map((s) => s.trim())
         .filter(Boolean);
+      const manualKey = normalizeEntryUrlKey(cur.entryUrlDraft.trim());
+      const manualExisting =
+        manualKey !== null
+          ? (snapshot?.customProviders ?? []).find(
+              (cp) => normalizeEntryUrlKey(cp.entryUrl) === manualKey
+            )
+          : undefined;
+      if (manualExisting) {
+        // Same site already added (different spelling): go straight to
+        // the add-account dialog for it instead of duplicating.
+        const existingName = cur.nameDraft.trim() || manualExisting.name;
+        cur.saving = false;
+        await setModal({ kind: "none" });
+        await openAddModalForProvider(
+          manualExisting.id as ProviderId,
+          existingName
+        );
+        return;
+      }
       snapshot = await invoke<ManagerSnapshot>("add_custom_provider", {
         name: cur.nameDraft.trim(),
         shortName: cur.shortNameDraft.trim(),
@@ -28237,7 +28553,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       syncViewModeFromSnapshot(snapshot);
       if (modal === cur) {
         const created = (snapshot.customProviders ?? []).find(
-          (cp) => cp.entryUrl === cur.entryUrlDraft.trim()
+          (cp) =>
+            manualKey !== null &&
+            normalizeEntryUrlKey(cp.entryUrl) === manualKey
         );
         const createdName = cur.nameDraft.trim();
         cur.nameDraft = "";
