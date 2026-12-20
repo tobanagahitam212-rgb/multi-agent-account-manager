@@ -123,11 +123,11 @@ object GeckoSpike {
     }
 
     /** Real failure cause, never "null": Gecko install exceptions carry
-     * a code/state, other throwables their class and message chain. */
+     * an error code, other throwables their class and message chain. */
     fun describeError(error: Throwable?): String {
         if (error == null) return "GeckoView menolak instalasi tanpa rincian error"
         if (error is WebExtension.InstallException) {
-            return "Instalasi ditolak GeckoView (code=${error.code}, state=${error.state})" +
+            return "Instalasi ditolak GeckoView (code=${error.code})" +
                 (error.message?.let { ": $it" } ?: "")
         }
         val parts = mutableListOf<String>()
@@ -355,10 +355,23 @@ object GeckoSpike {
             else -> 8080
         }
         fun pref(name: String, value: Any) {
+            // setGeckoPref only has String/Int/Boolean overloads, so
+            // dispatch on the concrete type instead of passing Any.
             runCatching {
-                GeckoPreferenceController.setGeckoPref(
-                    name, value, GeckoPreferenceController.PREF_BRANCH_USER,
-                )
+                when (value) {
+                    is String -> GeckoPreferenceController.setGeckoPref(
+                        name, value, GeckoPreferenceController.PREF_BRANCH_USER,
+                    )
+                    is Int -> GeckoPreferenceController.setGeckoPref(
+                        name, value, GeckoPreferenceController.PREF_BRANCH_USER,
+                    )
+                    is Boolean -> GeckoPreferenceController.setGeckoPref(
+                        name, value, GeckoPreferenceController.PREF_BRANCH_USER,
+                    )
+                    else -> throw IllegalArgumentException(
+                        "Unsupported pref type: ${value.javaClass.simpleName}",
+                    )
+                }
             }
         }
         pref("network.proxy.no_proxies_on", "localhost, 127.0.0.1")
@@ -643,7 +656,11 @@ object GeckoSpike {
                     },
                 )
             },
-            { error -> result.completeExceptionally(error) },
+            { error ->
+                result.completeExceptionally(
+                    error ?: IllegalStateException("Gagal memuat ekstensi"),
+                )
+            },
         )
         return result
     }
@@ -726,7 +743,7 @@ object GeckoSpike {
     @Volatile
     private var fakeLocationInstallStarted = false
     @Volatile
-    private var pendingFakeLocationProfile: String? = null
+    private var pendingFakeLocationProfile: JSONObject? = null
 
     @Synchronized
     fun ensureFakeLocation(context: Context) {
@@ -787,11 +804,13 @@ object GeckoSpike {
     fun sendFakeLocationProfile(script: String?, configJson: String?) {
         val config = configJson?.takeIf { it.isNotBlank() }
             ?.let { runCatching { JSONObject(it) }.getOrNull() }
+        // Port.postMessage takes a JSONObject, not a JSON string; the
+        // background script accepts the object form directly.
         val message = JSONObject().apply {
             put("type", "fake-location-config")
             put("script", script ?: "")
             if (config != null) put("config", config)
-        }.toString()
+        }
         pendingFakeLocationProfile = message
         fakeLocationPort?.let { port ->
             runCatching { port.postMessage(message) }
@@ -801,7 +820,7 @@ object GeckoSpike {
     /** Ask the bridge content script to probe connector status. */
     fun sendBridgeMessage(json: String): Boolean {
         val port = bridgePort ?: return false
-        return runCatching { port.postMessage(json); true }
+        return runCatching { port.postMessage(JSONObject(json)); true }
             .getOrDefault(false)
     }
 }
