@@ -8206,7 +8206,7 @@ function formatGroupPickerHint(
 // ---- Browser extensions (Chrome subset) ----
 function browserExtensionWarningText(code: string): string {
   if (code === "background_runtime_subset" || code === "background_unsupported") {
-    return t("Background ekstensi berjalan tersembunyi selama aplikasi hidup dan terhubung ke popup serta content script. Batas WebView: proxy/VPN sistem, declarativeNetRequest penuh, webRequest blocking, dan devtools tidak didukung.");
+    return t("Ekstensi berjalan di GeckoView. API khusus Chrome seperti proxy/VPN sistem tetap tidak identik.");
   }
   if (code === "popup_unsupported") {
     return t("Popup tersedia dari tombol puzzle di toolbar atas saat akun dibuka");
@@ -11517,7 +11517,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <div class="ext-form-head">
             <div class="modal-title">${tHtml("浏览器扩展")}</div>
           </div>
-          <div class="modal-hint">${tHtml("Di Android, background service worker/script ekstensi aktif berjalan tersembunyi selama aplikasi hidup, terhubung ke popup/options dan content script di halaman akun, dengan storage bersama. Ketuk ikon puzzle di toolbar atas saat akun dibuka untuk membuka popup/options dan menyalakan/mematikan ekstensi. Batas WebView: proxy/VPN sistem, declarativeNetRequest penuh, webRequest blocking, devtools, dan API Chrome di luar subset runtime tidak didukung; API yang mustahil gagal dengan lastError, bukan menggantung.")}</div>
+          <div class="modal-hint">${tHtml("Browser akun Android memakai GeckoView (mesin Firefox). Ekstensi yang dipasang di sini langsung terdeteksi di browser akun: ketuk ikon puzzle di toolbar atas saat akun dibuka untuk membuka popup-nya. Pasang dari URL halaman AMO, Chrome Web Store, file .xpi/.zip/.crx, atau URL paket https. Ekstensi Chrome dikonversi menjadi XPI unsigned dengan persetujuanmu; API khusus Chrome seperti proxy/VPN sistem tetap tidak identik.")}</div>
           <div class="modal-hint">${tHtml("Ekstensi hanya berjalan di situs yang cocok dengan pola matches di manifest-nya (mis. *://*/* atau *://*.claude.ai/*). Ekstensi khusus situs lain tidak akan berpengaruh di halaman akun.")}</div>
           ${
             ext.error
@@ -11587,7 +11587,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             }
           </div>
           <div class="browser-ext-install">
-            <label class="btn ${busy ? "disabled" : ""}" for="browser-ext-file-input">${tHtml("Pasang dari file .zip / .crx")}</label>
+            <label class="btn ${busy ? "disabled" : ""}" for="browser-ext-file-input">${tHtml("Pasang dari file .xpi / .zip / .crx")}</label>
             <!-- No accept filter on purpose: Android's SAF picker greys out
                  .zip/.crx files whose MIME type is application/octet-stream
                  (common for downloads from WhatsApp/Drive/Chrome), which made
@@ -11595,7 +11595,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                  package magic bytes and rejects non-extensions. -->
             <input id="browser-ext-file-input" type="file" accept="*/*" hidden ${busy ? "disabled" : ""} />
             <div class="browser-ext-url-row">
-              <input id="browser-ext-url-input" class="modal-input" placeholder="${tHtml("Tempel URL Chrome Web Store, ID ekstensi, atau URL https .zip/.crx")}" value="${escapeHtml(ext.urlDraft)}" ${busy ? "disabled" : ""} />
+              <input id="browser-ext-url-input" class="modal-input" placeholder="${tHtml("Tempel URL AMO, Chrome Web Store, ID ekstensi, atau URL https .xpi/.zip/.crx")}" value="${escapeHtml(ext.urlDraft)}" ${busy ? "disabled" : ""} />
               <button id="browser-ext-url-btn" class="btn primary" type="button" ${busy ? "disabled" : ""}>${busy ? tHtml("正在处理…") : tHtml("从 URL 安装")}</button>
             </div>
           </div>
@@ -27702,7 +27702,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (modal.kind === "browser-extensions") {
         modal.notice =
           meta.contentScripts.length > 0
-            ? t("Berhasil dipasang: {0}. Buka halaman akun untuk menjalankannya.", meta.name)
+            ? t("Berhasil dipasang: {0}. Buka akun lalu ketuk ikon puzzle untuk membuka popup-nya.", meta.name)
             : t("安装成功：{0}", meta.name);
       }
       await refreshBrowserExtensions();
@@ -27728,7 +27728,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (modal.kind === "browser-extensions") {
         modal.notice =
           meta.contentScripts.length > 0
-            ? t("Berhasil dipasang: {0}. Buka halaman akun untuk menjalankannya.", meta.name)
+            ? t("Berhasil dipasang: {0}. Buka akun lalu ketuk ikon puzzle untuk membuka popup-nya.", meta.name)
             : t("安装成功：{0}", meta.name);
         modal.urlDraft = "";
       }
@@ -27750,7 +27750,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     // Chrome Web Store page URL, bare 32-char extension id (a-p), or a
     // direct https .zip/.crx URL; the Rust side resolves all three.
     if (!/^https:\/\//i.test(url) && !/^[a-p]{32}$/.test(url)) {
-      modal.error = t("Masukkan URL Chrome Web Store, ID ekstensi (32 huruf a-p), atau URL https");
+      modal.error = t("Masukkan URL AMO, Chrome Web Store, ID ekstensi (32 huruf a-p), atau URL https");
       render();
       return;
     }
