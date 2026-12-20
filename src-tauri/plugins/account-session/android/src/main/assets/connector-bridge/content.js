@@ -48,8 +48,12 @@
         node = node.parentElement;
       }
       const slug = detectSlug(cardText) || detectSlug(label) || detectSlug(href);
+      // Never report about:blank/javascript: hrefs: native would hand
+      // them to the phone browser as a blank unclickable tab. The
+      // slug alone lets native rebuild the real connect URL.
+      const url = /^https:\/\//i.test(href) ? href : '';
       send({ type: 'connect-click', slug, label: label.slice(0, 120),
-             url: href, page: location.href });
+             url, page: location.href });
     } catch (e) {}
   }, true);
 
