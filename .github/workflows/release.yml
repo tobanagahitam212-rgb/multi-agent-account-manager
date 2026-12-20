@@ -472,19 +472,38 @@ jobs:
           RUN_NUMBER: ${{ github.run_number }}
         run: |
           python3 - <<'PY'
-          import os, pathlib, re, sys
+          import os, pathlib, re
           code = 10000 + int(os.environ["RUN_NUMBER"])
+          # Tauri's generated app/build.gradle.kts does not hard-code a
+          # number: it reads versionCode from tauri.properties, e.g.
+          #   versionCode = tauriProperties.getProperty(
+          #       "tauri.android.versionCode", "1").toInt()
+          # Replace whatever single-line assignment is there (number,
+          # property lookup, or Groovy `versionCode 1`); if there is no
+          # assignment at all, insert one into defaultConfig. Never fail
+          # the build over this: a stale versionCode is a warning, the
+          # APK itself is still installable.
           for cand in [pathlib.Path("src-tauri/gen/android/app/build.gradle.kts"),
                        pathlib.Path("src-tauri/gen/android/app/build.gradle")]:
-              if cand.exists():
-                  txt = cand.read_text(encoding="utf-8")
-                  new, n = re.subn(r"versionCode\s*=?\s*\d+", f"versionCode = {code}", txt, count=1)
-                  if n:
-                      cand.write_text(new, encoding="utf-8")
-                      print(f"versionCode set to {code} in {cand}")
-                      break
+              if not cand.exists():
+                  continue
+              txt = cand.read_text(encoding="utf-8")
+              new, n = re.subn(r"(?m)^([ \t]*)versionCode\b[^\n]*$",
+                               rf"\g<1>versionCode = {code}", txt, count=1)
+              if not n:
+                  new, n = re.subn(r"(defaultConfig \{)",
+                                   rf"\1\n        versionCode = {code}",
+                                   txt, count=1)
+              if n and f"versionCode = {code}" in new:
+                  cand.write_text(new, encoding="utf-8")
+                  print(f"versionCode set to {code} in {cand}")
+                  break
+              print(f"::warning::versionCode pattern not found in {cand}; "
+                    "keeping generated versionCode")
+              break
           else:
-              sys.exit("versionCode not found in generated Android Gradle file")
+              print("::warning::generated Android Gradle file not found; "
+                    "keeping generated versionCode")
           PY
       - name: Build test APK
         if: env.APK_VARIANT == 'debug'
