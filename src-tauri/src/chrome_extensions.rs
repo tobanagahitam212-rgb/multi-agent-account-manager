@@ -1241,6 +1241,82 @@ pub fn append_extension_upload_chunk(
   chunk_base64: &str,
   is_last: bool,
 ) -> Result<Option<BrowserExtensionMeta>, String> {
+  match append_extension_upload_chunk_bytes(
+    app_data_dir,
+    upload_id,
+    offset,
+    chunk_base64,
+    is_last,
+  )? {
+    Some(bytes) => {
+      install_extension_package_bytes(app_data_dir, file_name, &bytes, None).map(Some)
+    }
+    None => Ok(None),
+  }
+}
+
+/// Android/GeckoView variant: assemble the uploaded package into a real
+/// file the native plugin installs into GeckoView, instead of the
+/// WebView shim storage the account browser no longer reads.
+pub fn append_extension_upload_chunk_to_file(
+  app_data_dir: &Path,
+  upload_id: &str,
+  file_name: &str,
+  offset: u64,
+  chunk_base64: &str,
+  is_last: bool,
+) -> Result<Option<std::path::PathBuf>, String> {
+  match append_extension_upload_chunk_bytes(
+    app_data_dir,
+    upload_id,
+    offset,
+    chunk_base64,
+    is_last,
+  )? {
+    Some(bytes) => write_package_file(app_data_dir, file_name, &bytes).map(Some),
+    None => Ok(None),
+  }
+}
+
+fn write_package_file(
+  app_data_dir: &Path,
+  file_name: &str,
+  bytes: &[u8],
+) -> Result<std::path::PathBuf, String> {
+  let dir = extensions_root(app_data_dir).join(".gecko-install");
+  std::fs::create_dir_all(&dir)
+    .map_err(|e| format!("Gagal menyiapkan folder instalasi: {e}"))?;
+  let safe_name: String = file_name
+    .chars()
+    .map(|c| {
+      if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+        c
+      } else {
+        '_'
+      }
+    })
+    .collect();
+  let safe_name = if safe_name.contains('.') {
+    safe_name
+  } else {
+    format!("{safe_name}.zip")
+  };
+  let stamp = std::time::SystemTime::now()
+    .duration_since(std::time::UNIX_EPOCH)
+    .map(|d| d.as_millis())
+    .unwrap_or(0);
+  let path = dir.join(format!("{stamp}-{safe_name}"));
+  std::fs::write(&path, bytes).map_err(|e| format!("Gagal menulis paket ekstensi: {e}"))?;
+  Ok(path)
+}
+
+fn append_extension_upload_chunk_bytes(
+  app_data_dir: &Path,
+  upload_id: &str,
+  offset: u64,
+  chunk_base64: &str,
+  is_last: bool,
+) -> Result<Option<Vec<u8>>, String> {
   let valid_id = (8..=64).contains(&upload_id.len())
     && upload_id
       .chars()
@@ -1309,7 +1385,7 @@ pub fn append_extension_upload_chunk(
   let bytes = std::fs::read(&part_path)
     .map_err(|e| format!("Gagal membaca file yang diunggah: {e}"))?;
   let _ = std::fs::remove_file(&part_path);
-  install_extension_package_bytes(app_data_dir, file_name, &bytes, None).map(Some)
+  Ok(Some(bytes))
 }
 
 async fn download_package_bytes(url: &str) -> Result<Vec<u8>, String> {
@@ -1369,6 +1445,103 @@ async fn download_package_bytes(url: &str) -> Result<Vec<u8>, String> {
     return Err("Unduhan kosong, server tidak mengirim paket ekstensi".to_string());
   }
   Ok(bytes)
+}
+
+/// AMO add-on page slug, e.g.
+/// `https://addons.mozilla.org/en-US/firefox/addon/spoof-geolocation/`.
+pub fn parse_amo_slug(input: &str) -> Option<String> {
+  let parsed = url::Url::parse(input.trim()).ok()?;
+  if parsed.host_str() != Some("addons.mozilla.org") {
+    return None;
+  }
+  let segments: Vec<&str> = parsed.path_segments()?.collect();
+  let index = segments.iter().position(|s| *s == "addon")?;
+  segments
+    .get(index + 1)
+    .map(|s| s.to_string())
+    .filter(|s| !s.is_empty())
+}
+
+/// Android/GeckoView variant of `install_extension_from_url`: resolve
+/// AMO page / Chrome Web Store / direct package URL and download the
+/// package to a file the native plugin installs into GeckoView.
+/// Returns (package path, source URL for the update button).
+pub async fn download_extension_package_to_file(
+  app_data_dir: &Path,
+  url: &str,
+) -> Result<(std::path::PathBuf, String), String> {
+  let trimmed = url.trim();
+  if let Some(slug) = parse_amo_slug(trimmed) {
+    let api = format!("https://addons.mozilla.org/api/v5/addons/addon/{slug}/");
+    let client = crate::platform::new_reqwest_client_builder()
+      .timeout(std::time::Duration::from_secs(30))
+      .user_agent("MultiMuse/0.9.4")
+      .build()
+      .map_err(|e| format!("Gagal menyiapkan unduhan AMO: {e}"))?;
+    let resp = client
+      .get(&api)
+      .header(reqwest::header::ACCEPT, "application/json")
+      .send()
+      .await
+      .map_err(|e| format!("Gagal menghubungi AMO: {e}"))?;
+    if resp.status().as_u16() == 404 {
+      return Err(format!("Add-on AMO tidak ditemukan: {slug}"));
+    }
+    if !resp.status().is_success() {
+      return Err(format!("AMO menjawab HTTP {}", resp.status().as_u16()));
+    }
+    let body: serde_json::Value = resp
+      .json()
+      .await
+      .map_err(|e| format!("Respons AMO tidak valid: {e}"))?;
+    let xpi_url = body
+      .pointer("/current_version/file/url")
+      .and_then(|v| v.as_str())
+      .filter(|u| u.starts_with("https://"))
+      .ok_or_else(|| format!("AMO tidak menyediakan file XPI untuk {slug}"))?
+      .to_string();
+    let bytes = download_package_bytes(&xpi_url).await?;
+    let file_name = xpi_url
+      .rsplit('/')
+      .next()
+      .filter(|s| s.ends_with(".xpi"))
+      .unwrap_or("extension.xpi")
+      .to_string();
+    let path = write_package_file(app_data_dir, &file_name, &bytes)?;
+    return Ok((path, trimmed.to_string()));
+  }
+  if let Some(chrome_id) = parse_web_store_id(trimmed) {
+    let bytes = download_package_bytes(&web_store_crx_url(&chrome_id)).await?;
+    if let Some(crx) = parse_crx_package(&bytes)? {
+      if let Some(sent_id) = crx.chrome_id {
+        if sent_id != chrome_id {
+          return Err(format!(
+            "Paket yang diunduh tidak cocok dengan ID yang diminta ({sent_id} != {chrome_id})"
+          ));
+        }
+      }
+    }
+    let source_url = format!("https://chromewebstore.google.com/detail/{chrome_id}");
+    let path = write_package_file(app_data_dir, &format!("{chrome_id}.crx"), &bytes)?;
+    return Ok((path, source_url));
+  }
+  let parsed = url::Url::parse(trimmed).map_err(|_| {
+    "URL tidak valid. Tempel URL halaman AMO, Chrome Web Store, ID ekstensi, \
+     atau URL https langsung ke file .xpi/.zip/.crx"
+      .to_string()
+  })?;
+  if parsed.scheme() != "https" {
+    return Err("Hanya URL https yang diizinkan".to_string());
+  }
+  let file_name = parsed
+    .path_segments()
+    .and_then(|mut segments| segments.next_back())
+    .filter(|s| s.contains('.'))
+    .unwrap_or("extension.zip")
+    .to_string();
+  let bytes = download_package_bytes(trimmed).await?;
+  let path = write_package_file(app_data_dir, &file_name, &bytes)?;
+  Ok((path, trimmed.to_string()))
 }
 
 /// Install from a URL. Accepts:

@@ -1690,14 +1690,36 @@ async fn get_browser_bridge_status(
   }
 }
 
+#[cfg(target_os = "android")]
+fn gecko_extension_meta(
+  value: &serde_json::Value,
+) -> Result<chrome_extensions::BrowserExtensionMeta, String> {
+  serde_json::from_value(value.clone())
+    .map_err(|e| format!("Data ekstensi GeckoView tidak valid: {e}"))
+}
+
 #[tauri::command]
 async fn list_browser_extensions(
+  app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
 ) -> Result<Vec<chrome_extensions::BrowserExtensionMeta>, String> {
   if webview.label() != "manager" {
     return Err("Hanya halaman utama yang dapat mengelola ekstensi browser".to_string());
   }
+  #[cfg(target_os = "android")]
+  {
+    // One system: the Me dialog lists the same GeckoView extensions
+    // the account-browser puzzle panel shows.
+    let _ = &mgr;
+    let value = crate::platform::mobile::gecko_list_extensions(&app).await?;
+    let items = value
+      .get("items")
+      .and_then(|v| v.as_array())
+      .ok_or_else(|| "Daftar ekstensi GeckoView tidak valid".to_string())?;
+    return items.iter().map(gecko_extension_meta).collect();
+  }
+  #[cfg(not(target_os = "android"))]
   Ok(chrome_extensions::list_extensions(&mgr.app_data_dir().await))
 }
 
@@ -1719,6 +1741,7 @@ async fn install_browser_extension_zip(
 /// one giant base64 IPC payload is unreliable in the Android WebView.
 #[tauri::command]
 async fn install_browser_extension_chunk(
+  app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
   upload_id: String,
@@ -1730,6 +1753,35 @@ async fn install_browser_extension_chunk(
   if webview.label() != "manager" {
     return Err("Hanya halaman utama yang dapat mengelola ekstensi browser".to_string());
   }
+  #[cfg(target_os = "android")]
+  {
+    let path = chrome_extensions::append_extension_upload_chunk_to_file(
+      &mgr.app_data_dir().await,
+      &upload_id,
+      &file_name,
+      offset,
+      &chunk_base64,
+      is_last,
+    )?;
+    return match path {
+      None => Ok(None),
+      Some(path) => {
+        let value = crate::platform::mobile::gecko_install_extension(
+          &app,
+          None,
+          Some(&path.to_string_lossy()),
+          None,
+        )
+        .await?;
+        let _ = std::fs::remove_file(&path);
+        let item = value
+          .get("item")
+          .ok_or_else(|| "Hasil instalasi GeckoView tidak valid".to_string())?;
+        Ok(Some(gecko_extension_meta(item)?))
+      }
+    };
+  }
+  #[cfg(not(target_os = "android"))]
   chrome_extensions::append_extension_upload_chunk(
     &mgr.app_data_dir().await,
     &upload_id,
@@ -1742,6 +1794,7 @@ async fn install_browser_extension_chunk(
 
 #[tauri::command]
 async fn install_browser_extension_url(
+  app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
   url: String,
@@ -1749,11 +1802,33 @@ async fn install_browser_extension_url(
   if webview.label() != "manager" {
     return Err("Hanya halaman utama yang dapat mengelola ekstensi browser".to_string());
   }
+  #[cfg(target_os = "android")]
+  {
+    // AMO page, Chrome Web Store, or direct package: download to a
+    // file, then install into the same GeckoView runtime.
+    let (path, source_url) =
+      chrome_extensions::download_extension_package_to_file(&mgr.app_data_dir().await, &url)
+        .await?;
+    let value = crate::platform::mobile::gecko_install_extension(
+      &app,
+      None,
+      Some(&path.to_string_lossy()),
+      Some(&source_url),
+    )
+    .await?;
+    let _ = std::fs::remove_file(&path);
+    let item = value
+      .get("item")
+      .ok_or_else(|| "Hasil instalasi GeckoView tidak valid".to_string())?;
+    return gecko_extension_meta(item);
+  }
+  #[cfg(not(target_os = "android"))]
   chrome_extensions::install_extension_from_url(&mgr.app_data_dir().await, &url).await
 }
 
 #[tauri::command]
 async fn set_browser_extension_enabled(
+  app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
   id: String,
@@ -1762,11 +1837,23 @@ async fn set_browser_extension_enabled(
   if webview.label() != "manager" {
     return Err("Hanya halaman utama yang dapat mengelola ekstensi browser".to_string());
   }
+  #[cfg(target_os = "android")]
+  {
+    let _ = &mgr;
+    let value =
+      crate::platform::mobile::gecko_set_extension_enabled(&app, &id, enabled).await?;
+    let item = value
+      .get("item")
+      .ok_or_else(|| "Hasil GeckoView tidak valid".to_string())?;
+    return gecko_extension_meta(item);
+  }
+  #[cfg(not(target_os = "android"))]
   chrome_extensions::set_extension_enabled(&mgr.app_data_dir().await, &id, enabled)
 }
 
 #[tauri::command]
 async fn delete_browser_extension(
+  app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
   id: String,
@@ -1774,6 +1861,13 @@ async fn delete_browser_extension(
   if webview.label() != "manager" {
     return Err("Hanya halaman utama yang dapat mengelola ekstensi browser".to_string());
   }
+  #[cfg(target_os = "android")]
+  {
+    let _ = &mgr;
+    crate::platform::mobile::gecko_uninstall_extension(&app, &id).await?;
+    return Ok(());
+  }
+  #[cfg(not(target_os = "android"))]
   chrome_extensions::delete_extension(&mgr.app_data_dir().await, &id)
 }
 
