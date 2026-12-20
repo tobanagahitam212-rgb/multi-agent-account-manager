@@ -546,12 +546,20 @@ class GeckoAccountActivity : AppCompatActivity() {
                 uri: String,
             ): GeckoResult<GeckoSession>? {
                 val target = runCatching { Uri.parse(uri) }.getOrNull()
-                val isAuthFlow = target != null &&
+                val intentArmed = System.currentTimeMillis() -
+                    connectIntentAtMs in 0..30_000L
+                // OAuth popups commonly start as about:blank and are
+                // navigated by the page afterwards. Treating that blank
+                // child as a plain page left a grey empty overlay and
+                // the real connect URL was then rejected/externalised.
+                val isBlankPopup = uri.isBlank() || uri == "about:blank"
+                val isAuthFlow = (isBlankPopup && (intentArmed || pendingConnect)) ||
+                    (target != null &&
                     (AccountSessionCoordinator.isConnectorConnectUrl(target) ||
                         AccountSessionCoordinator.isStrongOAuthUrl(target) ||
-                        (pendingConnect &&
-                            AccountSessionCoordinator.isOAuthFlowUrl(target)))
-                if (!isAuthFlow && target != null &&
+                        ((pendingConnect || intentArmed) &&
+                            AccountSessionCoordinator.isOAuthFlowUrl(target))))
+                if (!isAuthFlow && !intentArmed && target != null &&
                     (target.scheme == "https" || target.scheme == "http") &&
                     !isAccountHost(target)
                 ) {
@@ -590,6 +598,13 @@ class GeckoAccountActivity : AppCompatActivity() {
                 val uri = Uri.parse(request.uri)
                 val scheme = uri.scheme?.lowercase()
                 when (scheme) {
+                    // Extension popup/options pages load from
+                    // moz-extension:// (and Gecko internal resource:// /
+                    // chrome://). Denying these left the popup panel
+                    // grey/empty with "link cannot be opened" toast.
+                    "moz-extension", "resource", "chrome", "jar",
+                    "view-source" ->
+                        GeckoResult.fromValue(AllowOrDeny.ALLOW)
                     "http", "https", "about", "data", "blob" -> {
                         val isConnect =
                             AccountSessionCoordinator.isConnectorConnectUrl(uri)
@@ -621,6 +636,19 @@ class GeckoAccountActivity : AppCompatActivity() {
                             if (session === this@GeckoAccountActivity.session) {
                                 connectInMainSession = true
                             }
+                        }
+                        if (intentArmed && !pendingConnect &&
+                            session === this@GeckoAccountActivity.session &&
+                            !isAccountHost(uri) &&
+                            (uri.scheme == "https" || uri.scheme == "http")
+                        ) {
+                            // Connect click armed, then the page navigates
+                            // to a provider/start host we do not recognise
+                            // as OAuth-shaped: still a connect flow, offer
+                            // the choice instead of dumping it into a
+                            // Custom Tab (which showed about:blank).
+                            runOnUiThread { showConnectChoice(uri, session) }
+                            return GeckoResult.fromValue(AllowOrDeny.DENY)
                         }
                         if (!pendingConnect && !isAuthChild &&
                             session === this@GeckoAccountActivity.session &&
@@ -745,6 +773,15 @@ class GeckoAccountActivity : AppCompatActivity() {
     /** Plain external link: Custom Tab / system browser, no auth state. */
     private fun openExternalLink(uri: Uri) {
         if (destroyed || isFinishing || isDestroyed) return
+        if ((uri.scheme != "https" && uri.scheme != "http") ||
+            uri.host.isNullOrBlank()
+        ) {
+            // Never hand about:blank / empty URLs to the phone browser:
+            // it opens a blank, unclickable Custom Tab.
+            diag("external-rejected scheme=" + (uri.scheme ?: ""))
+            toast("Link ini tidak valid untuk dibuka di browser HP.")
+            return
+        }
         val customTabPkg = runCatching {
             CustomTabsClient.getPackageName(this, null)
         }.getOrNull()
@@ -755,7 +792,8 @@ class GeckoAccountActivity : AppCompatActivity() {
                     .setShareState(CustomTabsIntent.SHARE_STATE_OFF)
                     .setInstantAppsEnabled(false)
                     .build()
-                tab.intent.`package` = customTabPkg
+                // Do not pin the package: a pinned non-default browser
+                // can open the Custom Tab at about:blank.
                 tab.launchUrl(this, uri)
                 return
             } catch (_: Throwable) {
@@ -947,13 +985,41 @@ class GeckoAccountActivity : AppCompatActivity() {
                         layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f)
                         setOnClickListener {
                             val action = actions[extension.id]
-                            if (action != null && enabled) {
-                                closePopupPanel()
-                                action.click() // triggers onTogglePopup
-                            } else if (!enabled) {
-                                toast("Ekstensi nonaktif. Nyalakan dengan saklar di kanan.")
-                            } else {
-                                toast("Ekstensi ini tidak punya tombol/popup.")
+                            when {
+                                action != null && enabled -> {
+                                    closePopupPanel()
+                                    // Action click is routed to the active
+                                    // tab session; make sure ours is active.
+                                    session?.let {
+                                        runCatching {
+                                            GeckoSpike.runtime(
+                                                this@GeckoAccountActivity,
+                                            ).webExtensionController
+                                                .setTabActive(it, true)
+                                        }
+                                    }
+                                    action.click() // triggers onTogglePopup
+                                }
+                                !enabled -> toast(
+                                    "Ekstensi nonaktif. Nyalakan dengan saklar di kanan.",
+                                )
+                                else -> {
+                                    // No browser-action captured yet (delegate
+                                    // attached after load): re-attach and
+                                    // open the options page if there is one,
+                                    // instead of a dead "no popup" toast.
+                                    attachActionDelegate(extension)
+                                    val options = extension.metaData
+                                        .optionsPageUrl
+                                    if (!options.isNullOrBlank()) {
+                                        openExtensionPage(extension, options)
+                                    } else {
+                                        toast(
+                                            "Popup $name belum siap. " +
+                                                "Muat ulang halaman akun lalu coba lagi.",
+                                        )
+                                    }
+                                }
                             }
                         }
                     })
@@ -1021,7 +1087,7 @@ class GeckoAccountActivity : AppCompatActivity() {
     }
 
     private fun attachActionDelegate(extension: WebExtension) {
-        extension.setActionDelegate(object : WebExtension.ActionDelegate {
+        val delegate = object : WebExtension.ActionDelegate {
             override fun onBrowserAction(
                 extension: WebExtension,
                 session: GeckoSession?,
@@ -1041,16 +1107,79 @@ class GeckoAccountActivity : AppCompatActivity() {
             override fun onTogglePopup(
                 extension: WebExtension,
                 action: WebExtension.Action,
-            ): GeckoResult<GeckoSession>? = openActionPopup()
+            ): GeckoResult<GeckoSession>? =
+                openActionPopup(extension.metaData.name ?: extension.id)
 
             override fun onOpenPopup(
                 extension: WebExtension,
                 action: WebExtension.Action,
-            ): GeckoResult<GeckoSession>? = openActionPopup()
-        })
+            ): GeckoResult<GeckoSession>? =
+                openActionPopup(extension.metaData.name ?: extension.id)
+        }
+        extension.setActionDelegate(delegate)
+        // GeckoView routes browser/page actions per session: without
+        // the session-level delegate the action never reaches us and
+        // the popup never opens.
+        session?.let {
+            runCatching {
+                it.webExtensionController.setActionDelegate(extension, delegate)
+            }
+        }
+        // tabs.create / options page from inside an extension need a
+        // TabDelegate, otherwise they silently do nothing.
+        runCatching {
+            extension.setTabDelegate(object : WebExtension.TabDelegate {
+                override fun onNewTab(
+                    extension: WebExtension,
+                    details: WebExtension.CreateTabDetails,
+                ): GeckoResult<GeckoSession> {
+                    val child = GeckoSession(
+                        GeckoSessionSettings.Builder()
+                            .contextId("account-$accountUuid")
+                            .usePrivateMode(false)
+                            .build(),
+                    )
+                    wireSession(child)
+                    child.open(GeckoSpike.runtime(this@GeckoAccountActivity))
+                    runOnUiThread {
+                        showAuthOverlay(
+                            child,
+                            title = extension.metaData.name ?: "Ekstensi",
+                            isConnect = false,
+                        )
+                        details.url?.takeIf { it.isNotBlank() }
+                            ?.let { child.loadUri(it) }
+                    }
+                    return GeckoResult.fromValue(child)
+                }
+
+                override fun onOpenOptionsPage(extension: WebExtension) {
+                    val options = extension.metaData.optionsPageUrl
+                    if (!options.isNullOrBlank()) {
+                        runOnUiThread { openExtensionPage(extension, options) }
+                    }
+                }
+            })
+        }
     }
 
-    private fun openActionPopup(): GeckoResult<GeckoSession> {
+    /** Options page / extension page in the small top-right panel. */
+    private fun openExtensionPage(extension: WebExtension, url: String) {
+        if (destroyed || isFinishing || isDestroyed) return
+        val popup = GeckoSession(
+            GeckoSessionSettings.Builder()
+                .contextId("account-$accountUuid")
+                .usePrivateMode(false)
+                .build(),
+        )
+        wireSession(popup)
+        popup.open(GeckoSpike.runtime(this))
+        showPopupSession(
+            popup, url, extension.metaData.name ?: extension.id,
+        )
+    }
+
+    private fun openActionPopup(title: String = "Ekstensi"): GeckoResult<GeckoSession> {
         // Same per-account context as the account page, so the popup
         // sees this account's cookies/storage, not a shared jar.
         val popup = GeckoSession(
@@ -1064,11 +1193,15 @@ class GeckoAccountActivity : AppCompatActivity() {
         }
         wireSession(popup)
         popup.open(GeckoSpike.runtime(this))
-        runOnUiThread { showPopupSession(popup, null) }
+        runOnUiThread { showPopupSession(popup, null, title) }
         return GeckoResult.fromValue(popup)
     }
 
-    private fun showPopupSession(popup: GeckoSession, uri: String?) {
+    private fun showPopupSession(
+        popup: GeckoSession,
+        uri: String?,
+        title: String = "Ekstensi",
+    ) {
         popupSession = popup
         val view = GeckoView(this)
         popupView = view
@@ -1078,12 +1211,21 @@ class GeckoAccountActivity : AppCompatActivity() {
             background = rounded(listBg, borderColor, 12)
             elevation = dp(8).toFloat()
         }
-        panel.addView(sourceButton("\u2715").apply {
-            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44)).apply {
-                gravity = Gravity.END
-            }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), 0, dp(4), 0)
+        }
+        header.addView(sourceText(title, 14f, textMain, medium = true).apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f)
+            gravity = Gravity.CENTER_VERTICAL
+        })
+        header.addView(sourceButton("\u2715").apply {
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+            contentDescription = "Tutup popup ekstensi"
             setOnClickListener { closePopupPanel() }
         })
+        panel.addView(header)
         val maxPopupHeight = (
             resources.displayMetrics.heightPixels * 0.7f
             ).toInt().coerceAtLeast(dp(200))
@@ -1480,9 +1622,27 @@ class GeckoAccountActivity : AppCompatActivity() {
         return null
     }
 
-    private fun showConnectChoice(uri: Uri, originSession: GeckoSession?) {
+    private fun showConnectChoice(rawUri: Uri, originSession: GeckoSession?) {
         if (destroyed || isFinishing || isDestroyed) return
         if (connectDialogShowing) return
+        // A blank/invalid connect URL must never reach the phone
+        // browser (blank unclickable Custom Tab). Rebuild the known
+        // connect URL from the detected slug instead.
+        val uri = if ((rawUri.scheme == "https" || rawUri.scheme == "http") &&
+            !rawUri.host.isNullOrBlank()
+        ) {
+            rawUri
+        } else if (connectSlug.isNotEmpty()) {
+            diag("connect-url-rebuilt slug=$connectSlug")
+            Uri.parse("https://agent.meta.ai/connectors/connect/$connectSlug")
+        } else {
+            diag("connect-url-invalid scheme=" + (rawUri.scheme ?: ""))
+            toast("Link connect tidak valid. Ketuk Connect sekali lagi.")
+            return
+        }
+        // Hide the (usually blank) auth overlay behind the dialog so
+        // the page stays visible and clickable; in-app choice restores it.
+        authRoot?.visibility = View.GONE
         val slug = AccountSessionCoordinator.connectorSlugFor(uri)
             .ifEmpty { connectSlug }
         if (slug.isNotEmpty()) {
@@ -1566,7 +1726,11 @@ class GeckoAccountActivity : AppCompatActivity() {
             pendingConnect = true
             val target = originSession ?: session
             if (target != null && target !== session) {
-                showAuthOverlay(target)
+                if (target === authSession && authRoot != null) {
+                    authRoot?.visibility = View.VISIBLE
+                } else {
+                    showAuthOverlay(target)
+                }
                 target.loadUri(uri.toString())
             } else {
                 connectInMainSession = true
@@ -1606,6 +1770,8 @@ class GeckoAccountActivity : AppCompatActivity() {
                 .setView(ScrollView(this).apply { addView(container) })
                 .setOnCancelListener {
                     connectDialogShowing = false
+                    closeAuthOverlay(closeSession = true)
+                    pendingConnect = false
                     diag("choice=cancel-back slug=$slug")
                 }
                 .create()
@@ -1619,7 +1785,17 @@ class GeckoAccountActivity : AppCompatActivity() {
     }
 
     /** Phone browser / native app launch; pending armed before launch. */
-    private fun launchExternal(uri: Uri, slug: String, nativeFirst: Boolean): Boolean {
+    private fun launchExternal(rawUri: Uri, slug: String, nativeFirst: Boolean): Boolean {
+        val uri = if ((rawUri.scheme == "https" || rawUri.scheme == "http") &&
+            !rawUri.host.isNullOrBlank()
+        ) {
+            rawUri
+        } else if (slug.isNotEmpty()) {
+            Uri.parse("https://agent.meta.ai/connectors/connect/$slug")
+        } else {
+            diag("launch-rejected scheme=" + (rawUri.scheme ?: ""))
+            return false
+        }
         cancelVerification()
         closeAuthOverlay(closeSession = true)
         pendingConnect = false
@@ -1665,7 +1841,7 @@ class GeckoAccountActivity : AppCompatActivity() {
                     .setShareState(CustomTabsIntent.SHARE_STATE_OFF)
                     .setInstantAppsEnabled(false)
                     .build()
-                tab.intent.`package` = customTabPkg
+                // No package pin (see openExternalLink).
                 tab.launchUrl(this, uri)
                 launched = true
                 detail = "custom-tab:$customTabPkg"
@@ -1677,11 +1853,10 @@ class GeckoAccountActivity : AppCompatActivity() {
             launched = try {
                 val view = Intent(Intent.ACTION_VIEW, uri).apply {
                     addCategory(Intent.CATEGORY_BROWSABLE)
-                    if (!customTabPkg.isNullOrBlank()) `package` = customTabPkg
                 }
                 if (!customTabPkg.isNullOrBlank()) {
                     startActivity(view)
-                    detail = "browser-pinned:$customTabPkg"
+                    detail = "browser-default"
                 } else {
                     val browsers = packageManager.queryIntentActivities(view, 0)
                     if (browsers.isEmpty()) {
