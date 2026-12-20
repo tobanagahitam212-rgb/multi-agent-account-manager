@@ -2362,6 +2362,28 @@ impl SessionManager {
     }
     let snap = {
       let mut locked = self.inner.lock().await;
+      // Dedupe by normalized entryUrl: re-adding the same site (any
+      // host case / trailing slash / :443 spelling) selects the
+      // existing provider instead of creating a duplicate.
+      if let Some(key) = crate::providers::normalize_entry_url_key(parsed_url.as_str()) {
+        if let Some(existing) = locked.store.custom_providers.iter().find(|p| {
+          crate::providers::normalize_entry_url_key(&p.entry_url).as_deref()
+            == Some(key.as_str())
+        }) {
+          let existing_id = existing.id.clone();
+          let existing_name = existing.name.clone();
+          if let Some(pid) = ProviderId::parse(&existing_id) {
+            locked.selected_provider_id = pid;
+          }
+          locked.notice = Some(format!(
+            "Situs ini sudah ada sebagai \u{300c}{existing_name}\u{300d}, memakai yang lama."
+          ));
+          let snap = Self::snapshot_from_locked(&locked);
+          drop(locked);
+          self.emit_snapshot(app, &snap);
+          return Ok(snap);
+        }
+      }
       if locked.store.custom_providers.len() >= 30 {
         return Err("最多支持添加 30 个自定义站点".to_string());
       }

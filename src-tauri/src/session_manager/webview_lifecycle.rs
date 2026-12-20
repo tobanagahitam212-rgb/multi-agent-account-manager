@@ -3357,6 +3357,39 @@ impl SessionManager {
       self.auto_approve.load(Ordering::SeqCst),
       &self.fake_location_js(),
     );
+    let fake_location_json = {
+      let fl = self
+        .fake_location
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+      let effective_timezone = if fl.enabled {
+        Some(fl.timezone.clone())
+      } else {
+        account.timezone.clone()
+      };
+      let locale = if fl.enabled {
+        if fl.locale.trim().is_empty() {
+          crate::storage::locale_for_fake_location(&fl.label, &fl.timezone)
+            .to_string()
+        } else {
+          fl.locale.trim().to_string()
+        }
+      } else {
+        String::new()
+      };
+      Some(
+        serde_json::json!({
+          "enabled": fl.enabled,
+          "latitude": fl.latitude_e6 as f64 / 1_000_000.0,
+          "longitude": fl.longitude_e6 as f64 / 1_000_000.0,
+          "accuracy": fl.accuracy_m,
+          "timezone": effective_timezone,
+          "locale": locale,
+        })
+        .to_string(),
+      )
+    };
     let payload = crate::platform::mobile::OpenMobileAccountPayload {
       provider_id: account.provider_id.as_str().to_string(),
       provider_name: spec.info.short_name,
@@ -3368,6 +3401,7 @@ impl SessionManager {
       proxy_url: resolved_mobile_proxy,
       timezone: account.timezone.clone(),
       timezone_init_script,
+      fake_location_json,
       desktop_bridge_script,
       extension_script,
       extension_panel_json: Some(extension_panel_json),

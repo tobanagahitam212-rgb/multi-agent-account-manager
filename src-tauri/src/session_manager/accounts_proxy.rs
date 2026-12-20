@@ -149,7 +149,7 @@ impl SessionManager {
     let effective_via_relay = clean_pool_id.is_none()
       && proxy_url.is_some()
       && proxy_via_relay.unwrap_or(false);
-    let timezone = platform::parse_account_timezone(raw_timezone.unwrap_or_default())?;
+    let mut timezone = platform::parse_account_timezone(raw_timezone.unwrap_or_default())?;
     let mut proxy_raw = proxy_url.clone().unwrap_or_default();
 
     let cookie_raw_opt = raw_cookies
@@ -201,8 +201,15 @@ impl SessionManager {
       };
 
       if let Some(ref pid) = clean_pool_id {
-        if !locked.store.proxy_pools.iter().any(|p| &p.id == pid) {
+        let Some(pool) = locked.store.proxy_pools.iter().find(|p| &p.id == pid) else {
           return Err("所选代理池不存在".to_string());
+        };
+        // Pool linked timezone: a new account bound to this pool
+        // inherits it when the add dialog left timezone empty.
+        if timezone.is_none() {
+          if let Some(pool_tz) = pool.timezone.as_deref() {
+            timezone = platform::parse_account_timezone(pool_tz).ok().flatten();
+          }
         }
       }
 

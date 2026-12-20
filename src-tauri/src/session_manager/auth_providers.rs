@@ -2547,6 +2547,7 @@ impl SessionManager {
         proxy_url: resolved_mobile_proxy,
         timezone,
         timezone_init_script,
+        fake_location_json: None,
         desktop_bridge_script,
         extension_script,
         extension_panel_json: Some(extension_panel_json),
