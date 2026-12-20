@@ -3,7 +3,10 @@ package com.hendra.musemultiapp
 import android.app.AlertDialog
 import android.app.DownloadManager
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
@@ -68,7 +71,7 @@ class GeckoAccountActivity : AppCompatActivity() {
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.WHITE)
+            setBackgroundColor(stageBg)
         }
         root.addView(buildToolbar())
         val content = FrameLayout(this)
@@ -84,6 +87,7 @@ class GeckoAccountActivity : AppCompatActivity() {
             insets
         }
 
+        GeckoSpike.registerPromptActivity(this)
         GeckoSpike.permissionPrompt = { extension, permissions, origins, dataCollection ->
             promptInstall(extension, permissions, origins, dataCollection)
         }
@@ -132,29 +136,81 @@ class GeckoAccountActivity : AppCompatActivity() {
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
+    // Source-app palette (src/styles.css :root / [data-theme=dark]) and
+    // font stack (-apple-system -> Android sans-serif), so the account
+    // browser bar matches the manager instead of stock white/grey.
+    private val dark: Boolean
+        get() = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+    private val railBg get() = Color.parseColor(if (dark) "#111622" else "#F2F5FA")
+    private val listBg get() = Color.parseColor(if (dark) "#151B28" else "#FFFFFF")
+    private val stageBg get() = Color.parseColor(if (dark) "#0F141F" else "#F7F9FC")
+    private val borderColor get() = Color.parseColor(if (dark) "#252F44" else "#E6EBF2")
+    private val borderStrong get() = Color.parseColor(if (dark) "#33415C" else "#D0DAE7")
+    private val textMain get() = Color.parseColor(if (dark) "#F1F5F9" else "#111827")
+    private val textSub get() = Color.parseColor(if (dark) "#94A3B8" else "#64748B")
+    private val primary get() = Color.parseColor(if (dark) "#3B82F6" else "#0064E0")
+
+    private fun rounded(fill: Int, stroke: Int, radiusDp: Int = 8): GradientDrawable =
+        GradientDrawable().apply {
+            setColor(fill)
+            setStroke(dp(1), stroke)
+            cornerRadius = dp(radiusDp).toFloat()
+        }
+
+    /** Source .btn geometry: 8dp radius, 1px border-strong, list-bg fill,
+     * text-main, medium weight — scaled to a 44dp touch target. */
+    private fun sourceButton(label: String, primaryStyle: Boolean = false): Button =
+        Button(this).apply {
+            text = label
+            isAllCaps = false
+            textSize = 13f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextColor(if (primaryStyle) Color.WHITE else textMain)
+            background = rounded(if (primaryStyle) primary else listBg, borderStrong)
+            stateListAnimator = null
+            minHeight = dp(44)
+            minimumHeight = dp(44)
+            setPadding(dp(12), 0, dp(12), 0)
+        }
+
+    private fun sourceText(label: String, size: Float, color: Int, medium: Boolean = false) =
+        TextView(this).apply {
+            text = label
+            textSize = size
+            setTextColor(color)
+            typeface = if (medium) {
+                Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            } else {
+                Typeface.SANS_SERIF
+            }
+        }
+
     private fun buildToolbar(): LinearLayout {
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(8), dp(4), dp(8), dp(4))
-            setBackgroundColor(Color.rgb(243, 243, 243))
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            setBackgroundColor(railBg)
         }
-        val back = Button(this).apply {
-            text = "←"
+        val back = sourceButton("\u2190").apply {
+            textSize = 17f
             layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+            contentDescription = "Kembali ke daftar akun"
             setOnClickListener { finish() }
         }
         val spacer = View(this).apply {
             layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f)
         }
-        val puzzle = Button(this).apply {
-            text = "🧩"
+        val puzzle = sourceButton("\uD83E\uDDE9").apply {
             layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+            contentDescription = "Ekstensi"
             setOnClickListener { showExtensionPanel() }
         }
-        val refresh = Button(this).apply {
-            text = "Refresh"
-            layoutParams = LinearLayout.LayoutParams(-2, dp(44))
+        val refresh = sourceButton("Refresh").apply {
+            layoutParams = LinearLayout.LayoutParams(-2, dp(44)).apply {
+                marginStart = dp(8)
+            }
             setOnClickListener { session?.reload() }
         }
         bar.addView(back); bar.addView(spacer); bar.addView(puzzle); bar.addView(refresh)
@@ -273,27 +329,29 @@ class GeckoAccountActivity : AppCompatActivity() {
         closePopupPanel()
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.WHITE)
+            background = rounded(listBg, borderColor, 12)
             setPadding(dp(12), dp(12), dp(12), dp(12))
             elevation = dp(8).toFloat()
         }
-        panel.addView(TextView(this).apply {
-            text = "Ekstensi GeckoView"
-            textSize = 16f
-        })
+        panel.addView(sourceText("Ekstensi", 15f, textMain, medium = true))
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        panel.addView(ScrollView(this).apply { addView(list) },
-            LinearLayout.LayoutParams(-1, dp(320)))
-        panel.addView(Button(this).apply {
-            text = "Pasang XPI AMO dari URL"
+        panel.addView(
+            ScrollView(this).apply { addView(list) },
+            LinearLayout.LayoutParams(-1, -2).apply {
+                topMargin = dp(8)
+                bottomMargin = dp(8)
+            },
+        )
+        panel.addView(sourceButton("Pasang dari URL (AMO / Chrome / XPI)").apply {
+            layoutParams = LinearLayout.LayoutParams(-1, dp(44))
             setOnClickListener { promptInstallFromUrl() }
         })
-        panel.addView(Button(this).apply {
-            text = "Pasang file (.xpi/.zip/.crx)"
+        panel.addView(sourceButton("Pasang file (.xpi/.zip/.crx)").apply {
+            layoutParams = LinearLayout.LayoutParams(-1, dp(44)).apply { topMargin = dp(8) }
             setOnClickListener { pickExtensionFile() }
         })
-        panel.addView(Button(this).apply {
-            text = "Tutup"
+        panel.addView(sourceButton("Tutup").apply {
+            layoutParams = LinearLayout.LayoutParams(-1, dp(44)).apply { topMargin = dp(8) }
             setOnClickListener { closePopupPanel() }
         })
         showPanel(panel)
@@ -302,22 +360,29 @@ class GeckoAccountActivity : AppCompatActivity() {
             runOnUiThread {
                 list.removeAllViews()
                 if (extensions.isNullOrEmpty()) {
-                    list.addView(TextView(this).apply {
-                        text = "Belum ada ekstensi terpasang."
-                    })
+                    list.addView(sourceText("Belum ada ekstensi terpasang.", 13f, textSub))
                 }
                 extensions?.forEach { extension ->
                     extensionsById[extension.id] = extension
                     attachActionDelegate(extension)
                     val name = extension.metaData.name ?: extension.id
                     val badge = actions[extension.id]?.badgeText
-                    list.addView(Button(this).apply {
-                        text = if (badge.isNullOrBlank()) name else "$name ($badge)"
+                    val enabled = extension.metaData.enabled
+                    list.addView(sourceButton(
+                        (if (badge.isNullOrBlank()) name else "$name ($badge)") +
+                            if (enabled) "" else " \u00B7 nonaktif",
+                    ).apply {
+                        gravity = Gravity.CENTER_VERTICAL or Gravity.START
+                        layoutParams = LinearLayout.LayoutParams(-1, dp(44)).apply {
+                            bottomMargin = dp(6)
+                        }
                         setOnClickListener {
                             val action = actions[extension.id]
-                            if (action != null) {
+                            if (action != null && enabled) {
                                 closePopupPanel()
                                 action.click() // triggers onTogglePopup
+                            } else if (!enabled) {
+                                toast("Ekstensi nonaktif. Nyalakan dari menu Saya \u2192 Ekstensi Browser.")
                             } else {
                                 toast("Ekstensi ini tidak punya tombol/popup.")
                             }
@@ -325,7 +390,9 @@ class GeckoAccountActivity : AppCompatActivity() {
                     })
                 }
             }
-        }, { error -> runOnUiThread { toast("Gagal memuat ekstensi: ${error?.message}") } })
+        }, { error ->
+            runOnUiThread { toast("Gagal memuat ekstensi: ${GeckoSpike.describeError(error)}") }
+        })
     }
 
     private fun refreshExtensionDelegates() {
@@ -391,11 +458,10 @@ class GeckoAccountActivity : AppCompatActivity() {
         view.setSession(popup)
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.WHITE)
+            background = rounded(listBg, borderColor, 12)
             elevation = dp(8).toFloat()
         }
-        panel.addView(Button(this).apply {
-            text = "✕"
+        panel.addView(sourceButton("\u2715").apply {
             layoutParams = LinearLayout.LayoutParams(dp(44), dp(44)).apply {
                 gravity = Gravity.END
             }
@@ -492,9 +558,13 @@ class GeckoAccountActivity : AppCompatActivity() {
     }
 
     private fun promptInstallFromUrl() {
-        val input = EditText(this).apply { hint = "https://addons.mozilla.org/.../file.xpi" }
+        val input = EditText(this).apply {
+            hint = "URL AMO / Chrome Web Store / .xpi / .zip / .crx"
+            setTextColor(textMain)
+            setHintTextColor(textSub)
+        }
         AlertDialog.Builder(this)
-            .setTitle("Pasang XPI AMO (signed)")
+            .setTitle("Pasang ekstensi dari URL")
             .setView(input)
             .setPositiveButton("Pasang") { _, _ ->
                 val url = input.text.toString().trim()
@@ -502,10 +572,22 @@ class GeckoAccountActivity : AppCompatActivity() {
                     toast("URL harus https.")
                     return@setPositiveButton
                 }
-                GeckoSpike.installSigned(this, url).accept(
-                    { ext -> runOnUiThread { toast("Terpasang: ${ext?.metaData?.name ?: ext?.id}"); refreshExtensionDelegates() } },
-                    { error -> runOnUiThread { toast("Gagal pasang: ${error?.message}") } },
-                )
+                closePopupPanel()
+                toast("Memasang ekstensi\u2026")
+                GeckoSpike.installFromUrl(this, url) { result ->
+                    runOnUiThread {
+                        result.fold(
+                            onSuccess = { ext ->
+                                toast("Terpasang: ${ext.metaData.name ?: ext.id}")
+                                refreshExtensionDelegates()
+                                showExtensionPanel()
+                            },
+                            onFailure = { error ->
+                                toast("Gagal pasang: ${GeckoSpike.describeError(error)}")
+                            },
+                        )
+                    }
+                }
             }
             .setNegativeButton("Batal", null)
             .show()
@@ -554,8 +636,8 @@ class GeckoAccountActivity : AppCompatActivity() {
                 }
                 if (name.endsWith(".xpi", ignoreCase = true)) {
                     GeckoSpike.installSigned(this, Uri.fromFile(local).toString()).accept(
-                        { ext -> runOnUiThread { toast("Terpasang: ${ext?.metaData?.name ?: ext?.id}"); refreshExtensionDelegates() } },
-                        { error -> runOnUiThread { toast("Gagal pasang XPI: ${error?.message}") } },
+                        { ext -> runOnUiThread { toast("Terpasang: ${ext?.metaData?.name ?: ext?.id}"); refreshExtensionDelegates(); showExtensionPanel() } },
+                        { error -> runOnUiThread { toast("Gagal pasang XPI: ${GeckoSpike.describeError(error)}") } },
                     )
                 } else {
                     confirmUnsignedInstall(local)
@@ -580,9 +662,10 @@ class GeckoAccountActivity : AppCompatActivity() {
                             onSuccess = { ext ->
                                 toast("Terpasang: ${ext.metaData.name ?: ext.id}")
                                 refreshExtensionDelegates()
+                                showExtensionPanel()
                             },
                             onFailure = { error ->
-                                toast("Gagal pasang unsigned: ${error.message}")
+                                toast("Gagal pasang unsigned: ${GeckoSpike.describeError(error)}")
                             },
                         )
                     }

@@ -237,6 +237,19 @@ class MockLocationArgs {
 }
 
 @InvokeArg
+class GeckoInstallExtensionArgs {
+    var url: String? = null
+    var path: String? = null
+    var sourceUrl: String? = null
+}
+
+@InvokeArg
+class GeckoExtensionIdArgs {
+    var id: String = ""
+    var enabled: Boolean = true
+}
+
+@InvokeArg
 class MockMovementArgs {
     var speedMps: Double = 0.0
     var bearingDeg: Double = 0.0
@@ -269,6 +282,9 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
     private val localNetPermSeq = AtomicInteger(0)
 
     override fun load(webView: WebView) {
+        // Manager activity can show GeckoView install permission dialogs
+        // when an extension is installed from the Me page.
+        GeckoSpike.registerPromptActivity(activity)
         if (backCallbackInstalled) return
         val compActivity = activity as? ComponentActivity ?: return
         backCallbackInstalled = true
@@ -301,6 +317,119 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
+
+    // ---- GeckoView extensions: the single system shared by the Me
+    // dialog and the account-browser puzzle panel. ----
+
+    private fun geckoExtensionMeta(
+        extension: org.mozilla.geckoview.WebExtension,
+        sourceUrl: String? = null,
+    ): JSObject {
+        val meta = extension.metaData
+        return JSObject().apply {
+            put("id", extension.id)
+            put("name", meta.name ?: extension.id)
+            put("version", meta.version ?: "")
+            put("description", meta.description ?: "")
+            put("enabled", meta.enabled)
+            put("manifestVersion", 0)
+            put("contentScripts", JSArray())
+            put("iconDataUrl", null as String?)
+            put("warnings", JSArray())
+            put("installedAtMs", 0)
+            put("chromeId", null as String?)
+            put("sourceUrl", sourceUrl ?: meta.amoListingUrl ?: meta.downloadUrl)
+            put("popupPath", null as String?)
+            put("optionsPath", meta.optionsPageUrl)
+        }
+    }
+
+    @Command
+    fun geckoListExtensions(invoke: Invoke) {
+        GeckoSpike.registerPromptActivity(activity)
+        GeckoSpike.installedExtensions(activity).accept({ extensions ->
+            val items = JSArray()
+            extensions?.forEach { items.put(geckoExtensionMeta(it)) }
+            invoke.resolve(JSObject().apply { put("items", items) })
+        }, { error -> invoke.reject(GeckoSpike.describeError(error)) })
+    }
+
+    @Command
+    fun geckoInstallExtension(invoke: Invoke) {
+        GeckoSpike.registerPromptActivity(activity)
+        val args = invoke.parseArgs(GeckoInstallExtensionArgs::class.java)
+        val onDone: (Result<org.mozilla.geckoview.WebExtension>) -> Unit = { result ->
+            result.fold(
+                onSuccess = { extension ->
+                    invoke.resolve(JSObject().apply {
+                        put("item", geckoExtensionMeta(extension, args.sourceUrl ?: args.url))
+                    })
+                },
+                onFailure = { error -> invoke.reject(GeckoSpike.describeError(error)) },
+            )
+        }
+        val path = args.path
+        val url = args.url
+        when {
+            !path.isNullOrBlank() -> {
+                val file = File(path)
+                if (!file.isFile) {
+                    invoke.reject("File ekstensi tidak ditemukan: $path")
+                    return
+                }
+                if (file.name.endsWith(".xpi", ignoreCase = true)) {
+                    GeckoSpike.installFromFile(activity, file, onDone)
+                } else {
+                    // Chrome package: explicit unsigned consent first.
+                    activity.runOnUiThread {
+                        androidx.appcompat.app.AlertDialog.Builder(activity)
+                            .setTitle("Ekstensi Chrome belum ditandatangani Mozilla")
+                            .setMessage(
+                                "File ini akan dikonversi menjadi XPI unsigned dan dipasang " +
+                                    "di GeckoView dengan mematikan sementara pemeriksaan tanda tangan. " +
+                                    "Hanya lanjutkan bila kamu percaya sumbernya.",
+                            )
+                            .setPositiveButton("Saya paham, pasang") { _, _ ->
+                                GeckoSpike.installFromFile(activity, file, onDone)
+                            }
+                            .setNegativeButton("Batal") { _, _ ->
+                                invoke.reject("Instalasi dibatalkan")
+                            }
+                            .setOnCancelListener { invoke.reject("Instalasi dibatalkan") }
+                            .show()
+                    }
+                }
+            }
+            !url.isNullOrBlank() -> GeckoSpike.installFromUrl(activity, url, onDone)
+            else -> invoke.reject("URL atau file ekstensi kosong")
+        }
+    }
+
+    @Command
+    fun geckoSetExtensionEnabled(invoke: Invoke) {
+        val args = invoke.parseArgs(GeckoExtensionIdArgs::class.java)
+        GeckoSpike.setEnabled(activity, args.id, args.enabled) { result ->
+            result.fold(
+                onSuccess = { extension ->
+                    invoke.resolve(JSObject().apply {
+                        put("item", geckoExtensionMeta(extension))
+                    })
+                },
+                onFailure = { error -> invoke.reject(GeckoSpike.describeError(error)) },
+            )
+        }
+    }
+
+    @Command
+    fun geckoUninstallExtension(invoke: Invoke) {
+        val args = invoke.parseArgs(GeckoExtensionIdArgs::class.java)
+        GeckoSpike.uninstall(activity, args.id) { result ->
+            result.fold(
+                onSuccess = { invoke.resolve(JSObject()) },
+                onFailure = { error -> invoke.reject(GeckoSpike.describeError(error)) },
+            )
+        }
+    }
 
     @Command
     fun openDeveloperSettings(invoke: Invoke) {

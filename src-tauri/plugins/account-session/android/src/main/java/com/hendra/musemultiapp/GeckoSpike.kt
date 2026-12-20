@@ -2,6 +2,8 @@ package com.hendra.musemultiapp
 
 import com.hendra.musemultiapp.session.BuildConfig
 
+import android.app.Activity
+import android.app.AlertDialog
 import android.content.Context
 import android.net.Uri
 import android.util.Log
@@ -13,7 +15,13 @@ import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.WebExtension
 import org.mozilla.geckoview.WebExtensionController
 import java.io.File
-import java.io.FileOutputStream
+import java.lang.ref.WeakReference
+import java.net.HttpURLConnection
+import java.net.URL
+import java.io.File
+import java.lang.ref.WeakReference
+import java.net.HttpURLConnection
+import java.net.URLOutputStream
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
@@ -65,6 +73,60 @@ object GeckoSpike {
         WebExtension, Array<String>, Array<String>, Array<String>,
     ) -> GeckoResult<AllowOrDeny>)? = null
 
+    /** Foreground activity that can show the install permission dialog
+     * when install starts from the manager (Me) page instead of the
+     * account browser. Registered by the plugin and Gecko activity. */
+    @Volatile
+    var promptActivity: WeakReference<Activity>? = null
+
+    fun registerPromptActivity(activity: Activity) {
+        promptActivity = WeakReference(activity)
+    }
+
+    /** Real failure cause, never "null": Gecko install exceptions carry
+     * a code/state, other throwables their class and message chain. */
+    fun describeError(error: Throwable?): String {
+        if (error == null) return "GeckoView menolak instalasi tanpa rincian error"
+        if (error is WebExtension.InstallException) {
+            return "Instalasi ditolak GeckoView (code=${error.code}, state=${error.state})" +
+                (error.message?.let { ": $it" } ?: "")
+        }
+        val parts = mutableListOf<String>()
+        var current: Throwable? = error
+        while (current != null && parts.size < 3) {
+            val message = current.message?.takeIf { it.isNotBlank() }
+            parts += if (message != null) "${current.javaClass.simpleName}: $message"
+            else current.javaClass.simpleName
+            current = current.cause
+        }
+        return parts.joinToString(" <- ")
+    }
+
+    private fun defaultPrompt(
+        extension: WebExtension,
+        permissions: Array<out String>,
+        origins: Array<out String>,
+        dataCollection: Array<out String>,
+        onAllow: () -> Unit,
+        onDeny: () -> Unit,
+    ): Boolean {
+        val activity = promptActivity?.get() ?: return false
+        if (activity.isFinishing || activity.isDestroyed) return false
+        activity.runOnUiThread {
+            val name = extension.metaData.name ?: extension.id
+            val detail = (permissions + origins + dataCollection)
+                .joinToString("\n").ifBlank { "-" }
+            AlertDialog.Builder(activity)
+                .setTitle("Pasang ekstensi?")
+                .setMessage("$name\n\nIzin yang diminta:\n$detail")
+                .setPositiveButton("Pasang") { _, _ -> onAllow() }
+                .setNegativeButton("Batal") { _, _ -> onDeny() }
+                .setOnCancelListener { onDeny() }
+                .show()
+        }
+        return true
+    }
+
     private class PromptDelegate(private val appContext: Context) :
         WebExtensionController.PromptDelegate {
         override fun onInstallPromptRequest(
@@ -83,10 +145,27 @@ object GeckoSpike {
                     dataCollectionPermissions as Array<String>,
                 )
             } else {
-                // No UI attached: deny rather than silently install.
-                GeckoResult.fromValue(
-                    WebExtension.PermissionPromptResponse(false, false, false),
+                val result = GeckoResult<WebExtension.PermissionPromptResponse>()
+                val shown = defaultPrompt(
+                    extension, permissions, origins, dataCollectionPermissions,
+                    onAllow = {
+                        result.complete(
+                            WebExtension.PermissionPromptResponse(true, false, true),
+                        )
+                    },
+                    onDeny = {
+                        result.complete(
+                            WebExtension.PermissionPromptResponse(false, false, false),
+                        )
+                    },
                 )
+                if (!shown) {
+                    // No UI attached: deny rather than silently install.
+                    result.complete(
+                        WebExtension.PermissionPromptResponse(false, false, false),
+                    )
+                }
+                result
             }
         }
 
@@ -124,7 +203,14 @@ object GeckoSpike {
                     dataCollectionPermissions as Array<String>,
                 )
             } else {
-                GeckoResult.fromValue(AllowOrDeny.DENY)
+                val result = GeckoResult<AllowOrDeny>()
+                val shown = defaultPrompt(
+                    extension, permissions, origins, dataCollectionPermissions,
+                    onAllow = { result.complete(AllowOrDeny.ALLOW) },
+                    onDeny = { result.complete(AllowOrDeny.DENY) },
+                )
+                if (!shown) result.complete(AllowOrDeny.DENY)
+                result
             }
         }
     }
@@ -197,6 +283,189 @@ object GeckoSpike {
         } catch (t: Throwable) {
             Log.w(TAG, "restore signature pref failed", t)
         }
+    }
+
+    /**
+     * Install any supported package file into the same GeckoView runtime
+     * the account browser reads: signed .xpi directly, Chrome .zip/.crx
+     * converted to unsigned XPI (caller obtained consent). This is the
+     * single extension system shared by the Me dialog and the puzzle
+     * panel, so an extension installed in Me appears in the browser.
+     */
+    fun installFromFile(
+        context: Context,
+        source: File,
+        onDone: (Result<WebExtension>) -> Unit,
+    ) {
+        if (source.name.endsWith(".xpi", ignoreCase = true)) {
+            installSigned(context, Uri.fromFile(source).toString()).accept(
+                { ext ->
+                    if (ext != null) onDone(Result.success(ext))
+                    else onDone(Result.failure(IllegalStateException("Install returned no extension")))
+                },
+                { error -> onDone(Result.failure(error ?: IllegalStateException("XPI install failed"))) },
+            )
+        } else {
+            installChromeConverted(context, source, onDone)
+        }
+    }
+
+    /**
+     * Install from a URL the user pasted: AMO add-on page (resolved via
+     * the public AMO API to the latest signed XPI), direct https .xpi,
+     * or direct https .zip/.crx (downloaded, then converted). Chrome Web
+     * Store URLs are resolved by the Rust side before reaching here.
+     */
+    fun installFromUrl(
+        context: Context,
+        url: String,
+        onDone: (Result<WebExtension>) -> Unit,
+    ) {
+        Thread {
+            try {
+                val amoSlug = amoSlugFromUrl(url)
+                when {
+                    amoSlug != null -> {
+                        val xpiUrl = resolveAmoXpiUrl(amoSlug)
+                        installSigned(context, xpiUrl).accept(
+                            { ext ->
+                                if (ext != null) onDone(Result.success(ext))
+                                else onDone(Result.failure(IllegalStateException("Install returned no extension")))
+                            },
+                            { error -> onDone(Result.failure(error ?: IllegalStateException("AMO install failed"))) },
+                        )
+                    }
+                    url.substringBefore('?').endsWith(".xpi", ignoreCase = true) -> {
+                        installSigned(context, url).accept(
+                            { ext ->
+                                if (ext != null) onDone(Result.success(ext))
+                                else onDone(Result.failure(IllegalStateException("Install returned no extension")))
+                            },
+                            { error -> onDone(Result.failure(error ?: IllegalStateException("XPI install failed"))) },
+                        )
+                    }
+                    else -> {
+                        val file = downloadToCache(context, url)
+                        installFromFile(context, file, onDone)
+                    }
+                }
+            } catch (t: Throwable) {
+                onDone(Result.failure(t))
+            }
+        }.start()
+    }
+
+    fun amoSlugFromUrl(url: String): String? {
+        val uri = try { Uri.parse(url) } catch (_: Throwable) { return null }
+        if (uri.host != "addons.mozilla.org") return null
+        val segments = uri.pathSegments ?: return null
+        val addonIndex = segments.indexOf("addon")
+        if (addonIndex < 0 || addonIndex + 1 >= segments.size) return null
+        return segments[addonIndex + 1].takeIf { it.isNotBlank() }
+    }
+
+    private fun resolveAmoXpiUrl(slug: String): String {
+        val api = "https://addons.mozilla.org/api/v5/addons/addon/$slug/"
+        val body = httpGetText(api)
+            ?: throw IllegalStateException("Add-on AMO tidak ditemukan: $slug")
+        val file = JSONObject(body)
+            .optJSONObject("current_version")
+            ?.optJSONObject("file")
+            ?: throw IllegalStateException("AMO tidak menyediakan file XPI untuk $slug")
+        val xpiUrl = file.optString("url")
+        if (!xpiUrl.startsWith("https://")) {
+            throw IllegalStateException("AMO mengembalikan URL XPI tidak valid untuk $slug")
+        }
+        return xpiUrl
+    }
+
+    private fun httpGetText(url: String): String? {
+        val connection = URL(url).openConnection() as HttpURLConnection
+        connection.connectTimeout = 15000
+        connection.readTimeout = 30000
+        connection.setRequestProperty("Accept", "application/json")
+        return try {
+            if (connection.responseCode !in 200..299) null
+            else connection.inputStream.bufferedReader().use { it.readText() }
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    private fun downloadToCache(context: Context, url: String): File {
+        val connection = URL(url).openConnection() as HttpURLConnection
+        connection.connectTimeout = 15000
+        connection.readTimeout = 60000
+        connection.instanceFollowRedirects = true
+        try {
+            if (connection.responseCode !in 200..299) {
+                throw IllegalStateException("Unduhan gagal: HTTP ${connection.responseCode}")
+            }
+            val name = Uri.parse(url).lastPathSegment
+                ?.replace(Regex("[^A-Za-z0-9._-]"), "_")
+                ?.takeIf { it.contains('.') } ?: "extension.zip"
+            val out = File(
+                File(context.cacheDir, "gecko-spike").apply { mkdirs() },
+                "download-${System.currentTimeMillis()}-$name",
+            )
+            connection.inputStream.use { input ->
+                out.outputStream().use { input.copyTo(it) }
+            }
+            if (out.length() == 0L) throw IllegalStateException("Unduhan kosong")
+            if (out.length() > 50L * 1024 * 1024) {
+                out.delete()
+                throw IllegalStateException("File ekstensi terlalu besar (maks 50 MB)")
+            }
+            return out
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    fun setEnabled(
+        context: Context,
+        id: String,
+        enabled: Boolean,
+        onDone: (Result<WebExtension>) -> Unit,
+    ) {
+        installedExtensions(context).accept({ extensions ->
+            val extension = extensions?.firstOrNull { it.id == id }
+            if (extension == null) {
+                onDone(Result.failure(IllegalStateException("Ekstensi tidak ditemukan: $id")))
+                return@accept
+            }
+            val controller = runtime(context).webExtensionController
+            val result = if (enabled) {
+                controller.enable(extension, WebExtensionController.EnableSource.USER)
+            } else {
+                controller.disable(extension, WebExtensionController.EnableSource.USER)
+            }
+            result.accept(
+                { ext ->
+                    if (ext != null) onDone(Result.success(ext))
+                    else onDone(Result.failure(IllegalStateException("GeckoView tidak mengembalikan ekstensi")))
+                },
+                { error -> onDone(Result.failure(error ?: IllegalStateException("Gagal mengubah status ekstensi"))) },
+            )
+        }, { error -> onDone(Result.failure(error ?: IllegalStateException("Gagal memuat ekstensi"))) })
+    }
+
+    fun uninstall(
+        context: Context,
+        id: String,
+        onDone: (Result<Unit>) -> Unit,
+    ) {
+        installedExtensions(context).accept({ extensions ->
+            val extension = extensions?.firstOrNull { it.id == id }
+            if (extension == null) {
+                onDone(Result.failure(IllegalStateException("Ekstensi tidak ditemukan: $id")))
+                return@accept
+            }
+            runtime(context).webExtensionController.uninstall(extension).accept(
+                { onDone(Result.success(Unit)) },
+                { error -> onDone(Result.failure(error ?: IllegalStateException("Gagal menghapus ekstensi"))) },
+            )
+        }, { error -> onDone(Result.failure(error ?: IllegalStateException("Gagal memuat ekstensi"))) })
     }
 
     fun installedExtensions(context: Context): GeckoResult<List<WebExtension>> {
