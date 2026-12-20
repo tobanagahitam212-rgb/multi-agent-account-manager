@@ -27,6 +27,11 @@ pub struct OpenMobileAccountPayload {
   pub proxy_url: Option<String>,
   pub timezone: Option<String>,
   pub timezone_init_script: Option<String>,
+  /// Structured fake-location + effective timezone/locale JSON for the
+  /// GeckoView built-in content script (the init script string alone
+  /// cannot be parsed back reliably on the Android side).
+  #[serde(default)]
+  pub fake_location_json: Option<String>,
   pub switch_seq: u64,
   pub view_instance_id: u64,
   pub is_cold_start: bool,
