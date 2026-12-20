@@ -120,6 +120,7 @@ class OpenSessionArgs {
     var proxyUrl: String? = null
     var timezone: String? = null
     var timezoneInitScript: String? = null
+    var fakeLocationJson: String? = null
     var switchSeq: Long = 0L
     var viewInstanceId: Long = 0L
     var isColdStart: Boolean = false
@@ -641,6 +642,19 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                             putExtra("gecko_uuid", args.uuid)
                             putExtra("gecko_entry_url", args.entryUrl)
                             putExtra("gecko_alias", args.alias)
+                            // Account browser parity with the WebView
+                            // fallback: allowed hosts (external-link
+                            // routing), fake-location/timezone/locale
+                            // init script + structured config, and the
+                            // per-account proxy.
+                            putStringArrayListExtra(
+                                "gecko_allowed_hosts",
+                                ArrayList(args.allowedHosts.toList()),
+                            )
+                            putExtra("gecko_init_script", args.timezoneInitScript)
+                            putExtra("gecko_fake_location_json", args.fakeLocationJson)
+                            putExtra("gecko_timezone", args.timezone)
+                            putExtra("gecko_proxy_url", args.proxyUrl)
                         }
                         activity.startActivity(geckoIntent)
                         invoke.resolve(JSObject())

@@ -52,6 +52,17 @@ object GeckoSpike {
         val created = GeckoRuntime.create(context.applicationContext)
         created.webExtensionController.setPromptDelegate(PromptDelegate(context.applicationContext))
         runtime = created
+        // Startup reset: if a previous process died while the unsigned
+        // install pref was flipped, restore signature checking now.
+        val prefs = context.applicationContext
+            .getSharedPreferences("gecko_spike", Context.MODE_PRIVATE)
+        if (prefs.getBoolean("signatures_pref_touched", false)) {
+            prefs.edit().putBoolean("signatures_pref_touched", false).apply()
+            restoreSignaturePref()
+        }
+        // No account browser is open yet in this process: a proxy pref
+        // left by a previous process must not route this session.
+        clearAccountProxy()
         return created
     }
 
@@ -142,7 +153,7 @@ object GeckoSpike {
         if (activity.isFinishing || activity.isDestroyed) return false
         activity.runOnUiThread {
             val name = extension.metaData.name ?: extension.id
-            val detail = (permissions + origins + dataCollection)
+            val detail: String = (permissions.asList() + origins.asList() + dataCollection.asList())
                 .joinToString("\n").ifBlank { "-" }
             AlertDialog.Builder(activity)
                 .setTitle("Pasang ekstensi?")
@@ -271,6 +282,9 @@ object GeckoSpike {
         Thread {
             try {
                 val xpi = ChromeToXpiConverter.convert(context, source)
+                context.applicationContext
+                    .getSharedPreferences("gecko_spike", Context.MODE_PRIVATE)
+                    .edit().putBoolean("signatures_pref_touched", true).apply()
                 GeckoPreferenceController.setGeckoPref(
                     "xpinstall.signatures.required", false,
                     GeckoPreferenceController.PREF_BRANCH_USER,
@@ -282,11 +296,13 @@ object GeckoSpike {
                                 WebExtensionController.INSTALLATION_METHOD_FROM_FILE,
                             ).accept(
                                 { ext ->
+                                    xpi.delete()
                                     restoreSignaturePref()
                                     if (ext != null) onDone(Result.success(ext))
                                     else onDone(Result.failure(IllegalStateException("Install returned no extension")))
                                 },
                                 { error ->
+                                    xpi.delete()
                                     restoreSignaturePref()
                                     onDone(Result.failure(error ?: IllegalStateException("Unsigned install failed")))
                                 },
@@ -303,6 +319,10 @@ object GeckoSpike {
     }
 
     private fun restoreSignaturePref() {
+        // Restore the original (default) value: signature checking ON.
+        // GeckoView exposes no about:config, so the pref can only have
+        // been flipped by our own unsigned-install path; the touched
+        // flag above lets startup repair a crash mid-install.
         try {
             GeckoPreferenceController.setGeckoPref(
                 "xpinstall.signatures.required", true,
@@ -310,6 +330,63 @@ object GeckoSpike {
             )
         } catch (t: Throwable) {
             Log.w(TAG, "restore signature pref failed", t)
+        }
+    }
+
+    // ---- Per-account proxy (Gecko prefs, runtime-global) ----
+    // GeckoView has no per-session proxy API; prefs are the supported
+    // route. Only one account browser is foreground at a time, so the
+    // account activity applies its proxy on open and clears it on
+    // destroy. The resolved proxy is normally a local http bridge
+    // without auth; userinfo, when present, is not sent (Firefox
+    // would prompt) and is reported to the caller.
+    fun applyAccountProxy(proxyUrl: String?): Boolean {
+        val cleaned = proxyUrl?.trim().orEmpty()
+        if (cleaned.isEmpty()) {
+            clearAccountProxy()
+            return true
+        }
+        val uri = runCatching { Uri.parse(cleaned) }.getOrNull() ?: return false
+        val host = uri.host?.takeIf { it.isNotBlank() } ?: return false
+        val scheme = uri.scheme?.lowercase() ?: "http"
+        val port = if (uri.port > 0) uri.port else when (scheme) {
+            "https" -> 443
+            "socks5", "socks5h", "socks" -> 1080
+            else -> 8080
+        }
+        fun pref(name: String, value: Any) {
+            runCatching {
+                GeckoPreferenceController.setGeckoPref(
+                    name, value, GeckoPreferenceController.PREF_BRANCH_USER,
+                )
+            }
+        }
+        pref("network.proxy.no_proxies_on", "localhost, 127.0.0.1")
+        if (scheme.startsWith("socks")) {
+            pref("network.proxy.socks", host)
+            pref("network.proxy.socks_port", port)
+            pref("network.proxy.socks_version", 5)
+            pref("network.proxy.socks_remote_dns", true)
+            pref("network.proxy.http", "")
+            pref("network.proxy.ssl", "")
+        } else {
+            pref("network.proxy.http", host)
+            pref("network.proxy.http_port", port)
+            pref("network.proxy.ssl", host)
+            pref("network.proxy.ssl_port", port)
+            pref("network.proxy.share_proxy_settings", true)
+            pref("network.proxy.socks", "")
+        }
+        pref("network.proxy.type", 1)
+        return uri.userInfo.isNullOrBlank()
+    }
+
+    fun clearAccountProxy() {
+        runCatching {
+            GeckoPreferenceController.setGeckoPref(
+                "network.proxy.type", 0,
+                GeckoPreferenceController.PREF_BRANCH_USER,
+            )
         }
     }
 
@@ -352,7 +429,22 @@ object GeckoSpike {
         Thread {
             try {
                 val amoSlug = amoSlugFromUrl(url)
+                val chromeId = chromeWebStoreIdFromUrl(url)
                 when {
+                    chromeId != null -> {
+                        // Same resolver as the Me dialog (Rust
+                        // web_store_crx_url): Google's official update
+                        // endpoint serves the signed .crx for the id.
+                        val crxUrl = "https://clients2.google.com/service/update2/crx" +
+                            "?response=redirect&prodversion=144.0.0.0" +
+                            "&acceptformat=crx2,crx3&x=id%3D" + chromeId +
+                            "%26installsource%3Dondemand%26uc"
+                        val file = downloadToCache(context, crxUrl, "$chromeId.crx")
+                        installFromFile(context, file) { result ->
+                            file.delete()
+                            onDone(result)
+                        }
+                    }
                     amoSlug != null -> {
                         val xpiUrl = resolveAmoXpiUrl(amoSlug)
                         installSigned(context, xpiUrl).accept(
@@ -374,13 +466,29 @@ object GeckoSpike {
                     }
                     else -> {
                         val file = downloadToCache(context, url)
-                        installFromFile(context, file, onDone)
+                        installFromFile(context, file) { result ->
+                            file.delete()
+                            onDone(result)
+                        }
                     }
                 }
             } catch (t: Throwable) {
                 onDone(Result.failure(t))
             }
         }.start()
+    }
+
+    /** Chrome Web Store page URL or bare 32-char extension id. */
+    fun chromeWebStoreIdFromUrl(url: String): String? {
+        val trimmed = url.trim()
+        if (Regex("^[a-p]{32}$").matches(trimmed)) return trimmed
+        val uri = try { Uri.parse(trimmed) } catch (_: Throwable) { return null }
+        val host = uri.host?.lowercase() ?: return null
+        if (host != "chromewebstore.google.com" && host != "chrome.google.com") {
+            return null
+        }
+        return uri.pathSegments?.lastOrNull()
+            ?.takeIf { Regex("^[a-p]{32}$").matches(it) }
     }
 
     fun amoSlugFromUrl(url: String): String? {
@@ -420,7 +528,11 @@ object GeckoSpike {
         }
     }
 
-    private fun downloadToCache(context: Context, url: String): File {
+    private fun downloadToCache(
+        context: Context,
+        url: String,
+        forcedName: String? = null,
+    ): File {
         val connection = URL(url).openConnection() as HttpURLConnection
         connection.connectTimeout = 15000
         connection.readTimeout = 60000
@@ -429,20 +541,41 @@ object GeckoSpike {
             if (connection.responseCode !in 200..299) {
                 throw IllegalStateException("Unduhan gagal: HTTP ${connection.responseCode}")
             }
-            val name = Uri.parse(url).lastPathSegment
+            val name = forcedName ?: Uri.parse(url).lastPathSegment
                 ?.replace(Regex("[^A-Za-z0-9._-]"), "_")
                 ?.takeIf { it.contains('.') } ?: "extension.zip"
             val out = File(
                 File(context.cacheDir, "gecko-spike").apply { mkdirs() },
                 "download-${System.currentTimeMillis()}-$name",
             )
-            connection.inputStream.use { input ->
-                out.outputStream().use { input.copyTo(it) }
-            }
-            if (out.length() == 0L) throw IllegalStateException("Unduhan kosong")
-            if (out.length() > 50L * 1024 * 1024) {
+            // Cap enforced DURING the copy, not after: a hostile or
+            // broken server must not fill the disk first.
+            val maxBytes = 50L * 1024 * 1024
+            try {
+                connection.inputStream.use { input ->
+                    out.outputStream().use { output ->
+                        val buffer = ByteArray(64 * 1024)
+                        var total = 0L
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            total += read
+                            if (total > maxBytes) {
+                                throw IllegalStateException(
+                                    "File ekstensi terlalu besar (maks 50 MB)",
+                                )
+                            }
+                            output.write(buffer, 0, read)
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
                 out.delete()
-                throw IllegalStateException("File ekstensi terlalu besar (maks 50 MB)")
+                throw t
+            }
+            if (out.length() == 0L) {
+                out.delete()
+                throw IllegalStateException("Unduhan kosong")
             }
             return out
         } finally {
@@ -496,8 +629,180 @@ object GeckoSpike {
         }, { error -> onDone(Result.failure(error ?: IllegalStateException("Gagal memuat ekstensi"))) })
     }
 
+    const val CONNECTOR_BRIDGE_ID = "connector-bridge@multi-muse"
+    const val FAKE_LOCATION_ID = "fake-location@multi-muse"
+
+    /** User extensions only; the built-in connector bridge is ours. */
     fun installedExtensions(context: Context): GeckoResult<List<WebExtension>> {
-        return runtime(context).webExtensionController.list()
+        val result = GeckoResult<List<WebExtension>>()
+        runtime(context).webExtensionController.list().accept(
+            { extensions ->
+                result.complete(
+                    extensions.orEmpty().filter {
+                        it.id != CONNECTOR_BRIDGE_ID && it.id != FAKE_LOCATION_ID
+                    },
+                )
+            },
+            { error -> result.completeExceptionally(error) },
+        )
+        return result
+    }
+
+    // ---- Built-in connector bridge -------------------------------------
+    // Content script on Meta pages detects Connect clicks and answers
+    // connector-status probes from the account's own session; messages
+    // arrive here through the native-messaging port ("browser").
+    @Volatile
+    var bridgePort: WebExtension.Port? = null
+    @Volatile
+    var bridgeMessageHandler: ((String) -> Unit)? = null
+    @Volatile
+    private var bridgeInstallStarted = false
+
+    @Synchronized
+    fun ensureConnectorBridge(context: Context) {
+        if (bridgeInstallStarted) return
+        bridgeInstallStarted = true
+        val controller = runtime(context).webExtensionController
+        controller.installBuiltIn("resource://android/assets/connector-bridge/")
+            .accept(
+                { extension ->
+                    if (extension == null) {
+                        bridgeInstallStarted = false
+                        return@accept
+                    }
+                    extension.setMessageDelegate(
+                        object : WebExtension.MessageDelegate {
+                            override fun onConnect(port: WebExtension.Port) {
+                                bridgePort = port
+                                port.setDelegate(
+                                    object : WebExtension.PortDelegate {
+                                        override fun onPortMessage(
+                                            message: Any,
+                                            port: WebExtension.Port,
+                                        ) {
+                                            bridgeMessageHandler?.invoke(
+                                                message.toString(),
+                                            )
+                                        }
+
+                                        override fun onDisconnect(
+                                            port: WebExtension.Port,
+                                        ) {
+                                            if (bridgePort === port) {
+                                                bridgePort = null
+                                            }
+                                        }
+                                    },
+                                )
+                            }
+
+                            override fun onMessage(
+                                nativeApp: String,
+                                message: Any,
+                                sender: WebExtension.MessageSender,
+                            ): GeckoResult<Any> {
+                                bridgeMessageHandler?.invoke(message.toString())
+                                return GeckoResult.fromValue(null)
+                            }
+                        },
+                        "browser",
+                    )
+                },
+                { error ->
+                    bridgeInstallStarted = false
+                    Log.w(TAG, "connector bridge install failed: " +
+                        describeError(error))
+                },
+            )
+    }
+
+    // ---- Built-in fake-location profile ------------------------------
+    // Content script on every page applies geolocation + timezone +
+    // language; native sends the profile over the "fake-location"
+    // port and the background stores it for document_start use.
+    @Volatile
+    var fakeLocationPort: WebExtension.Port? = null
+    @Volatile
+    private var fakeLocationInstallStarted = false
+    @Volatile
+    private var pendingFakeLocationProfile: String? = null
+
+    @Synchronized
+    fun ensureFakeLocation(context: Context) {
+        if (fakeLocationInstallStarted) return
+        fakeLocationInstallStarted = true
+        runtime(context).webExtensionController
+            .installBuiltIn("resource://android/assets/fake-location/")
+            .accept(
+                { extension ->
+                    if (extension == null) {
+                        fakeLocationInstallStarted = false
+                        return@accept
+                    }
+                    extension.setMessageDelegate(
+                        object : WebExtension.MessageDelegate {
+                            override fun onConnect(port: WebExtension.Port) {
+                                fakeLocationPort = port
+                                port.setDelegate(
+                                    object : WebExtension.PortDelegate {
+                                        override fun onPortMessage(
+                                            message: Any,
+                                            port: WebExtension.Port,
+                                        ) {
+                                        }
+
+                                        override fun onDisconnect(
+                                            port: WebExtension.Port,
+                                        ) {
+                                            if (fakeLocationPort === port) {
+                                                fakeLocationPort = null
+                                            }
+                                        }
+                                    },
+                                )
+                                pendingFakeLocationProfile?.let { profile ->
+                                    runCatching { port.postMessage(profile) }
+                                }
+                            }
+
+                            override fun onMessage(
+                                nativeApp: String,
+                                message: Any,
+                                sender: WebExtension.MessageSender,
+                            ): GeckoResult<Any> = GeckoResult.fromValue(null)
+                        },
+                        "fake-location",
+                    )
+                },
+                { error ->
+                    fakeLocationInstallStarted = false
+                    Log.w(TAG, "fake location install failed: " +
+                        describeError(error))
+                },
+            )
+    }
+
+    /** Send the account profile (init script + structured config). */
+    fun sendFakeLocationProfile(script: String?, configJson: String?) {
+        val config = configJson?.takeIf { it.isNotBlank() }
+            ?.let { runCatching { JSONObject(it) }.getOrNull() }
+        val message = JSONObject().apply {
+            put("type", "fake-location-config")
+            put("script", script ?: "")
+            if (config != null) put("config", config)
+        }.toString()
+        pendingFakeLocationProfile = message
+        fakeLocationPort?.let { port ->
+            runCatching { port.postMessage(message) }
+        }
+    }
+
+    /** Ask the bridge content script to probe connector status. */
+    fun sendBridgeMessage(json: String): Boolean {
+        val port = bridgePort ?: return false
+        return runCatching { port.postMessage(json); true }
+            .getOrDefault(false)
     }
 }
 
@@ -514,19 +819,58 @@ object ChromeToXpiConverter {
     private val chromeOnlyKeys = listOf(
         "update_url", "key", "oauth2", "sandbox", "side_panel",
         "declarative_net_request", "tts_engine", "file_browser_handlers",
+        "chrome_settings_overrides", "input_components", "nacl_modules",
+        "platforms", "requirements", "spellcheck", "system_indicator",
     )
 
+    // Permissions Firefox actually knows. Chrome-only permissions
+    // (tabCapture, desktopCapture, system.*, enterprise.*, ...) make
+    // Gecko reject or warn on the whole manifest, so unknown names
+    // are dropped; host patterns are always kept.
+    private val firefoxPermissions = setOf(
+        "activeTab", "alarms", "bookmarks", "browsingData", "captivePortal",
+        "clipboardRead", "clipboardWrite", "contentSettings", "contextMenus",
+        "contextualIdentities", "cookies", "debugger", "declarativeNetRequest",
+        "declarativeNetRequestFeedback", "dns", "downloads", "downloads.open",
+        "find", "geolocation", "history", "identity", "idle", "management",
+        "menus", "menus.overrideContext", "nativeMessaging", "notifications",
+        "pageCapture", "pkcs11", "privacy", "proxy", "scripting", "search",
+        "sessions", "storage", "tabHide", "tabs", "theme", "topSites",
+        "unlimitedStorage", "webNavigation", "webRequest",
+        "webRequestBlocking", "webRequestFilterResponse",
+        "webRequestFilterResponse.serviceWorkerScript",
+    )
+
+    private const val MAX_PACKAGE_BYTES = 50L * 1024 * 1024
+    private const val MAX_ENTRIES = 2_000
+    private const val MAX_ENTRY_BYTES = 50L * 1024 * 1024
+    private const val MAX_TOTAL_BYTES = 150L * 1024 * 1024
+
     fun convert(context: Context, source: File): File {
+        require(source.length() in 1..MAX_PACKAGE_BYTES) {
+            "File ekstensi terlalu besar (maks 50 MB)"
+        }
         val bytes = source.readBytes()
         val zipBytes = stripCrxHeader(bytes)
         val entries = LinkedHashMap<String, ByteArray>()
+        var totalBytes = 0L
         ZipInputStream(zipBytes.inputStream()).use { zip ->
             var entry: ZipEntry? = zip.nextEntry
             while (entry != null) {
                 if (!entry.isDirectory) {
+                    require(entries.size < MAX_ENTRIES) {
+                        "Paket ekstensi punya terlalu banyak file"
+                    }
                     val name = entry.name.replace('\\', '/')
                     require(!name.startsWith("/") && !name.contains("../")) { "Unsafe path in package: $name" }
-                    entries[name] = zip.readBytes()
+                    // Zip-bomb guard: cap each entry and the total
+                    // uncompressed size while reading, not after.
+                    val data = readLimited(zip, MAX_ENTRY_BYTES, name)
+                    totalBytes += data.size
+                    require(totalBytes <= MAX_TOTAL_BYTES) {
+                        "Paket ekstensi terlalu besar setelah diekstrak (zip bomb?)"
+                    }
+                    entries[name] = data
                 }
                 entry = zip.nextEntry
             }
@@ -536,7 +880,7 @@ object ChromeToXpiConverter {
             ?: throw IllegalArgumentException("manifest.json not found in package")
         val prefix = manifestPath.removeSuffix("manifest.json")
         val manifest = JSONObject(String(entries.getValue(manifestPath), Charsets.UTF_8))
-        transformManifest(manifest)
+        transformManifest(manifest, zipBytes)
 
         val outDir = File(context.cacheDir, "gecko-spike").apply { mkdirs() }
         val out = File(outDir, "converted-${System.currentTimeMillis()}.xpi")
@@ -553,14 +897,48 @@ object ChromeToXpiConverter {
         return out
     }
 
-    internal fun transformManifest(manifest: JSONObject) {
+    private fun readLimited(
+        zip: ZipInputStream,
+        maxBytes: Long,
+        name: String,
+    ): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        val buffer = ByteArray(64 * 1024)
+        var total = 0L
+        while (true) {
+            val read = zip.read(buffer)
+            if (read < 0) break
+            total += read
+            require(total <= maxBytes) {
+                "File $name di dalam paket terlalu besar (zip bomb?)"
+            }
+            out.write(buffer, 0, read)
+        }
+        return out.toByteArray()
+    }
+
+    internal fun transformManifest(
+        manifest: JSONObject,
+        packageBytes: ByteArray = ByteArray(0),
+    ) {
         val settings = manifest.optJSONObject("browser_specific_settings") ?: JSONObject()
         val gecko = settings.optJSONObject("gecko") ?: JSONObject()
         if (gecko.optString("id").isBlank()) {
             val slug = manifest.optString("name", "extension")
                 .lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-')
                 .ifBlank { "extension" }
-            gecko.put("id", "$slug@multi-muse.local")
+            // Unique id from content/key hash: two different extensions
+            // that share a display name must not collide, and the same
+            // Chrome "key" keeps a stable id across versions.
+            val keyMaterial = manifest.optString("key")
+                .takeIf { it.isNotBlank() }
+                ?.toByteArray(Charsets.UTF_8)
+                ?: packageBytes
+            val hash = java.security.MessageDigest.getInstance("SHA-256")
+                .digest(keyMaterial)
+                .joinToString("") { "%02x".format(it) }
+                .take(16)
+            gecko.put("id", "$slug-$hash@multi-muse.local")
         }
         settings.put("gecko", gecko)
         if (!settings.has("gecko_android")) settings.put("gecko_android", JSONObject())
@@ -576,6 +954,21 @@ object ChromeToXpiConverter {
             }
         }
         for (key in chromeOnlyKeys) manifest.remove(key)
+        for (field in listOf("permissions", "optional_permissions")) {
+            val array = manifest.optJSONArray(field) ?: continue
+            val kept = org.json.JSONArray()
+            for (i in 0 until array.length()) {
+                val value = array.optString(i)
+                val isHostPattern = value == "<all_urls>" ||
+                    value.contains("://") || value.startsWith("*://")
+                if (value.isNotBlank() &&
+                    (isHostPattern || value in firefoxPermissions)
+                ) {
+                    kept.put(value)
+                }
+            }
+            manifest.put(field, kept)
+        }
     }
 
     internal fun stripCrxHeader(bytes: ByteArray): ByteArray {
