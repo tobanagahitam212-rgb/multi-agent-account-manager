@@ -341,7 +341,7 @@ export const indonesian = {
   "最近同步：{0}{1}": "Sinkronisasi terakhir：{0}{1}",
   "WebDAV 服务器配置": "Pengaturan server WebDAV",
   "支持坚果云、Nextcloud、AList / OpenList、NAS 等标准 WebDAV（公网需使用 HTTPS，局域网可用 HTTP）。连接或同步成功后会自动记住地址与凭据。": "Mendukung WebDAV standar seperti Nutstore, Nextcloud, AList / OpenList, NAS, dll. (internet wajib HTTPS, LAN bisa HTTP). Alamat dan kredensial otomatis tersimpan setelah koneksi atau sinkronisasi berhasil.",
-  "WebDAV 地址（如 https://dav.jianguoyun.com/dav/diehao/）": "Alamat WebDAV (mis. https://dav.jianguoyun.com/dav/diehao/)",
+  "WebDAV 地址（如 https://dav.jianguoyun.com/dav/multi-muse/）": "Alamat WebDAV (mis. https://dav.jianguoyun.com/dav/multi-muse/)",
   "用户名 / 邮箱": "Nama pengguna / email",
   "应用密码": "Kata sandi aplikasi",
   "同步文件名（默认 maam-sync.maam）": "Nama file sinkronisasi (default maam-sync.maam)",
