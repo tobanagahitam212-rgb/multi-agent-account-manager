@@ -400,9 +400,9 @@ jobs:
           if bad:
               sys.exit(f"Launcher name still branded Diehao in: {bad}")
           gradle = pathlib.Path("src-tauri/gen/android/app/build.gradle.kts").read_text(encoding="utf-8")
-          if "com.hendra.musemultiapp" not in gradle:
-              sys.exit("applicationId is not com.hendra.musemultiapp; side-by-side install would clash")
-          print("Launcher name Multi Muse, applicationId com.hendra.musemultiapp verified")
+          if "com.hendra.multimuse" not in gradle:
+              sys.exit("applicationId is not com.hendra.multimuse; side-by-side install would clash")
+          print("Launcher name Multi Muse, applicationId com.hendra.multimuse verified")
           PY
       - name: Pin Android compileSdk 37.2, minSdk 26, targetSdk 36
         run: |
@@ -466,6 +466,25 @@ jobs:
               sys.exit("compileSdk 37.2 / minSdk 26 / targetSdk 36 pin did not apply")
           p.write_text(txt, encoding="utf-8")
           print("compileSdk 37.2 (minorApiLevel 2), minSdk 26, targetSdk 36 verified")
+          PY
+      - name: Bump Android versionCode per build
+        env:
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re, sys
+          code = 10000 + int(os.environ["RUN_NUMBER"])
+          for cand in [pathlib.Path("src-tauri/gen/android/app/build.gradle.kts"),
+                       pathlib.Path("src-tauri/gen/android/app/build.gradle")]:
+              if cand.exists():
+                  txt = cand.read_text(encoding="utf-8")
+                  new, n = re.subn(r"versionCode\s*=?\s*\d+", f"versionCode = {code}", txt, count=1)
+                  if n:
+                      cand.write_text(new, encoding="utf-8")
+                      print(f"versionCode set to {code} in {cand}")
+                      break
+          else:
+              sys.exit("versionCode not found in generated Android Gradle file")
           PY
       - name: Build test APK
         if: env.APK_VARIANT == 'debug'
@@ -559,7 +578,7 @@ jobs:
           umask 077
           keystore="$RUNNER_TEMP/android-release.keystore"
           if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
-            echo "No keystore secret configured; generating a community signing key for this build."
+            echo "::warning::No keystore secret configured; generating a NEW community signing key for this build. Android will refuse to install it over a previous Multi Muse build (different signature) - uninstall the old app first. Set ANDROID_KEYSTORE_BASE64/ANDROID_KEYSTORE_PASSWORD/ANDROID_KEY_ALIAS/ANDROID_KEY_PASSWORD secrets once for a stable signature so updates install over."
             export ANDROID_KEY_ALIAS="muse-multi-app"
             export ANDROID_KEYSTORE_PASSWORD="$(openssl rand -hex 16)"
             export ANDROID_KEY_PASSWORD="$ANDROID_KEYSTORE_PASSWORD"
@@ -594,6 +613,20 @@ jobs:
           else
             "$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" verify --verbose "$apk"
           fi
+      - name: Verify APK installability (alignment + manifest)
+        run: |
+          apk=$(find "$RUNNER_TEMP" -maxdepth 1 -name 'account-manager-*.apk' | head -n 1)
+          : "${apk:?Missing built APK}"
+          # Stored entries 4-byte aligned, stored .so page-aligned (16 KB):
+          # a misaligned APK is refused by Android with a generic
+          # "App not installed" even though the zip itself is valid.
+          "$ANDROID_HOME/build-tools/$BUILD_TOOLS/zipalign" -c -P 16 4 "$apk"
+          "$ANDROID_HOME/build-tools/$BUILD_TOOLS/aapt2" dump badging "$apk" > "$RUNNER_TEMP/badging-final.txt"
+          grep -E "^(package|sdkVersion|targetSdkVersion|native-code|application-label:)" "$RUNNER_TEMP/badging-final.txt"
+          grep -q "name='com.hendra.multimuse'" "$RUNNER_TEMP/badging-final.txt"
+          grep -q "^native-code: 'arm64-v8a'$" "$RUNNER_TEMP/badging-final.txt"
+          echo "APK alignment and manifest verified: $(stat -c%s "$apk") bytes"
+          echo "- Final signed APK: $(stat -c%s "$apk") bytes, zipalign -P 16 verified" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         with:
           name: android-universal-${{ env.APK_VARIANT }}
