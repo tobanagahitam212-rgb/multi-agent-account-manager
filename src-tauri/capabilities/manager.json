@@ -178,6 +178,12 @@
     "allow-get-mock-location-status",
     "allow-apply-mock-location",
     "allow-set-mock-movement",
-    "allow-move-mock-step"
+    "allow-move-mock-step",
+    "allow-record-telemetry-feature",
+    "allow-record-client-diagnostic-log",
+    "allow-build-diagnostic-preview",
+    "allow-export-diagnostic-bundle",
+    "allow-submit-diagnostic-report",
+    "allow-get-desktop-queue-status"
   ]
 }
