@@ -47,10 +47,22 @@ class GeckoAccountActivity : AppCompatActivity() {
     }
 
     private lateinit var geckoView: GeckoView
+    private lateinit var contentRoot: FrameLayout
     private lateinit var panelRoot: FrameLayout
     private var session: GeckoSession? = null
     private var popupSession: GeckoSession? = null
     private var popupView: GeckoView? = null
+    // Connect/OAuth child session: full-screen overlay, completely
+    // separate from the extension panel. Sharing panelRoot/popupSession
+    // made a Connect click look like the extension bar opening, and
+    // closing the panel killed the OAuth session mid-flow.
+    private var authSession: GeckoSession? = null
+    private var authRoot: FrameLayout? = null
+    private var authCanGoBack = false
+    private var accountUuid: String = "default"
+    private var pendingConnect = false
+    private var connectInMainSession = false
+    @Volatile private var destroyed = false
     private val actions = LinkedHashMap<String, WebExtension.Action>()
     private val extensionsById = LinkedHashMap<String, WebExtension>()
     private var canGoBack = false
@@ -60,6 +72,7 @@ class GeckoAccountActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val uuid = intent.getStringExtra(EXTRA_UUID) ?: "default"
+        accountUuid = uuid
         val rawEntryUrl = intent.getStringExtra(EXTRA_ENTRY_URL)
             ?: intent.data?.getQueryParameter("url")
             ?: "https://muse.ai"
@@ -75,6 +88,7 @@ class GeckoAccountActivity : AppCompatActivity() {
         }
         root.addView(buildToolbar())
         val content = FrameLayout(this)
+        contentRoot = content
         geckoView = GeckoView(this)
         content.addView(geckoView, FrameLayout.LayoutParams(-1, -1))
         panelRoot = FrameLayout(this).apply { visibility = View.GONE }
@@ -88,6 +102,7 @@ class GeckoAccountActivity : AppCompatActivity() {
         }
 
         GeckoSpike.registerPromptActivity(this)
+        GeckoSpike.registerAccountActivity(this)
         GeckoSpike.permissionPrompt = { extension, permissions, origins, dataCollection ->
             promptInstall(extension, permissions, origins, dataCollection)
         }
@@ -116,6 +131,10 @@ class GeckoAccountActivity : AppCompatActivity() {
     }
 
     private fun showGeckoFailure(error: Throwable) {
+        if (destroyed || isFinishing || isDestroyed) return
+        runOnUiThread {
+            if (destroyed || isFinishing || isDestroyed) return@runOnUiThread
+            runCatching {
         AlertDialog.Builder(this)
             .setTitle("Browser GeckoView gagal start")
             .setMessage(
@@ -132,6 +151,32 @@ class GeckoAccountActivity : AppCompatActivity() {
             .setNegativeButton("Tutup") { _, _ -> finish() }
             .setCancelable(false)
             .show()
+            }
+        }
+    }
+
+    /** OAuth deep-link callback returned to this account browser. */
+    fun onOAuthCallbackReturn() {
+        runOnUiThread {
+            if (destroyed || isFinishing || isDestroyed) return@runOnUiThread
+            finishConnectReturn()
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val scheme = intent.data?.scheme?.lowercase()
+        if (scheme == "musemultiapp" || scheme == "hark-desktop" ||
+            scheme == "cue" || scheme == "cuedev"
+        ) {
+            // Callback for this account: stay in the account browser.
+            finishConnectReturn()
+            return
+        }
+        intent.getStringExtra(EXTRA_ENTRY_URL)?.takeIf {
+            it.startsWith("https://") || it.startsWith("http://")
+        }?.let { session?.loadUri(it) }
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
@@ -217,11 +262,45 @@ class GeckoAccountActivity : AppCompatActivity() {
         return bar
     }
 
-    private fun wireSession(target: GeckoSession) {
+    private fun wireSession(target: GeckoSession, isAuthChild: Boolean = false) {
         target.navigationDelegate = object : GeckoSession.NavigationDelegate {
             override fun onCanGoBack(session: GeckoSession, canGoBack: Boolean) {
-                if (session === this@GeckoAccountActivity.session) {
-                    this@GeckoAccountActivity.canGoBack = canGoBack
+                when (session) {
+                    this@GeckoAccountActivity.session ->
+                        this@GeckoAccountActivity.canGoBack = canGoBack
+                    authSession -> authCanGoBack = canGoBack
+                }
+            }
+
+            override fun onLocationChange(
+                session: GeckoSession,
+                url: String?,
+                perms: MutableList<GeckoSession.PermissionDelegate.ContentPermission>,
+                hasUserGesture: Boolean,
+            ) {
+                val uri = url?.let { runCatching { Uri.parse(it) }.getOrNull() } ?: return
+                if (AccountSessionCoordinator.isConnectorConnectUrl(uri) ||
+                    (pendingConnect && AccountSessionCoordinator.isOAuthFlowUrl(uri))
+                ) {
+                    pendingConnect = true
+                    if (session === this@GeckoAccountActivity.session) {
+                        connectInMainSession = true
+                    }
+                    return
+                }
+                if (!pendingConnect) return
+                val host = uri.host?.lowercase() ?: return
+                val backOnMeta = host == "muse.ai" || host.endsWith(".muse.ai") ||
+                    host == "agent.meta.ai" || host.endsWith(".meta.ai")
+                if (backOnMeta &&
+                    !AccountSessionCoordinator.isConnectorConnectUrl(uri) &&
+                    !AccountSessionCoordinator.isOAuthFlowUrl(uri)
+                ) {
+                    // Provider callback landed back on Meta: authorization
+                    // finished server-side. Close the auth overlay and
+                    // reload the account page once so the connector card
+                    // shows the server-verified status (never invented).
+                    runOnUiThread { finishConnectReturn() }
                 }
             }
 
@@ -229,15 +308,19 @@ class GeckoAccountActivity : AppCompatActivity() {
                 session: GeckoSession,
                 uri: String,
             ): GeckoResult<GeckoSession>? {
-                // OAuth/connect popups: child session in the same account
-                // context so cookies land in this account's jar.
-                val uuid = intent.getStringExtra(EXTRA_UUID) ?: "default"
+                // window.open (Connect/OAuth popup): child session in the
+                // same account context, shown as a full-screen auth
+                // overlay — never the extension panel.
+                pendingConnect = true
                 val child = GeckoSession(
-                    GeckoSessionSettings.Builder().contextId("account-$uuid").build(),
+                    GeckoSessionSettings.Builder()
+                        .contextId("account-$accountUuid")
+                        .usePrivateMode(false)
+                        .build(),
                 )
-                wireSession(child)
+                wireSession(child, isAuthChild = true)
                 child.open(GeckoSpike.runtime(this@GeckoAccountActivity))
-                showPopupSession(child, null) // engine loads the target URI itself
+                runOnUiThread { showAuthOverlay(child) }
                 return GeckoResult.fromValue(child)
             }
 
@@ -246,15 +329,54 @@ class GeckoAccountActivity : AppCompatActivity() {
                 request: GeckoSession.NavigationDelegate.LoadRequest,
             ): GeckoResult<AllowOrDeny>? {
                 val uri = Uri.parse(request.uri)
-                if (uri.scheme != "http" && uri.scheme != "https" && uri.scheme != "about") {
-                    // Deep links / external schemes go to the system.
-                    try {
-                        startActivity(Intent(Intent.ACTION_VIEW, uri))
-                    } catch (_: Throwable) {
+                val scheme = uri.scheme?.lowercase()
+                when (scheme) {
+                    "http", "https", "about", "data", "blob" -> {
+                        if (AccountSessionCoordinator.isConnectorConnectUrl(uri) ||
+                            (pendingConnect &&
+                                AccountSessionCoordinator.isOAuthFlowUrl(uri))
+                        ) {
+                            pendingConnect = true
+                            if (session === this@GeckoAccountActivity.session) {
+                                connectInMainSession = true
+                            }
+                        }
+                        return GeckoResult.fromValue(AllowOrDeny.ALLOW)
                     }
-                    return GeckoResult.fromValue(AllowOrDeny.DENY)
+                    // Own OAuth callback schemes: finish here, in the
+                    // account browser. ACTION_VIEW on these used to land
+                    // in OAuthCallbackActivity, which fell through to the
+                    // launcher and dumped the user on the main menu.
+                    "musemultiapp", "hark-desktop", "cue", "cuedev" -> {
+                        runOnUiThread { finishConnectReturn() }
+                        return GeckoResult.fromValue(AllowOrDeny.DENY)
+                    }
+                    "intent" -> {
+                        val fallback = runCatching {
+                            Intent.parseUri(request.uri, Intent.URI_INTENT_SCHEME)
+                                .getStringExtra("browser_fallback_url")
+                        }.getOrNull()
+                        if (!fallback.isNullOrBlank() &&
+                            (fallback.startsWith("https://") ||
+                                fallback.startsWith("http://"))
+                        ) {
+                            session.loadUri(fallback)
+                        } else {
+                            toast("Link aplikasi ini tidak bisa dibuka di browser akun.")
+                        }
+                        return GeckoResult.fromValue(AllowOrDeny.DENY)
+                    }
+                    "mailto", "tel", "sms" -> {
+                        runCatching { startActivity(Intent(Intent.ACTION_VIEW, uri)) }
+                        return GeckoResult.fromValue(AllowOrDeny.DENY)
+                    }
+                    else -> {
+                        // Unknown external scheme: stay in the account
+                        // browser instead of exiting to another app/menu.
+                        toast("Link ini tidak bisa dibuka di browser akun.")
+                        return GeckoResult.fromValue(AllowOrDeny.DENY)
+                    }
                 }
-                return GeckoResult.fromValue(AllowOrDeny.ALLOW)
             }
         }
         target.contentDelegate = object : GeckoSession.ContentDelegate {
@@ -263,11 +385,18 @@ class GeckoAccountActivity : AppCompatActivity() {
             }
 
             override fun onCloseRequest(session: GeckoSession) {
-                if (session === popupSession) closePopupPanel()
+                when (session) {
+                    authSession -> runOnUiThread { finishConnectReturn() }
+                    popupSession -> runOnUiThread { closePopupPanel() }
+                    // Main account session: ignore window.close so a
+                    // connect page cannot close the account browser.
+                }
             }
 
             override fun onCrash(session: GeckoSession) {
-                if (session === this@GeckoAccountActivity.session) {
+                if (session === authSession) {
+                    runOnUiThread { finishConnectReturn() }
+                } else if (session === this@GeckoAccountActivity.session) {
                     showGeckoFailure(IllegalStateException("Proses browser GeckoView crash"))
                 }
             }
@@ -323,9 +452,76 @@ class GeckoAccountActivity : AppCompatActivity() {
         }
     }
 
+    // ---- Connect/OAuth overlay (full-screen, not extension panel) ----
+
+    private fun showAuthOverlay(child: GeckoSession) {
+        if (destroyed || isFinishing || isDestroyed) return
+        closeAuthOverlay(closeSession = true)
+        authSession = child
+        authCanGoBack = false
+        val overlay = FrameLayout(this).apply {
+            setBackgroundColor(stageBg)
+            isClickable = true
+        }
+        val column = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(6), dp(8), dp(6))
+            setBackgroundColor(railBg)
+        }
+        header.addView(sourceText("Hubungkan akun", 15f, textMain, medium = true).apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f)
+            gravity = Gravity.CENTER_VERTICAL
+        })
+        header.addView(sourceButton("\u2715").apply {
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+            contentDescription = "Tutup dan kembali ke akun"
+            setOnClickListener { finishConnectReturn() }
+        })
+        column.addView(header)
+        val view = GeckoView(this)
+        view.setSession(child)
+        column.addView(view, LinearLayout.LayoutParams(-1, 0, 1f))
+        overlay.addView(column, FrameLayout.LayoutParams(-1, -1))
+        authRoot = overlay
+        contentRoot.addView(overlay, FrameLayout.LayoutParams(-1, -1))
+    }
+
+    private fun closeAuthOverlay(closeSession: Boolean) {
+        authRoot?.let { contentRoot.removeView(it) }
+        authRoot = null
+        val closing = authSession
+        authSession = null
+        authCanGoBack = false
+        if (closeSession && closing != null) {
+            // Post the close: closing a session synchronously inside its
+            // own delegate callback (window.close / redirect) can crash.
+            contentRoot.post { runCatching { closing.close() } }
+        }
+    }
+
+    /** Connect finished or was dismissed: return to the account page and
+     * reload it once so connector status comes from the server. */
+    private fun finishConnectReturn() {
+        if (destroyed || isFinishing || isDestroyed) return
+        val hadAuth = authSession != null
+        val wasPending = pendingConnect
+        closeAuthOverlay(closeSession = true)
+        pendingConnect = false
+        if (hadAuth || wasPending) {
+            if (!connectInMainSession) session?.reload()
+            connectInMainSession = false
+            toast("Kembali ke akun \u2014 status konektor diperbarui dari server.")
+        }
+    }
+
     // ---- Extension panel (small, top-right) ----
 
     private fun showExtensionPanel() {
+        if (destroyed || isFinishing || isDestroyed) return
         closePopupPanel()
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -432,19 +628,13 @@ class GeckoAccountActivity : AppCompatActivity() {
                 action: WebExtension.Action,
             ): GeckoResult<GeckoSession>? = openActionPopup()
         })
-        session?.webExtensionController?.setActionDelegate(extension, object : WebExtension.ActionDelegate {
-            override fun onBrowserAction(
-                extension: WebExtension,
-                session: GeckoSession?,
-                action: WebExtension.Action,
-            ) {
-                actions[extension.id] = action
-            }
-        })
     }
 
     private fun openActionPopup(): GeckoResult<GeckoSession> {
         val popup = GeckoSession()
+        if (destroyed || isFinishing || isDestroyed) {
+            return GeckoResult.fromValue(popup)
+        }
         wireSession(popup)
         popup.open(GeckoSpike.runtime(this))
         runOnUiThread { showPopupSession(popup, null) }
@@ -487,11 +677,16 @@ class GeckoAccountActivity : AppCompatActivity() {
     }
 
     private fun closePopupPanel() {
+        // Extension list/popup only. Never touches the auth session, so
+        // dismissing the panel cannot kill a Connect flow.
         panelRoot.removeAllViews()
         panelRoot.visibility = View.GONE
-        popupSession?.close()
+        val closing = popupSession
         popupSession = null
         popupView = null
+        if (closing != null) {
+            panelRoot.post { runCatching { closing.close() } }
+        }
     }
 
     // ---- Install flows ----
@@ -544,9 +739,14 @@ class GeckoAccountActivity : AppCompatActivity() {
         onDeny: () -> Unit,
     ) {
         runOnUiThread {
+            if (destroyed || isFinishing || isDestroyed) {
+                onDeny()
+                return@runOnUiThread
+            }
             val name = extension.metaData.name ?: extension.id
             val detail = (permissions + origins + dataCollection)
                 .joinToString("\n").ifBlank { "-" }
+            val shown = runCatching {
             AlertDialog.Builder(this)
                 .setTitle("Pasang ekstensi?")
                 .setMessage("$name\n\nIzin yang diminta:\n$detail")
@@ -554,6 +754,8 @@ class GeckoAccountActivity : AppCompatActivity() {
                 .setNegativeButton("Batal") { _, _ -> onDeny() }
                 .setOnCancelListener { onDeny() }
                 .show()
+            }.isSuccess
+            if (!shown) onDeny()
         }
     }
 
@@ -676,12 +878,21 @@ class GeckoAccountActivity : AppCompatActivity() {
     }
 
     private fun toast(message: String) {
-        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+        if (destroyed) return
+        runOnUiThread {
+            if (!destroyed && !isDestroyed) {
+                runCatching {
+                    Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
     }
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         when {
+            authRoot != null && authCanGoBack -> authSession?.goBack()
+            authRoot != null -> finishConnectReturn()
             panelRoot.visibility == View.VISIBLE -> closePopupPanel()
             canGoBack -> session?.goBack()
             else -> super.onBackPressed()
@@ -689,13 +900,26 @@ class GeckoAccountActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        GeckoSpike.permissionPrompt = null
-        GeckoSpike.optionalPrompt = null
-        popupSession?.close()
-        session?.let {
-            GeckoSpike.runtimeIfCreated()?.webExtensionController?.setTabActive(it, false)
-            it.close()
+        destroyed = true
+        // Only clear prompt callbacks if they still point at this
+        // activity; another foreground activity may have registered.
+        if (GeckoSpike.promptActivity?.get() === this) {
+            GeckoSpike.permissionPrompt = null
+            GeckoSpike.optionalPrompt = null
         }
+        GeckoSpike.unregisterAccountActivity(this)
+        runCatching { authSession?.close() }
+        authSession = null
+        runCatching { popupSession?.close() }
+        popupSession = null
+        session?.let {
+            runCatching {
+                GeckoSpike.runtimeIfCreated()?.webExtensionController
+                    ?.setTabActive(it, false)
+            }
+            runCatching { it.close() }
+        }
+        session = null
         super.onDestroy()
     }
 }

@@ -933,6 +933,10 @@ object AccountSessionCoordinator {
         context: Context,
         connectorSlug: String = "",
     ): Boolean {
+        // Account browser is GeckoView now; its activity is not the
+        // WebView activityRef below. Returning there first prevents the
+        // OAuth callback falling through to the launcher/main menu.
+        if (GeckoSpike.bringAccountBrowserToFront(context)) return true
         val activity = synchronized(lock) { activityRef?.get() } ?: return false
         if (activity.isFinishing || activity.isDestroyed) return false
         activity.markExternalAuthReturned(connectorSlug)

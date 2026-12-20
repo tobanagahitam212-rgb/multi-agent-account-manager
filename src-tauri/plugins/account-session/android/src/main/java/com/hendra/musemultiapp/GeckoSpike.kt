@@ -15,13 +15,10 @@ import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.WebExtension
 import org.mozilla.geckoview.WebExtensionController
 import java.io.File
+import java.io.FileOutputStream
 import java.lang.ref.WeakReference
 import java.net.HttpURLConnection
 import java.net.URL
-import java.io.File
-import java.lang.ref.WeakReference
-import java.net.HttpURLConnection
-import java.net.URLOutputStream
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
@@ -81,6 +78,37 @@ object GeckoSpike {
 
     fun registerPromptActivity(activity: Activity) {
         promptActivity = WeakReference(activity)
+    }
+
+    /** Live Gecko account browser, so an OAuth deep-link callback can
+     * return to the originating account instead of the main menu. */
+    @Volatile
+    var accountActivity: WeakReference<GeckoAccountActivity>? = null
+
+    fun registerAccountActivity(activity: GeckoAccountActivity) {
+        accountActivity = WeakReference(activity)
+    }
+
+    fun unregisterAccountActivity(activity: GeckoAccountActivity) {
+        if (accountActivity?.get() === activity) accountActivity = null
+        if (promptActivity?.get() === activity) promptActivity = null
+    }
+
+    fun bringAccountBrowserToFront(context: Context): Boolean {
+        val activity = accountActivity?.get() ?: return false
+        if (activity.isFinishing || activity.isDestroyed) return false
+        return runCatching {
+            context.startActivity(
+                android.content.Intent(context, GeckoAccountActivity::class.java).apply {
+                    addFlags(
+                        android.content.Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                            android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP,
+                    )
+                },
+            )
+            activity.onOAuthCallbackReturn()
+            true
+        }.getOrDefault(false)
     }
 
     /** Real failure cause, never "null": Gecko install exceptions carry

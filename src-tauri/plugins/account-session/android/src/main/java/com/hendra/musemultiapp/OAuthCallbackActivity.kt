@@ -43,7 +43,25 @@ class OAuthCallbackActivity : Activity() {
                     connectorSlug,
                 )
             if (!returnedToAccount) {
-                packageManager.getLaunchIntentForPackage(packageName)?.apply {
+                val pending = AccountSessionCoordinator.loadPendingExternalAuth(this, null)
+                if (pending != null) {
+                    // Originating account browser died (process/activity
+                    // gone): reopen that account in GeckoView, never the
+                    // main menu, so connect finishes where it started.
+                    startActivity(
+                        Intent(this, GeckoAccountActivity::class.java).apply {
+                            putExtra(GeckoAccountActivity.EXTRA_UUID, pending.uuid)
+                            putExtra(
+                                GeckoAccountActivity.EXTRA_ENTRY_URL,
+                                pending.returnUrl.ifBlank { "https://muse.ai" },
+                            )
+                            addFlags(
+                                Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                                    Intent.FLAG_ACTIVITY_SINGLE_TOP,
+                            )
+                        },
+                    )
+                } else packageManager.getLaunchIntentForPackage(packageName)?.apply {
                     addFlags(
                         Intent.FLAG_ACTIVITY_CLEAR_TOP or
                             Intent.FLAG_ACTIVITY_SINGLE_TOP or
