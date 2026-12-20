@@ -663,7 +663,7 @@ class GeckoAccountActivity : AppCompatActivity() {
                     // grey/empty with "link cannot be opened" toast.
                     "moz-extension", "resource", "chrome", "jar",
                     "view-source" ->
-                        GeckoResult.fromValue(AllowOrDeny.ALLOW)
+                        return GeckoResult.fromValue(AllowOrDeny.ALLOW)
                     "http", "https", "about", "data", "blob" -> {
                         val isConnect =
                             AccountSessionCoordinator.isConnectorConnectUrl(uri)
