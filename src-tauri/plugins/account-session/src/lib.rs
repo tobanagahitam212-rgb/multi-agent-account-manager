@@ -769,3 +769,66 @@ pub async fn update_extensions(
     .map(|_| ())
     .map_err(|e| e.to_string())
 }
+
+/// GeckoView extensions (Android): the single extension system shared
+/// by the manager Me dialog and the account-browser puzzle panel.
+#[cfg(target_os = "android")]
+pub async fn gecko_list_extensions(app: &AppHandle) -> Result<serde_json::Value, String> {
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  bridge
+    .0
+    .run_mobile_plugin_async("geckoListExtensions", serde_json::json!({}))
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "android")]
+pub async fn gecko_install_extension(
+  app: &AppHandle,
+  url: Option<&str>,
+  path: Option<&str>,
+  source_url: Option<&str>,
+) -> Result<serde_json::Value, String> {
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  bridge
+    .0
+    .run_mobile_plugin_async(
+      "geckoInstallExtension",
+      serde_json::json!({ "url": url, "path": path, "sourceUrl": source_url }),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "android")]
+pub async fn gecko_set_extension_enabled(
+  app: &AppHandle,
+  id: &str,
+  enabled: bool,
+) -> Result<serde_json::Value, String> {
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  bridge
+    .0
+    .run_mobile_plugin_async(
+      "geckoSetExtensionEnabled",
+      serde_json::json!({ "id": id, "enabled": enabled }),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "android")]
+pub async fn gecko_uninstall_extension(
+  app: &AppHandle,
+  id: &str,
+) -> Result<serde_json::Value, String> {
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  bridge
+    .0
+    .run_mobile_plugin_async(
+      "geckoUninstallExtension",
+      serde_json::json!({ "id": id, "enabled": false }),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
