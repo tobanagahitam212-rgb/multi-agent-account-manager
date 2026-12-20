@@ -181,18 +181,24 @@ pub fn build_fake_location_js(settings: &FakeLocationSettings) -> String {
       if (orig.query) navigator.permissions.query = orig.query;
       return;
     }}
-    const makePosition = () => ({{
+    // Always read the LATEST config: watchers registered under an old
+    // point must follow re-applies (joystick/Terapkan) instead of
+    // reporting the stale closure coordinates forever.
+    const makePosition = () => {{
+      const cur = window.__maamFakeLocation || cfg;
+      return {{
       coords: {{
-        latitude: cfg.latitude,
-        longitude: cfg.longitude,
-        accuracy: cfg.accuracy,
+        latitude: cur.latitude,
+        longitude: cur.longitude,
+        accuracy: cur.accuracy,
         altitude: null,
         altitudeAccuracy: null,
         heading: null,
         speed: null,
       }},
       timestamp: Date.now(),
-    }});
+      }};
+    }};
     geo.getCurrentPosition = (success, _error, _options) => {{
       if (typeof success === 'function') setTimeout(() => success(makePosition()), 0);
     }};

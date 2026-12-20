@@ -384,9 +384,41 @@ fn custom_registry() -> &'static RwLock<Vec<ProviderSpec>> {
   CUSTOM_PROVIDERS_REGISTRY.get_or_init(|| RwLock::new(Vec::new()))
 }
 
+/// Normalized comparison key for a custom-site entry URL, so
+/// "https://ChatGPT.com", "https://chatgpt.com/" and
+/// "https://chatgpt.com:443/" are the same site. Host is lowercased,
+/// the default https port and a trailing path slash are dropped;
+/// path case and query stay significant.
+pub fn normalize_entry_url_key(raw: &str) -> Option<String> {
+  let parsed = Url::parse(raw.trim()).ok()?;
+  if parsed.scheme() != "https" {
+    return None;
+  }
+  let host = parsed.host_str()?.trim().trim_end_matches('.').to_ascii_lowercase();
+  if host.is_empty() {
+    return None;
+  }
+  let port = match parsed.port() {
+    Some(443) | None => String::new(),
+    Some(p) => format!(":{p}"),
+  };
+  let path = parsed.path().trim_end_matches('/');
+  let query = parsed.query().map(|q| format!("?{q}")).unwrap_or_default();
+  Some(format!("https://{host}{port}{path}{query}"))
+}
+
 pub fn sync_custom_providers(records: &[crate::storage::CustomProviderRecord]) {
+  let mut seen_entry_keys = std::collections::HashSet::new();
   let specs = records
     .iter()
+    .filter(|rec| {
+      // Registry-level dedupe: duplicate entryUrls (added before the
+      // add-time check existed) resolve to the first record only.
+      match normalize_entry_url_key(&rec.entry_url) {
+        Some(key) => seen_entry_keys.insert(key),
+        None => true,
+      }
+    })
     .filter_map(|rec| {
       let id = ProviderId::parse(&rec.id).filter(|p| p.is_custom())?;
       let parsed = Url::parse(rec.entry_url.trim()).ok()?;

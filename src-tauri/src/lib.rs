@@ -1766,14 +1766,16 @@ async fn install_browser_extension_chunk(
     return match path {
       None => Ok(None),
       Some(path) => {
-        let value = crate::platform::mobile::gecko_install_extension(
+        let result = crate::platform::mobile::gecko_install_extension(
           &app,
           None,
           Some(&path.to_string_lossy()),
           None,
         )
-        .await?;
+        .await;
+        // Package file is single-use: remove it on success AND failure.
         let _ = std::fs::remove_file(&path);
+        let value = result?;
         let item = value
           .get("item")
           .ok_or_else(|| "Hasil instalasi GeckoView tidak valid".to_string())?;
@@ -1809,14 +1811,16 @@ async fn install_browser_extension_url(
     let (path, source_url) =
       chrome_extensions::download_extension_package_to_file(&mgr.app_data_dir().await, &url)
         .await?;
-    let value = crate::platform::mobile::gecko_install_extension(
+    let result = crate::platform::mobile::gecko_install_extension(
       &app,
       None,
       Some(&path.to_string_lossy()),
       Some(&source_url),
     )
-    .await?;
+    .await;
+    // Package file is single-use: remove it on success AND failure.
     let _ = std::fs::remove_file(&path);
+    let value = result?;
     let item = value
       .get("item")
       .ok_or_else(|| "Hasil instalasi GeckoView tidak valid".to_string())?;
@@ -3277,6 +3281,11 @@ async fn open_developer_settings(app: AppHandle, webview: tauri::Webview) -> Res
   }
 }
 
+/// Serializes mock-location mutations (apply/start/stop, movement,
+/// step). The Kotlin side is @Synchronized too, but without this a
+/// slow apply could land after a later stop and resurrect the mock.
+static MOCK_LOCATION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tauri::command]
 async fn get_mock_location_status(
   app: AppHandle,
@@ -3306,6 +3315,7 @@ async fn apply_mock_location(
   if webview.label() != "manager" {
     return Err("Hanya halaman pengelola yang bisa menerapkan mock location".to_string());
   }
+  let _mock_guard = MOCK_LOCATION_LOCK.lock().await;
   let _ = mgr;
   #[cfg(target_os = "android")]
   {
@@ -3338,6 +3348,7 @@ async fn set_mock_movement(
   if webview.label() != "manager" {
     return Err("Hanya halaman pengelola yang bisa menggerakkan mock location".to_string());
   }
+  let _mock_guard = MOCK_LOCATION_LOCK.lock().await;
   #[cfg(target_os = "android")]
   {
     let s = crate::platform::mobile::set_mock_movement(&app, speed_mps, bearing_deg).await?;
@@ -3360,6 +3371,7 @@ async fn move_mock_step(
   if webview.label() != "manager" {
     return Err("Hanya halaman pengelola yang bisa menggerakkan mock location".to_string());
   }
+  let _mock_guard = MOCK_LOCATION_LOCK.lock().await;
   #[cfg(target_os = "android")]
   {
     let s = crate::platform::mobile::move_mock_step(&app, bearing_deg, meters).await?;
@@ -3559,6 +3571,43 @@ pub fn run() {
       let app_data_dir = app.path().app_data_dir()?;
       let session_mgr = Arc::new(SessionManager::new(app_data_dir));
       app.manage(Arc::clone(&session_mgr));
+
+      // Mock GPS does not survive process death (test providers are
+      // per-process), so re-apply the saved fake location on startup
+      // when it was left enabled. Best-effort with a few retries: the
+      // mobile plugin bridge may not be ready in the first moments.
+      #[cfg(target_os = "android")]
+      {
+        let fl = session_mgr
+          .fake_location
+          .lock()
+          .map(|g| g.clone())
+          .unwrap_or_default();
+        if fl.enabled {
+          let app_handle = app.handle().clone();
+          tauri::async_runtime::spawn(async move {
+            for attempt in 0..5 {
+              if attempt > 0 {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+              }
+              let _mock_guard = MOCK_LOCATION_LOCK.lock().await;
+              match crate::platform::mobile::set_mock_location(
+                &app_handle,
+                true,
+                fl.latitude_e6 as f64 / 1_000_000.0,
+                fl.longitude_e6 as f64 / 1_000_000.0,
+                fl.accuracy_m as f64,
+              )
+              .await
+              {
+                Ok(status) if status.mock_active => break,
+                Ok(_) => {}
+                Err(_) => {}
+              }
+            }
+          });
+        }
+      }
 
       #[cfg(desktop)]
       {
