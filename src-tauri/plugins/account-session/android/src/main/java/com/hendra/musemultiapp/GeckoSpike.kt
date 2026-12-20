@@ -6,6 +6,8 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import org.json.JSONObject
 import org.mozilla.geckoview.AllowOrDeny
@@ -19,6 +21,7 @@ import java.io.FileOutputStream
 import java.lang.ref.WeakReference
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
@@ -32,6 +35,26 @@ object GeckoSpike {
 
     @Volatile
     private var runtime: GeckoRuntime? = null
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    /**
+     * GeckoView controller/pref calls (webExtensionController.install,
+     * GeckoPreferenceController.setGeckoPref, list/enable/uninstall,
+     * installBuiltIn) require the UI thread: they post to a Handler
+     * bound to the calling thread's Looper, so calling them from a
+     * bare Thread {} (no Looper) fails/hangs. That made every
+     * install-from-URL and Chrome-converted install fail in practice,
+     * because download/conversion run on a worker thread. All such
+     * calls go through here; results still arrive via callback.
+     */
+    internal fun runOnMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post(block)
+        }
+    }
 
     fun enabled(context: Context): Boolean {
         if (!BuildConfig.GECKO_ENABLED) return false
@@ -260,10 +283,36 @@ object GeckoSpike {
      * gates the install on explicit user approval in the activity.
      */
     fun installSigned(context: Context, uri: String): GeckoResult<WebExtension> {
-        return runtime(context).webExtensionController.install(
-            uri,
-            WebExtensionController.INSTALLATION_METHOD_FROM_FILE,
-        )
+        // Callers include the download worker thread in
+        // installFromUrl: controller.install must run on main.
+        val result = GeckoResult<WebExtension>()
+        runOnMain {
+            try {
+                runtime(context).webExtensionController.install(
+                    uri,
+                    WebExtensionController.INSTALLATION_METHOD_FROM_FILE,
+                ).accept(
+                    { ext ->
+                        if (ext != null) result.complete(ext)
+                        else result.completeExceptionally(
+                            IllegalStateException(
+                                "Install returned no extension",
+                            ),
+                        )
+                    },
+                    { error ->
+                        result.completeExceptionally(
+                            error ?: IllegalStateException(
+                                "XPI install failed",
+                            ),
+                        )
+                    },
+                )
+            } catch (t: Throwable) {
+                result.completeExceptionally(t)
+            }
+        }
+        return result
     }
 
     /**
@@ -281,10 +330,14 @@ object GeckoSpike {
     ) {
         Thread {
             try {
+                // Conversion (zip work) stays on the worker thread;
+                // everything GeckoView (pref + install) is posted to
+                // main below — this thread has no Looper.
                 val xpi = ChromeToXpiConverter.convert(context, source)
                 context.applicationContext
                     .getSharedPreferences("gecko_spike", Context.MODE_PRIVATE)
                     .edit().putBoolean("signatures_pref_touched", true).apply()
+                runOnMain {
                 GeckoPreferenceController.setGeckoPref(
                     "xpinstall.signatures.required", false,
                     GeckoPreferenceController.PREF_BRANCH_USER,
@@ -298,8 +351,17 @@ object GeckoSpike {
                                 { ext ->
                                     xpi.delete()
                                     restoreSignaturePref()
-                                    if (ext != null) onDone(Result.success(ext))
-                                    else onDone(Result.failure(IllegalStateException("Install returned no extension")))
+                                    if (ext != null) {
+                                        val conversion =
+                                            ChromeToXpiConverter.lastConversion
+                                        recordManifestPaths(
+                                            context, ext.id,
+                                            conversion?.popupPath,
+                                            conversion?.optionsPath,
+                                            conversion?.notes ?: emptyList(),
+                                        )
+                                        onDone(Result.success(ext))
+                                    } else onDone(Result.failure(IllegalStateException("Install returned no extension")))
                                 },
                                 { error ->
                                     xpi.delete()
@@ -309,9 +371,12 @@ object GeckoSpike {
                             )
                         },
                         { error ->
+                            xpi.delete()
+                            restoreSignaturePref()
                             onDone(Result.failure(error ?: IllegalStateException("Could not set unsigned pref")))
                         },
                     )
+                }
             } catch (t: Throwable) {
                 onDone(Result.failure(t))
             }
@@ -323,13 +388,15 @@ object GeckoSpike {
         // GeckoView exposes no about:config, so the pref can only have
         // been flipped by our own unsigned-install path; the touched
         // flag above lets startup repair a crash mid-install.
-        try {
-            GeckoPreferenceController.setGeckoPref(
-                "xpinstall.signatures.required", true,
-                GeckoPreferenceController.PREF_BRANCH_USER,
-            )
-        } catch (t: Throwable) {
-            Log.w(TAG, "restore signature pref failed", t)
+        runOnMain {
+            try {
+                GeckoPreferenceController.setGeckoPref(
+                    "xpinstall.signatures.required", true,
+                    GeckoPreferenceController.PREF_BRANCH_USER,
+                )
+            } catch (t: Throwable) {
+                Log.w(TAG, "restore signature pref failed", t)
+            }
         }
     }
 
@@ -357,6 +424,8 @@ object GeckoSpike {
         fun pref(name: String, value: Any) {
             // setGeckoPref only has String/Int/Boolean overloads, so
             // dispatch on the concrete type instead of passing Any.
+            // Posted to main (FIFO, so pref order is preserved).
+            runOnMain {
             runCatching {
                 when (value) {
                     is String -> GeckoPreferenceController.setGeckoPref(
@@ -372,6 +441,7 @@ object GeckoSpike {
                         "Unsupported pref type: ${value.javaClass.simpleName}",
                     )
                 }
+            }
             }
         }
         pref("network.proxy.no_proxies_on", "localhost, 127.0.0.1")
@@ -395,11 +465,13 @@ object GeckoSpike {
     }
 
     fun clearAccountProxy() {
+        runOnMain {
         runCatching {
             GeckoPreferenceController.setGeckoPref(
                 "network.proxy.type", 0,
                 GeckoPreferenceController.PREF_BRANCH_USER,
             )
+        }
         }
     }
 
@@ -416,10 +488,18 @@ object GeckoSpike {
         onDone: (Result<WebExtension>) -> Unit,
     ) {
         if (source.name.endsWith(".xpi", ignoreCase = true)) {
+            // Capture manifest popup/options before install: GeckoView
+            // never reports the popup path back to us.
+            val manifestPaths = ChromeToXpiConverter.manifestPaths(source)
             installSigned(context, Uri.fromFile(source).toString()).accept(
                 { ext ->
-                    if (ext != null) onDone(Result.success(ext))
-                    else onDone(Result.failure(IllegalStateException("Install returned no extension")))
+                    if (ext != null) {
+                        recordManifestPaths(
+                            context, ext.id,
+                            manifestPaths.first, manifestPaths.second,
+                        )
+                        onDone(Result.success(ext))
+                    } else onDone(Result.failure(IllegalStateException("Install returned no extension")))
                 },
                 { error -> onDone(Result.failure(error ?: IllegalStateException("XPI install failed"))) },
             )
@@ -596,12 +676,121 @@ object GeckoSpike {
         }
     }
 
+    // ---- Action / popup registry ---------------------------------------
+    // GeckoView exposes no popup path (MetaData has baseUrl +
+    // optionsPageUrl only, Action has title/badge/icon only), so the
+    // popup path used to be hardcoded null in the Me list. It is now
+    // recorded from every truthful source: the manifest at install
+    // time (Chrome conversion / local XPI) and the moz-extension URL
+    // the popup session actually loads. Persisted per extension id so
+    // it survives process death; forgotten on uninstall.
+    data class ActionInfo(
+        val title: String? = null,
+        val badgeText: String? = null,
+        val hasPopup: Boolean = false,
+        val popupPath: String? = null,
+        val optionsPath: String? = null,
+        val conversionNotes: List<String> = emptyList(),
+    )
+
+    private val actionInfoById = ConcurrentHashMap<String, ActionInfo>()
+
+    fun actionInfo(id: String): ActionInfo? = actionInfoById[id]
+
+    fun recordAction(id: String, title: String?, badgeText: String?) {
+        actionInfoById.compute(id) { _, old ->
+            (old ?: ActionInfo()).copy(
+                title = title ?: old?.title,
+                badgeText = badgeText,
+            )
+        }
+    }
+
+    fun recordPopupOpened(context: Context, id: String, popupPath: String?) {
+        val clean = popupPath?.trim()?.trimStart('/')?.takeIf { it.isNotBlank() }
+        actionInfoById.compute(id) { _, old ->
+            (old ?: ActionInfo()).copy(
+                hasPopup = true,
+                popupPath = clean ?: old?.popupPath,
+            )
+        }
+        if (clean != null) {
+            context.applicationContext
+                .getSharedPreferences("gecko_spike", Context.MODE_PRIVATE)
+                .edit().putString("popup_path:$id", clean).apply()
+        }
+    }
+
+    /** Manifest-declared popup/options paths captured at install time. */
+    fun recordManifestPaths(
+        context: Context,
+        id: String,
+        popupPath: String?,
+        optionsPath: String?,
+        conversionNotes: List<String> = emptyList(),
+    ) {
+        val cleanPopup = popupPath?.trim()?.trimStart('/')
+            ?.takeIf { it.isNotBlank() }
+        val cleanOptions = optionsPath?.trim()?.trimStart('/')
+            ?.takeIf { it.isNotBlank() }
+        actionInfoById.compute(id) { _, old ->
+            (old ?: ActionInfo()).copy(
+                hasPopup = old?.hasPopup == true || cleanPopup != null,
+                popupPath = cleanPopup ?: old?.popupPath,
+                optionsPath = cleanOptions ?: old?.optionsPath,
+                conversionNotes = conversionNotes.ifEmpty {
+                    old?.conversionNotes ?: emptyList()
+                },
+            )
+        }
+        val prefs = context.applicationContext
+            .getSharedPreferences("gecko_spike", Context.MODE_PRIVATE)
+        val editor = prefs.edit()
+        if (cleanPopup != null) editor.putString("popup_path:$id", cleanPopup)
+        if (cleanOptions != null) {
+            editor.putString("options_path:$id", cleanOptions)
+        }
+        editor.apply()
+    }
+
+    fun popupPathFor(context: Context, id: String): String? =
+        actionInfoById[id]?.popupPath ?: context.applicationContext
+            .getSharedPreferences("gecko_spike", Context.MODE_PRIVATE)
+            .getString("popup_path:$id", null)?.takeIf { it.isNotBlank() }
+
+    fun optionsPathFor(context: Context, id: String): String? =
+        actionInfoById[id]?.optionsPath ?: context.applicationContext
+            .getSharedPreferences("gecko_spike", Context.MODE_PRIVATE)
+            .getString("options_path:$id", null)?.takeIf { it.isNotBlank() }
+
+    fun hasPopup(context: Context, id: String): Boolean =
+        actionInfoById[id]?.hasPopup == true || popupPathFor(context, id) != null
+
+    /** Disable: the action is gone, manifest facts stay. */
+    fun forgetAction(id: String) {
+        actionInfoById.computeIfPresent(id) { _, old ->
+            old.copy(title = null, badgeText = null, hasPopup = false)
+        }
+    }
+
+    /** Uninstall: nothing about the extension may linger. */
+    fun forgetExtension(context: Context, id: String) {
+        actionInfoById.remove(id)
+        context.applicationContext
+            .getSharedPreferences("gecko_spike", Context.MODE_PRIVATE)
+            .edit()
+            .remove("popup_path:$id")
+            .remove("options_path:$id")
+            .apply()
+    }
+
     fun setEnabled(
         context: Context,
         id: String,
         enabled: Boolean,
         onDone: (Result<WebExtension>) -> Unit,
     ) {
+        runOnMain {
         installedExtensions(context).accept({ extensions ->
             val extension = extensions?.firstOrNull { it.id == id }
             if (extension == null) {
@@ -616,12 +805,15 @@ object GeckoSpike {
             }
             result.accept(
                 { ext ->
-                    if (ext != null) onDone(Result.success(ext))
-                    else onDone(Result.failure(IllegalStateException("GeckoView tidak mengembalikan ekstensi")))
+                    if (ext != null) {
+                        if (!enabled) forgetAction(id)
+                        onDone(Result.success(ext))
+                    } else onDone(Result.failure(IllegalStateException("GeckoView tidak mengembalikan ekstensi")))
                 },
                 { error -> onDone(Result.failure(error ?: IllegalStateException("Gagal mengubah status ekstensi"))) },
             )
         }, { error -> onDone(Result.failure(error ?: IllegalStateException("Gagal memuat ekstensi"))) })
+        }
     }
 
     fun uninstall(
@@ -629,6 +821,7 @@ object GeckoSpike {
         id: String,
         onDone: (Result<Unit>) -> Unit,
     ) {
+        runOnMain {
         installedExtensions(context).accept({ extensions ->
             val extension = extensions?.firstOrNull { it.id == id }
             if (extension == null) {
@@ -636,10 +829,14 @@ object GeckoSpike {
                 return@accept
             }
             runtime(context).webExtensionController.uninstall(extension).accept(
-                { onDone(Result.success(Unit)) },
+                {
+                    forgetExtension(context, id)
+                    onDone(Result.success(Unit))
+                },
                 { error -> onDone(Result.failure(error ?: IllegalStateException("Gagal menghapus ekstensi"))) },
             )
         }, { error -> onDone(Result.failure(error ?: IllegalStateException("Gagal memuat ekstensi"))) })
+        }
     }
 
     const val CONNECTOR_BRIDGE_ID = "connector-bridge@multi-muse"
@@ -648,13 +845,19 @@ object GeckoSpike {
     /** User extensions only; the built-in connector bridge is ours. */
     fun installedExtensions(context: Context): GeckoResult<List<WebExtension>> {
         val result = GeckoResult<List<WebExtension>>()
+        runOnMain {
+        try {
         runtime(context).webExtensionController.list().accept(
             { extensions ->
-                result.complete(
-                    extensions.orEmpty().filter {
-                        it.id != CONNECTOR_BRIDGE_ID && it.id != FAKE_LOCATION_ID
-                    },
-                )
+                val userExtensions = extensions.orEmpty().filter {
+                    it.id != CONNECTOR_BRIDGE_ID && it.id != FAKE_LOCATION_ID
+                }
+                // Prune action state for extensions that no longer
+                // exist (uninstalled elsewhere); a stale action must
+                // never be clicked or shown again.
+                val liveIds = userExtensions.map { it.id }.toSet()
+                actionInfoById.keys.retainAll(liveIds)
+                result.complete(userExtensions)
             },
             { error ->
                 result.completeExceptionally(
@@ -662,6 +865,10 @@ object GeckoSpike {
                 )
             },
         )
+        } catch (t: Throwable) {
+            result.completeExceptionally(t)
+        }
+        }
         return result
     }
 
@@ -680,6 +887,7 @@ object GeckoSpike {
     fun ensureConnectorBridge(context: Context) {
         if (bridgeInstallStarted) return
         bridgeInstallStarted = true
+        runOnMain {
         val controller = runtime(context).webExtensionController
         controller.installBuiltIn("resource://android/assets/connector-bridge/")
             .accept(
@@ -732,6 +940,7 @@ object GeckoSpike {
                         describeError(error))
                 },
             )
+        }
     }
 
     // ---- Built-in fake-location profile ------------------------------
@@ -749,6 +958,7 @@ object GeckoSpike {
     fun ensureFakeLocation(context: Context) {
         if (fakeLocationInstallStarted) return
         fakeLocationInstallStarted = true
+        runOnMain {
         runtime(context).webExtensionController
             .installBuiltIn("resource://android/assets/fake-location/")
             .accept(
@@ -798,6 +1008,7 @@ object GeckoSpike {
                         describeError(error))
                 },
             )
+        }
     }
 
     /** Send the account profile (init script + structured config). */
@@ -826,36 +1037,72 @@ object GeckoSpike {
 }
 
 /**
- * Minimal Chrome zip/crx -> Firefox XPI converter:
+ * Chrome zip/crx -> Firefox XPI converter:
  * - strips the CRX2/CRX3 header,
  * - finds manifest.json (root or one wrapper folder),
  * - adds browser_specific_settings.gecko.id when missing,
- * - rewrites background.service_worker to background.scripts,
- * - drops Chrome-only keys that break Firefox manifest parsing.
- * No code is modified beyond the manifest.
+ * - rewrites background.service_worker to background.scripts, merging
+ *   with any scripts already declared, preserving type:"module", and
+ *   flattening static importScripts() calls (which do not exist in a
+ *   Firefox event page) into the ordered scripts list,
+ * - keeps declarative_net_request (Firefox supports it) instead of
+ *   dropping it with the Chrome-only keys,
+ * - drops Chrome-only keys/permissions Firefox does not know, and
+ *   records every dropped key/permission in [lastConversion] (also
+ *   logged and shipped inside the XPI as a notes file) so a broken
+ *   conversion is diagnosable instead of silent.
  */
 object ChromeToXpiConverter {
-    private val chromeOnlyKeys = listOf(
-        "update_url", "key", "oauth2", "sandbox", "side_panel",
-        "declarative_net_request", "tts_engine", "file_browser_handlers",
-        "chrome_settings_overrides", "input_components", "nacl_modules",
-        "platforms", "requirements", "spellcheck", "system_indicator",
+    private const val TAG = "ChromeToXpi"
+
+    data class ConversionInfo(
+        val notes: List<String>,
+        val popupPath: String?,
+        val optionsPath: String?,
     )
 
-    // Permissions Firefox actually knows. Chrome-only permissions
-    // (tabCapture, desktopCapture, system.*, enterprise.*, ...) make
-    // Gecko reject or warn on the whole manifest, so unknown names
-    // are dropped; host patterns are always kept.
+    /** Notes + manifest paths from the most recent [convert] call. */
+    @Volatile
+    var lastConversion: ConversionInfo? = null
+        private set
+
+    val lastConversionNotes: List<String>
+        get() = lastConversion?.notes ?: emptyList()
+
+    // Chrome-only manifest keys. declarative_net_request is NOT here:
+    // Firefox has supported it since 113 and dropping it silently
+    // disabled every DNR-based blocker converted from Chrome.
+    private val chromeOnlyKeys = listOf(
+        "update_url", "key", "oauth2", "sandbox", "side_panel",
+        "tts_engine", "file_browser_handlers",
+        "chrome_settings_overrides", "input_components", "nacl_modules",
+        "platforms", "requirements", "spellcheck", "system_indicator",
+        "automation", "certificate_provider", "declarative_content",
+        "file_system_provider_capabilities", "import", "kiosk",
+        "kiosk_enabled", "minimum_chrome_version", "natively_connectable",
+        "offline_enabled", "sockets", "usb_printers",
+    )
+
+    // Permissions Firefox (Gecko 162) actually knows, per MDN
+    // manifest.json/permissions + optional_permissions. Chrome-only
+    // permissions (tabCapture, desktopCapture, system.*, enterprise.*,
+    // background, contentSettings, pageCapture, ...) make Gecko reject
+    // or warn on the whole manifest, so unknown names are dropped and
+    // recorded; host patterns are always kept.
     private val firefoxPermissions = setOf(
-        "activeTab", "alarms", "bookmarks", "browsingData", "captivePortal",
-        "clipboardRead", "clipboardWrite", "contentSettings", "contextMenus",
-        "contextualIdentities", "cookies", "debugger", "declarativeNetRequest",
-        "declarativeNetRequestFeedback", "dns", "downloads", "downloads.open",
-        "find", "geolocation", "history", "identity", "idle", "management",
-        "menus", "menus.overrideContext", "nativeMessaging", "notifications",
-        "pageCapture", "pkcs11", "privacy", "proxy", "scripting", "search",
-        "sessions", "storage", "tabHide", "tabs", "theme", "topSites",
-        "unlimitedStorage", "webNavigation", "webRequest",
+        "activeTab", "alarms", "bookmarks", "browserSettings",
+        "browsingData", "captivePortal", "clipboardRead",
+        "clipboardWrite", "contextMenus", "contextualIdentities",
+        "cookies", "debugger", "declarativeNetRequest",
+        "declarativeNetRequestFeedback",
+        "declarativeNetRequestWithHostAccess", "devtools", "dns",
+        "downloads", "downloads.open", "find", "geolocation", "history",
+        "identity", "idle", "management", "menus",
+        "menus.overrideContext", "nativeMessaging", "notifications",
+        "pkcs11", "privacy", "proxy", "publicSuffix", "scripting",
+        "search", "sessions", "storage", "tabGroups", "tabHide", "tabs",
+        "theme", "topSites", "unlimitedStorage", "userScripts",
+        "webNavigation", "webRequest", "webRequestAuthProvider",
         "webRequestBlocking", "webRequestFilterResponse",
         "webRequestFilterResponse.serviceWorkerScript",
     )
@@ -864,6 +1111,60 @@ object ChromeToXpiConverter {
     private const val MAX_ENTRIES = 2_000
     private const val MAX_ENTRY_BYTES = 50L * 1024 * 1024
     private const val MAX_TOTAL_BYTES = 150L * 1024 * 1024
+    private const val NOTES_FILE = "multi-muse-conversion-notes.txt"
+
+    private fun popupPathOf(manifest: JSONObject): String? =
+        listOf("action", "browser_action", "page_action")
+            .firstNotNullOfOrNull { key ->
+                manifest.optJSONObject(key)
+                    ?.optString("default_popup")
+                    ?.trim()?.trimStart('/')
+                    ?.takeIf { it.isNotBlank() }
+            }
+
+    private fun optionsPathOf(manifest: JSONObject): String? =
+        manifest.optJSONObject("options_ui")?.optString("page")
+            ?.trim()?.trimStart('/')?.takeIf { it.isNotBlank() }
+            ?: manifest.optString("options_page")
+                .trim().trimStart('/').takeIf { it.isNotBlank() }
+
+    /**
+     * Manifest popup/options paths from an existing package file
+     * (.xpi/.zip/.crx) without converting it, so a signed XPI install
+     * can still record its popup path. Nulls when unreadable.
+     */
+    fun manifestPaths(source: File): Pair<String?, String?> {
+        return try {
+            if (!source.isFile || source.length() !in 1..MAX_PACKAGE_BYTES) {
+                return null to null
+            }
+            val zipBytes = stripCrxHeader(source.readBytes())
+            var wrapped: JSONObject? = null
+            ZipInputStream(zipBytes.inputStream()).use { zip ->
+                var entry: ZipEntry? = zip.nextEntry
+                while (entry != null) {
+                    val name = entry.name.replace('\\', '/')
+                    val isRoot = name == "manifest.json"
+                    val isWrapped = name.endsWith("/manifest.json") &&
+                        name.count { it == '/' } == 1
+                    if (!entry.isDirectory && (isRoot || isWrapped)) {
+                        val data = readLimited(zip, 5L * 1024 * 1024, name)
+                        val manifest = JSONObject(String(data, Charsets.UTF_8))
+                        if (isRoot) {
+                            return popupPathOf(manifest) to
+                                optionsPathOf(manifest)
+                        }
+                        if (wrapped == null) wrapped = manifest
+                    }
+                    entry = zip.nextEntry
+                }
+            }
+            val manifest = wrapped ?: return null to null
+            popupPathOf(manifest) to optionsPathOf(manifest)
+        } catch (_: Throwable) {
+            null to null
+        }
+    }
 
     fun convert(context: Context, source: File): File {
         require(source.length() in 1..MAX_PACKAGE_BYTES) {
@@ -899,7 +1200,16 @@ object ChromeToXpiConverter {
             ?: throw IllegalArgumentException("manifest.json not found in package")
         val prefix = manifestPath.removeSuffix("manifest.json")
         val manifest = JSONObject(String(entries.getValue(manifestPath), Charsets.UTF_8))
-        transformManifest(manifest, zipBytes)
+        val notes = mutableListOf<String>()
+        val modifiedFiles = HashMap<String, ByteArray>()
+        transformManifest(
+            manifest, entries, prefix, zipBytes, notes, modifiedFiles,
+        )
+        val info = ConversionInfo(
+            notes.toList(), popupPathOf(manifest), optionsPathOf(manifest),
+        )
+        lastConversion = info
+        info.notes.forEach { Log.w(TAG, it) }
 
         val outDir = File(context.cacheDir, "gecko-spike").apply { mkdirs() }
         val out = File(outDir, "converted-${System.currentTimeMillis()}.xpi")
@@ -909,7 +1219,27 @@ object ChromeToXpiConverter {
                 val rel = name.removePrefix(prefix)
                 if (rel.startsWith("_metadata/")) continue
                 zip.putNextEntry(ZipEntry(rel))
-                zip.write(if (rel == "manifest.json") manifest.toString().toByteArray(Charsets.UTF_8) else data)
+                zip.write(
+                    when {
+                        rel == "manifest.json" ->
+                            manifest.toString().toByteArray(Charsets.UTF_8)
+                        modifiedFiles.containsKey(rel) ->
+                            modifiedFiles.getValue(rel)
+                        else -> data
+                    },
+                )
+                zip.closeEntry()
+            }
+            if (info.notes.isNotEmpty() &&
+                !entries.containsKey(prefix + NOTES_FILE)
+            ) {
+                zip.putNextEntry(ZipEntry(NOTES_FILE))
+                zip.write(
+                    ("Konversi Chrome -> XPI oleh Multi Muse. " +
+                        "Catatan (izin/kunci yang dibuang atau diubah):\n" +
+                        info.notes.joinToString("\n") { "- $it" } + "\n")
+                        .toByteArray(Charsets.UTF_8),
+                )
                 zip.closeEntry()
             }
         }
@@ -938,7 +1268,11 @@ object ChromeToXpiConverter {
 
     internal fun transformManifest(
         manifest: JSONObject,
+        entries: Map<String, ByteArray> = emptyMap(),
+        prefix: String = "",
         packageBytes: ByteArray = ByteArray(0),
+        notes: MutableList<String> = mutableListOf(),
+        modifiedFiles: MutableMap<String, ByteArray> = mutableMapOf(),
     ) {
         val settings = manifest.optJSONObject("browser_specific_settings") ?: JSONObject()
         val gecko = settings.optJSONObject("gecko") ?: JSONObject()
@@ -963,32 +1297,543 @@ object ChromeToXpiConverter {
         if (!settings.has("gecko_android")) settings.put("gecko_android", JSONObject())
         manifest.put("browser_specific_settings", settings)
 
-        val background = manifest.optJSONObject("background")
-        if (background != null && background.has("service_worker")) {
-            val worker = background.optString("service_worker")
-            background.remove("service_worker")
-            background.remove("type")
-            if (worker.isNotBlank()) {
-                background.put("scripts", org.json.JSONArray().put(worker))
+        transformBackground(manifest, entries, prefix, notes, modifiedFiles)
+        val needsDnrPermission = validateDeclarativeNetRequest(
+            manifest, entries, prefix, notes,
+        )
+
+        for (key in chromeOnlyKeys) {
+            if (manifest.has(key)) {
+                manifest.remove(key)
+                notes += "Kunci khusus Chrome dibuang: $key"
             }
         }
-        for (key in chromeOnlyKeys) manifest.remove(key)
         for (field in listOf("permissions", "optional_permissions")) {
             val array = manifest.optJSONArray(field) ?: continue
             val kept = org.json.JSONArray()
+            val seen = HashSet<String>()
             for (i in 0 until array.length()) {
-                val value = array.optString(i)
+                val value = array.optString(i).trim()
                 val isHostPattern = value == "<all_urls>" ||
                     value.contains("://") || value.startsWith("*://")
-                if (value.isNotBlank() &&
-                    (isHostPattern || value in firefoxPermissions)
-                ) {
-                    kept.put(value)
+                when {
+                    value.isBlank() -> Unit
+                    !seen.add(value) -> Unit
+                    isHostPattern || value in firefoxPermissions ->
+                        kept.put(value)
+                    else -> notes +=
+                        "Izin tidak dikenal Firefox dibuang dari $field: $value"
                 }
             }
             manifest.put(field, kept)
         }
+        // userScripts is optional-only in Firefox: declaring it in
+        // permissions makes the manifest invalid there.
+        moveUserScriptsToOptional(manifest, notes)
+        for (field in listOf("host_permissions", "optional_host_permissions")) {
+            val array = manifest.optJSONArray(field) ?: continue
+            val kept = org.json.JSONArray()
+            val seen = HashSet<String>()
+            for (i in 0 until array.length()) {
+                val value = array.optString(i).trim()
+                val isHostPattern = value == "<all_urls>" ||
+                    value.contains("://")
+                when {
+                    value.isBlank() -> Unit
+                    !seen.add(value) -> Unit
+                    isHostPattern -> kept.put(value)
+                    else -> notes +=
+                        "Nilai bukan pola host dibuang dari $field: $value"
+                }
+            }
+            manifest.put(field, kept)
+        }
+        if (needsDnrPermission) {
+            val permissions = manifest.optJSONArray("permissions")
+                ?: org.json.JSONArray().also {
+                    manifest.put("permissions", it)
+                }
+            val present = (0 until permissions.length())
+                .map { permissions.optString(it) }.toSet()
+            if ("declarativeNetRequest" !in present &&
+                "declarativeNetRequestWithHostAccess" !in present
+            ) {
+                permissions.put("declarativeNetRequest")
+                notes += "Izin declarativeNetRequest ditambahkan: " +
+                    "manifest memakai declarative_net_request tanpa izinnya"
+            }
+        }
     }
+
+    private fun moveUserScriptsToOptional(
+        manifest: JSONObject,
+        notes: MutableList<String>,
+    ) {
+        val permissions = manifest.optJSONArray("permissions") ?: return
+        val values = (0 until permissions.length())
+            .map { permissions.optString(it) }
+        if ("userScripts" !in values) return
+        manifest.put(
+            "permissions",
+            org.json.JSONArray(values.filter { it != "userScripts" }),
+        )
+        val optional = manifest.optJSONArray("optional_permissions")
+            ?: org.json.JSONArray().also {
+                manifest.put("optional_permissions", it)
+            }
+        val optionalValues = (0 until optional.length())
+            .map { optional.optString(it) }
+        if ("userScripts" !in optionalValues) optional.put("userScripts")
+        notes += "Izin userScripts dipindah ke optional_permissions " +
+            "(optional-only di Firefox)"
+    }
+
+    /**
+     * Keep declarative_net_request, but only in a shape Firefox can
+     * load: malformed objects and rule resources pointing at missing
+     * files are dropped (and recorded) instead of failing the whole
+     * install. Returns true when a DNR permission must be present.
+     */
+    private fun validateDeclarativeNetRequest(
+        manifest: JSONObject,
+        entries: Map<String, ByteArray>,
+        prefix: String,
+        notes: MutableList<String>,
+    ): Boolean {
+        if (!manifest.has("declarative_net_request") ||
+            manifest.isNull("declarative_net_request")
+        ) {
+            return false
+        }
+        val dnr = manifest.optJSONObject("declarative_net_request")
+        val resources = dnr?.optJSONArray("rule_resources")
+        if (dnr == null || resources == null) {
+            manifest.remove("declarative_net_request")
+            notes += "declarative_net_request tidak valid dibuang " +
+                "(bukan objek dengan rule_resources)"
+            return false
+        }
+        val kept = org.json.JSONArray()
+        for (i in 0 until resources.length()) {
+            val resource = resources.optJSONObject(i)
+            val path = resource?.optString("path")?.trim().orEmpty()
+            val id = resource?.optString("id")?.trim().orEmpty()
+            when {
+                resource == null || path.isBlank() || id.isBlank() ->
+                    notes += "rule_resources declarative_net_request " +
+                        "tidak valid dibuang (tanpa id/path)"
+                entries.isNotEmpty() &&
+                    normalizePath(path)?.let { normalized ->
+                        !entries.containsKey(prefix + normalized) &&
+                            !entries.containsKey(normalized)
+                    } != false ->
+                    notes += "rule_resources declarative_net_request " +
+                        "dibuang, file tidak ada di paket: $path"
+                else -> kept.put(resource)
+            }
+        }
+        if (kept.length() == 0) {
+            manifest.remove("declarative_net_request")
+            notes += "declarative_net_request dibuang: " +
+                "tidak ada rule_resources yang valid"
+            return false
+        }
+        dnr.put("rule_resources", kept)
+        manifest.put("declarative_net_request", dnr)
+        return true
+    }
+
+    private fun transformBackground(
+        manifest: JSONObject,
+        entries: Map<String, ByteArray>,
+        prefix: String,
+        notes: MutableList<String>,
+        modifiedFiles: MutableMap<String, ByteArray>,
+    ) {
+        val background = manifest.optJSONObject("background") ?: return
+        val worker = background.optString("service_worker").trim()
+        val type = background.optString("type").trim()
+        val existingScripts = mutableListOf<String>()
+        background.optJSONArray("scripts")?.let { array ->
+            for (i in 0 until array.length()) {
+                val value = array.optString(i).trim()
+                if (value.isNotBlank()) {
+                    existingScripts += value
+                } else {
+                    notes += "Entri background.scripts kosong dibuang"
+                }
+            }
+        }
+        if (worker.isBlank()) {
+            // Already Firefox-shaped (scripts/page). Only "module" is
+            // a type Firefox understands; anything else is dropped.
+            if (type.isNotBlank() && type != "module") {
+                background.remove("type")
+                notes += "background.type \"$type\" dibuang " +
+                    "(Firefox hanya mengenal \"module\")"
+            }
+            return
+        }
+        background.remove("service_worker")
+        // Merge, never overwrite: a dual-target manifest may declare
+        // both background.scripts (Firefox) and service_worker
+        // (Chrome); the old converter replaced scripts with just the
+        // worker and lost the Firefox entry points.
+        val merged = LinkedHashSet<String>()
+        merged.addAll(existingScripts)
+        if (existingScripts.isNotEmpty()) {
+            notes += "background.scripts lama digabung dengan " +
+                "service_worker (bukan ditimpa): " +
+                existingScripts.joinToString(", ")
+        }
+        if (type == "module") {
+            // Preserve type:"module": dropping it made every static
+            // import in the worker a syntax error in the event page.
+            // Module workers cannot use importScripts, and their
+            // static imports resolve relative to the script in
+            // Firefox, so no flattening is needed or possible.
+            val workerRel = normalizePath(worker) ?: worker
+            val source = entries[prefix + workerRel]
+                ?: entries[workerRel]
+            if (source != null &&
+                parseImportScripts(String(source, Charsets.UTF_8))
+                    .calls.isNotEmpty()
+            ) {
+                notes += "importScripts di service worker module " +
+                    "$worker tidak didukung Firefox dan tidak diuraikan"
+            }
+            if (source == null && entries.isNotEmpty()) {
+                notes += "File service worker tidak ditemukan di paket: $worker"
+            }
+            merged.add(workerRel)
+        } else {
+            if (type.isNotBlank() && type != "classic") {
+                notes += "background.type \"$type\" dibuang " +
+                    "(Firefox hanya mengenal \"module\")"
+            }
+            background.remove("type")
+            val workerRel = normalizePath(worker) ?: worker
+            val source = entries[prefix + workerRel]
+                ?: entries[workerRel]
+            if (source == null) {
+                if (entries.isNotEmpty()) {
+                    notes += "File service worker tidak ditemukan " +
+                        "di paket: $worker"
+                }
+                merged.add(workerRel)
+            } else {
+                // importScripts() does not exist in a Firefox event
+                // page: flatten static calls into the ordered
+                // scripts list (imports first, worker last) and
+                // strip the calls from every shipped file, or the
+                // background dies with a ReferenceError. Recursive:
+                // an imported file may itself importScripts().
+                val flattened = mutableListOf<String>()
+                val visited = HashSet<String>()
+                fun flattenImports(fileRel: String, fileSource: ByteArray) {
+                    if (!visited.add(fileRel)) return
+                    val parsed = parseImportScripts(
+                        String(fileSource, Charsets.UTF_8),
+                    )
+                    for (call in parsed.calls) {
+                        if (call.dynamic) {
+                            notes += "importScripts dinamis di $fileRel " +
+                                "tidak bisa diuraikan; panggilan diganti " +
+                                "peringatan konsol"
+                            continue
+                        }
+                        for (path in call.paths) {
+                            val resolved = resolveRelative(fileRel, path)
+                            val resolvedSource = resolved?.let {
+                                entries[prefix + it] ?: entries[it]
+                            }
+                            when {
+                                resolved == null -> notes +=
+                                    "importScripts dilewati (path " +
+                                        "eksternal atau keluar paket): $path"
+                                entries.isNotEmpty() &&
+                                    resolvedSource == null ->
+                                    notes += "importScripts dilewati, " +
+                                        "file tidak ada di paket: $path"
+                                else -> {
+                                    if (resolvedSource != null) {
+                                        flattenImports(
+                                            resolved, resolvedSource,
+                                        )
+                                    }
+                                    flattened += resolved
+                                    merged.add(resolved)
+                                }
+                            }
+                        }
+                    }
+                    if (parsed.calls.isNotEmpty()) {
+                        modifiedFiles[fileRel] =
+                            parsed.rewritten.toByteArray(Charsets.UTF_8)
+                    }
+                }
+                flattenImports(workerRel, source)
+                if (flattened.isNotEmpty()) {
+                    notes += "importScripts statis di $workerRel " +
+                        "diuraikan menjadi background.scripts " +
+                        "berurutan: " + flattened.joinToString(", ")
+                }
+                merged.add(workerRel)
+            }
+        }
+        background.put("scripts", org.json.JSONArray(merged.toList()))
+    }
+
+    /** Normalize a package-relative path; null when it escapes root. */
+    private fun normalizePath(path: String): String? {
+        val stack = mutableListOf<String>()
+        for (segment in path.replace('\\', '/').split('/')) {
+            when (segment) {
+                "", "." -> Unit
+                ".." -> {
+                    if (stack.isEmpty()) return null
+                    stack.removeAt(stack.lastIndex)
+                }
+                else -> stack += segment
+            }
+        }
+        return stack.joinToString("/").takeIf { it.isNotBlank() }
+    }
+
+    private fun resolveRelative(baseFileRel: String, ref: String): String? {
+        val clean = ref.substringBefore('?').substringBefore('#').trim()
+        if (clean.isBlank() || clean.contains("://") ||
+            clean.startsWith("data:") || clean.startsWith("blob:")
+        ) {
+            return null
+        }
+        if (clean.startsWith("/")) return normalizePath(clean)
+        val dir = baseFileRel.substringBeforeLast('/', "")
+        return normalizePath(if (dir.isEmpty()) clean else "$dir/$clean")
+    }
+
+    private data class ImportCall(
+        val paths: List<String>,
+        val dynamic: Boolean,
+    )
+
+    private data class ImportParse(
+        val calls: List<ImportCall>,
+        val rewritten: String,
+    )
+
+    /**
+     * Find importScripts(...) calls outside comments/strings. A call
+     * whose arguments are all string literals is static and can be
+     * flattened; anything else is dynamic. Calls are replaced in
+     * [ImportParse.rewritten] (comment for static, console.warn for
+     * dynamic, `undefined` in expression position) because the
+     * function itself does not exist in a Firefox event page.
+     */
+    private fun parseImportScripts(source: String): ImportParse {
+        if (!source.contains("importScripts")) {
+            return ImportParse(emptyList(), source)
+        }
+        val calls = mutableListOf<ImportCall>()
+        val rewritten = StringBuilder()
+        var copied = 0
+        var i = 0
+        val keyword = "importScripts"
+        while (i < source.length) {
+            val skipped = skipCommentOrString(source, i)
+            if (skipped > i) {
+                i = skipped
+                continue
+            }
+            if (source.startsWith(keyword, i) &&
+                (i == 0 || !isIdentChar(source[i - 1])) &&
+                (i + keyword.length >= source.length ||
+                    !isIdentChar(source[i + keyword.length]))
+            ) {
+                var j = i + keyword.length
+                while (j < source.length && source[j].isWhitespace()) j++
+                // importScripts?.(...) still throws ReferenceError
+                // for an undeclared name in an event page.
+                if (j + 1 < source.length && source[j] == '?' &&
+                    source[j + 1] == '.'
+                ) {
+                    j += 2
+                    while (j < source.length &&
+                        source[j].isWhitespace()
+                    ) j++
+                }
+                if (j < source.length && source[j] == '(') {
+                    val parsed = parseImportArgs(source, j)
+                    if (parsed != null) {
+                        val (call, end) = parsed
+                        calls += call
+                        rewritten.append(source, copied, i)
+                        rewritten.append(
+                            replacementFor(source, i, call),
+                        )
+                        copied = end
+                        i = end
+                        continue
+                    }
+                }
+            }
+            i++
+        }
+        rewritten.append(source, copied, source.length)
+        return ImportParse(calls, rewritten.toString())
+    }
+
+    private fun replacementFor(
+        source: String,
+        callStart: Int,
+        call: ImportCall,
+    ): String {
+        var k = callStart - 1
+        while (k >= 0 && source[k].isWhitespace()) k--
+        // self.importScripts(...) / globalThis.importScripts(...):
+        // the replacement sits after a dot, so it must be a member
+        // expression (self.undefined), not a statement.
+        val afterDot = k >= 0 && source[k] == '.'
+        val inExpression = afterDot ||
+            (k >= 0 && source[k] in "=(:,!&|?+-*/%<>^~")
+        return when {
+            afterDot ->
+                "undefined /* Multi Muse: importScripts tidak ada " +
+                    "di event page Firefox */"
+            call.dynamic && inExpression ->
+                "(console.warn(\"Multi Muse: importScripts dinamis " +
+                    "tidak didukung di event page Firefox\"), undefined)"
+            call.dynamic ->
+                "console.warn(\"Multi Muse: importScripts dinamis " +
+                    "tidak didukung di event page Firefox\");"
+            inExpression ->
+                "undefined /* Multi Muse: importScripts diuraikan " +
+                    "ke background.scripts */"
+            else ->
+                "/* Multi Muse: importScripts diuraikan ke " +
+                    "background.scripts */;"
+        }
+    }
+
+    /** Parse "(args)" starting at the '('; null when unbalanced. */
+    private fun parseImportArgs(
+        source: String,
+        openParen: Int,
+    ): Pair<ImportCall, Int>? {
+        val paths = mutableListOf<String>()
+        var dynamic = false
+        var depth = 0
+        var i = openParen
+        while (i < source.length) {
+            val c = source[i]
+            when {
+                c == '/' && i + 1 < source.length &&
+                    (source[i + 1] == '/' || source[i + 1] == '*') ->
+                    i = skipCommentOrString(source, i)
+                c == '\'' || c == '"' || c == '`' -> {
+                    val literal = readStringLiteral(source, i)
+                        ?: return null
+                    if (depth == 1) {
+                        if (literal.first == null) {
+                            dynamic = true
+                        } else {
+                            paths += literal.first!!
+                        }
+                    } else {
+                        dynamic = true
+                    }
+                    i = literal.second
+                }
+                c == '(' || c == '[' || c == '{' -> {
+                    if (depth >= 1) dynamic = true
+                    depth++
+                    i++
+                }
+                c == ')' || c == ']' || c == '}' -> {
+                    depth--
+                    i++
+                    if (depth == 0) {
+                        return ImportCall(paths, dynamic) to i
+                    }
+                    if (depth < 0) return null
+                }
+                c == ',' || c.isWhitespace() -> i++
+                else -> {
+                    // Identifier, number, operator: not a static list.
+                    dynamic = true
+                    i++
+                }
+            }
+        }
+        return null
+    }
+
+    /**
+     * Read a string/template literal at [start]; returns the decoded
+     * value (null for a template with ${} interpolation) and the
+     * index just past the closing quote. Null when unterminated.
+     */
+    private fun readStringLiteral(
+        source: String,
+        start: Int,
+    ): Pair<String?, Int>? {
+        val quote = source[start]
+        val value = StringBuilder()
+        var interpolated = false
+        var i = start + 1
+        while (i < source.length) {
+            val c = source[i]
+            when {
+                c == '\\' && i + 1 < source.length -> {
+                    value.append(
+                        when (val esc = source[i + 1]) {
+                            'n' -> '\n'
+                            't' -> '\t'
+                            'r' -> '\r'
+                            else -> esc
+                        },
+                    )
+                    i += 2
+                }
+                c == quote -> return (if (interpolated) null
+                    else value.toString()) to (i + 1)
+                quote == '`' && c == '$' && i + 1 < source.length &&
+                    source[i + 1] == '{' -> {
+                    interpolated = true
+                    i += 2
+                }
+                quote != '`' && c == '\n' -> return null
+                else -> {
+                    value.append(c)
+                    i++
+                }
+            }
+        }
+        return null
+    }
+
+    /** Index past a comment/string starting at [i], or [i] itself. */
+    private fun skipCommentOrString(source: String, i: Int): Int {
+        if (i >= source.length) return i
+        val c = source[i]
+        if (c == '/' && i + 1 < source.length) {
+            if (source[i + 1] == '/') {
+                val end = source.indexOf('\n', i)
+                return if (end < 0) source.length else end
+            }
+            if (source[i + 1] == '*') {
+                val end = source.indexOf("*/", i + 2)
+                return if (end < 0) source.length else end + 2
+            }
+        }
+        if (c == '\'' || c == '"' || c == '`') {
+            return readStringLiteral(source, i)?.second ?: source.length
+        }
+        return i
+    }
+
+    private fun isIdentChar(c: Char): Boolean =
+        c.isLetterOrDigit() || c == '_' || c == '$'
 
     internal fun stripCrxHeader(bytes: ByteArray): ByteArray {
         if (bytes.size < 16 || bytes[0] != 'C'.code.toByte() || bytes[1] != 'r'.code.toByte() ||

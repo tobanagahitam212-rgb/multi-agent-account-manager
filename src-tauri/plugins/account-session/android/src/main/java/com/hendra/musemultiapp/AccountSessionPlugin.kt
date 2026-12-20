@@ -336,12 +336,27 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
             put("manifestVersion", 0)
             put("contentScripts", JSArray())
             put("iconDataUrl", null as String?)
-            put("warnings", JSArray())
+            // Conversion notes (dropped Chrome keys/permissions,
+            // flattened importScripts, ...) recorded at install time.
+            put("warnings", JSArray().apply {
+                GeckoSpike.actionInfo(extension.id)
+                    ?.conversionNotes
+                    ?.forEach { put("Konversi Chrome: $it") }
+            })
             put("installedAtMs", 0)
             put("chromeId", null as String?)
             put("sourceUrl", sourceUrl ?: meta.amoListingUrl ?: meta.downloadUrl)
-            put("popupPath", null as String?)
-            put("optionsPath", meta.optionsPageUrl)
+            // GeckoView never reports a popup path; use the one
+            // recorded from the manifest at install time or from
+            // the moz-extension URL the popup actually loaded.
+            // (This was hardcoded null before.)
+            put("popupPath", GeckoSpike.popupPathFor(activity, extension.id))
+            put("hasPopup", GeckoSpike.hasPopup(activity, extension.id))
+            put(
+                "optionsPath",
+                meta.optionsPageUrl
+                    ?: GeckoSpike.optionsPathFor(activity, extension.id),
+            )
         }
     }
 

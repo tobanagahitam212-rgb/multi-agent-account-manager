@@ -3,6 +3,7 @@ package com.hendra.musemultiapp
 import android.app.AlertDialog
 import android.app.DownloadManager
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
@@ -18,6 +19,7 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
@@ -55,6 +57,13 @@ class GeckoAccountActivity : AppCompatActivity() {
         const val EXTRA_ALIAS = "gecko_alias"
         private const val REQ_PICK_EXTENSION = 7101
         private const val REQ_FILE_UPLOAD = 7102
+        private const val REQ_ANDROID_PERMISSIONS = 7103
+        // Popup that has not finished loading by then stops spinning
+        // forever and offers Muat ulang / Options instead.
+        private const val POPUP_WATCHDOG_MS = 10_000L
+        // Action click that produces no popup by then falls back to
+        // the options page (or an honest error) instead of silence.
+        private const val ACTION_CLICK_TIMEOUT_MS = 6_000L
     }
 
     private lateinit var geckoView: GeckoView
@@ -93,8 +102,58 @@ class GeckoAccountActivity : AppCompatActivity() {
     private val probeCallbacks = HashMap<Int, (String, String) -> Unit>()
     private val diagLines = mutableListOf<String>()
     @Volatile private var destroyed = false
-    private val actions = LinkedHashMap<String, WebExtension.Action>()
+
+    /**
+     * Action registry: default action (session == null in
+     * onBrowserAction/onPageAction) kept apart from the override for
+     * THIS account tab session, merged with withDefault() at click
+     * time. The old single map ignored the session parameter, so a
+     * tab-specific override (or another session's action) silently
+     * replaced the default and vice versa.
+     */
+    private class ActionState {
+        var defaultBrowser: WebExtension.Action? = null
+        var sessionBrowser: WebExtension.Action? = null
+        var defaultPage: WebExtension.Action? = null
+        var sessionPage: WebExtension.Action? = null
+
+        fun effective(): WebExtension.Action? {
+            val browser = sessionBrowser?.let { override ->
+                defaultBrowser?.let { override.withDefault(it) } ?: override
+            } ?: defaultBrowser
+            if (browser != null) return browser
+            return sessionPage?.let { override ->
+                defaultPage?.let { override.withDefault(it) } ?: override
+            } ?: defaultPage
+        }
+    }
+
+    private val actionStates = LinkedHashMap<String, ActionState>()
     private val extensionsById = LinkedHashMap<String, WebExtension>()
+    // Extension instances that already carry our (single, shared)
+    // delegates; attach is idempotent instead of minting a fresh
+    // delegate object on every panel open / refresh.
+    private val delegateAttachedIds = HashSet<String>()
+    // Popup/options panel state. Generation invalidates watchdog and
+    // progress callbacks belonging to a replaced/closed popup.
+    private var popupExtensionId: String? = null
+    private var popupIsOptions = false
+    private var popupLoaded = false
+    private var popupGeneration = 0
+    private var popupProgress: ProgressBar? = null
+    private var popupErrorBar: LinearLayout? = null
+    private var popupErrorText: TextView? = null
+    private var popupWatchdog: Runnable? = null
+    // Pending action click awaiting onTogglePopup/onOpenPopup.
+    private var pendingClickExtensionId: String? = null
+    private var pendingClickWatchdog: Runnable? = null
+    // Panel list generation: async list/toggle/install callbacks for
+    // a superseded panel must not render into (or toast over) a new one.
+    private var panelGeneration = 0
+    // Android runtime-permission request in flight (Gecko callback).
+    private var androidPermissionCallback:
+        GeckoSession.PermissionDelegate.Callback? = null
+    private var androidPermissionNames: Array<String> = emptyArray()
     private var canGoBack = false
     private var allowedHosts: List<String> = emptyList()
     private var entryHost: String = ""
@@ -758,6 +817,260 @@ class GeckoAccountActivity : AppCompatActivity() {
                 return result
             }
         }
+        // Permission delegate on EVERY session (main, popup, options,
+        // auth child). Without it GeckoView never answers geolocation
+        // / notification / camera requests: a popup asking for
+        // location (e.g. Urban VPN) spun forever waiting for a
+        // decision nobody was asked to make.
+        target.permissionDelegate = permissionDelegate
+        // Progress delegate drives the popup spinner + watchdog; it
+        // only acts on the session currently shown as the popup.
+        target.progressDelegate = progressDelegate
+    }
+
+    private val progressDelegate = object : GeckoSession.ProgressDelegate {
+        override fun onPageStart(session: GeckoSession, url: String) {
+            runOnUiThread {
+                if (destroyed || isFinishing || isDestroyed) return@runOnUiThread
+                if (session !== popupSession) return@runOnUiThread
+                popupLoaded = false
+                popupProgress?.visibility = View.VISIBLE
+                hidePopupError()
+                // Capture the real popup path from the URL Gecko
+                // actually loads (moz-extension://<uuid>/popup.html).
+                val extId = popupExtensionId
+                if (extId != null && !popupIsOptions) {
+                    val uri = runCatching { Uri.parse(url) }.getOrNull()
+                    if (uri?.scheme == "moz-extension") {
+                        GeckoSpike.recordPopupOpened(
+                            this@GeckoAccountActivity, extId, uri.path,
+                        )
+                    }
+                }
+                armPopupWatchdog()
+            }
+        }
+
+        override fun onProgressChange(session: GeckoSession, progress: Int) {
+            runOnUiThread {
+                if (destroyed || isFinishing || isDestroyed) return@runOnUiThread
+                if (session !== popupSession) return@runOnUiThread
+                popupProgress?.visibility =
+                    if (progress in 1..99) View.VISIBLE else View.GONE
+            }
+        }
+
+        override fun onPageStop(session: GeckoSession, success: Boolean) {
+            runOnUiThread {
+                if (destroyed || isFinishing || isDestroyed) return@runOnUiThread
+                if (session !== popupSession) return@runOnUiThread
+                popupProgress?.visibility = View.GONE
+                cancelPopupWatchdog()
+                if (success) {
+                    popupLoaded = true
+                    hidePopupError()
+                } else {
+                    popupLoaded = false
+                    showPopupError(
+                        "Popup gagal dimuat. Coba Muat ulang" +
+                            if (popupOptionsAvailable()) {
+                                ", atau buka Options."
+                            } else {
+                                "."
+                            },
+                    )
+                }
+            }
+        }
+    }
+
+    private val permissionDelegate =
+        object : GeckoSession.PermissionDelegate {
+            override fun onContentPermissionRequest(
+                session: GeckoSession,
+                perm: GeckoSession.PermissionDelegate.ContentPermission,
+            ): GeckoResult<Int> {
+                val allow = GeckoSession.PermissionDelegate
+                    .ContentPermission.VALUE_ALLOW
+                val deny = GeckoSession.PermissionDelegate
+                    .ContentPermission.VALUE_DENY
+                // Harmless, non-identifying permissions are granted
+                // without a prompt (autoplay/storage would otherwise
+                // prompt on every page); anything that identifies the
+                // user or device asks first.
+                when (perm.permission) {
+                    GeckoSession.PermissionDelegate
+                        .PERMISSION_AUTOPLAY_INAUDIBLE,
+                    GeckoSession.PermissionDelegate
+                        .PERMISSION_AUTOPLAY_AUDIBLE,
+                    GeckoSession.PermissionDelegate
+                        .PERMISSION_PERSISTENT_STORAGE,
+                    GeckoSession.PermissionDelegate
+                        .PERMISSION_MEDIA_KEY_SYSTEM_ACCESS,
+                    -> return GeckoResult.fromValue(allow)
+                }
+                if (destroyed || isFinishing || isDestroyed) {
+                    return GeckoResult.fromValue(deny)
+                }
+                val result = GeckoResult<Int>()
+                val label = when (perm.permission) {
+                    GeckoSession.PermissionDelegate.PERMISSION_GEOLOCATION ->
+                        "mengakses lokasi perangkat"
+                    GeckoSession.PermissionDelegate
+                        .PERMISSION_DESKTOP_NOTIFICATION ->
+                        "menampilkan notifikasi"
+                    GeckoSession.PermissionDelegate.PERMISSION_XR ->
+                        "mengakses perangkat XR/VR"
+                    GeckoSession.PermissionDelegate
+                        .PERMISSION_STORAGE_ACCESS ->
+                        "mengakses cookie/storage lintas situs"
+                    GeckoSession.PermissionDelegate.PERMISSION_TRACKING ->
+                        "melacak aktivitas di situs ini"
+                    else -> "meminta izin khusus (${perm.permission})"
+                }
+                val origin = perm.uri?.takeIf { it.isNotBlank() }
+                    ?.let { uri ->
+                        // moz-extension://<uuid>/... means nothing to
+                        // the user; name the extension instead.
+                        if (uri.startsWith("moz-extension://")) {
+                            popupExtensionId
+                                ?.let { extensionsById[it] }
+                                ?.metaData?.name
+                                ?: "Ekstensi ini"
+                        } else {
+                            uri
+                        }
+                    }
+                    ?: "Halaman ini"
+                runOnUiThread {
+                    if (destroyed || isFinishing || isDestroyed) {
+                        result.complete(deny)
+                        return@runOnUiThread
+                    }
+                    val shown = runCatching {
+                        AlertDialog.Builder(this@GeckoAccountActivity)
+                            .setTitle("Izinkan akses?")
+                            .setMessage("$origin ingin $label.")
+                            .setPositiveButton("Izinkan") { _, _ ->
+                                result.complete(allow)
+                            }
+                            .setNegativeButton("Tolak") { _, _ ->
+                                result.complete(deny)
+                            }
+                            .setOnCancelListener { result.complete(deny) }
+                            .show()
+                    }.isSuccess
+                    if (!shown) result.complete(deny)
+                }
+                return result
+            }
+
+            override fun onAndroidPermissionsRequest(
+                session: GeckoSession,
+                permissions: Array<out String>?,
+                callback: GeckoSession.PermissionDelegate.Callback,
+            ) {
+                val requested = permissions?.filter { it.isNotBlank() }
+                    ?.toTypedArray() ?: emptyArray()
+                if (requested.isEmpty() || destroyed || isDestroyed) {
+                    if (requested.isEmpty()) callback.grant()
+                    else callback.reject()
+                    return
+                }
+                val missing = requested.filter {
+                    checkSelfPermission(it) !=
+                        PackageManager.PERMISSION_GRANTED
+                }
+                if (missing.isEmpty()) {
+                    callback.grant()
+                    return
+                }
+                runOnUiThread {
+                    if (destroyed || isFinishing || isDestroyed ||
+                        androidPermissionCallback != null
+                    ) {
+                        // One system dialog at a time; a concurrent
+                        // request is rejected, never left hanging.
+                        callback.reject()
+                        return@runOnUiThread
+                    }
+                    androidPermissionCallback = callback
+                    androidPermissionNames = requested
+                    runCatching {
+                        requestPermissions(
+                            missing.toTypedArray(),
+                            REQ_ANDROID_PERMISSIONS,
+                        )
+                    }.onFailure {
+                        androidPermissionCallback = null
+                        androidPermissionNames = emptyArray()
+                        callback.reject()
+                    }
+                }
+            }
+
+            override fun onMediaPermissionRequest(
+                session: GeckoSession,
+                uri: String,
+                video: Array<out GeckoSession.PermissionDelegate
+                    .MediaSource>?,
+                audio: Array<out GeckoSession.PermissionDelegate
+                    .MediaSource>?,
+                callback: GeckoSession.PermissionDelegate.MediaCallback,
+            ) {
+                val videoSource = video?.firstOrNull()
+                val audioSource = audio?.firstOrNull()
+                if ((videoSource == null && audioSource == null) ||
+                    destroyed || isFinishing || isDestroyed
+                ) {
+                    callback.reject()
+                    return
+                }
+                val what = when {
+                    videoSource != null && audioSource != null ->
+                        "kamera dan mikrofon"
+                    videoSource != null -> "kamera"
+                    else -> "mikrofon"
+                }
+                runOnUiThread {
+                    if (destroyed || isFinishing || isDestroyed) {
+                        callback.reject()
+                        return@runOnUiThread
+                    }
+                    val shown = runCatching {
+                        AlertDialog.Builder(this@GeckoAccountActivity)
+                            .setTitle("Izinkan akses?")
+                            .setMessage(
+                                "$uri ingin mengakses $what.",
+                            )
+                            .setPositiveButton("Izinkan") { _, _ ->
+                                callback.grant(videoSource, audioSource)
+                            }
+                            .setNegativeButton("Tolak") { _, _ ->
+                                callback.reject()
+                            }
+                            .setOnCancelListener { callback.reject() }
+                            .show()
+                    }.isSuccess
+                    if (!shown) callback.reject()
+                }
+            }
+        }
+
+    @Deprecated("Deprecated in Java")
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != REQ_ANDROID_PERMISSIONS) return
+        val callback = androidPermissionCallback ?: return
+        androidPermissionCallback = null
+        androidPermissionNames = emptyArray()
+        val granted = grantResults.isNotEmpty() &&
+            grantResults.all { it == PackageManager.PERMISSION_GRANTED }
+        if (granted && !destroyed) callback.grant() else callback.reject()
     }
 
     /** Hosts that belong to this account and stay in the browser. */
@@ -926,6 +1239,7 @@ class GeckoAccountActivity : AppCompatActivity() {
     private fun showExtensionPanel() {
         if (destroyed || isFinishing || isDestroyed) return
         closePopupPanel()
+        val generation = ++panelGeneration
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = rounded(listBg, borderColor, 12)
@@ -957,19 +1271,45 @@ class GeckoAccountActivity : AppCompatActivity() {
             setOnClickListener { closePopupPanel() }
         })
         showPanel(panel)
+        // Loading state inside the panel itself: the async list used
+        // to leave an empty panel (then only a toast on error), so a
+        // slow/failed load looked like "no extensions".
+        val loadingRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        loadingRow.addView(ProgressBar(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(24), dp(24))
+        })
+        loadingRow.addView(sourceText("Memuat ekstensi\u2026", 13f, textSub).apply {
+            layoutParams = LinearLayout.LayoutParams(-2, dp(44)).apply {
+                marginStart = dp(10)
+            }
+            gravity = Gravity.CENTER_VERTICAL
+        })
+        list.addView(loadingRow)
 
         GeckoSpike.installedExtensions(this).accept({ extensions ->
             runOnUiThread {
+                if (destroyed || isFinishing || isDestroyed ||
+                    generation != panelGeneration
+                ) {
+                    return@runOnUiThread
+                }
                 list.removeAllViews()
-                if (extensions.isNullOrEmpty()) {
+                val live = extensions.orEmpty()
+                pruneStaleExtensions(live)
+                if (live.isEmpty()) {
                     list.addView(sourceText("Belum ada ekstensi terpasang.", 13f, textSub))
                 }
-                extensions?.forEach { extension ->
+                live.forEach { extension ->
                     extensionsById[extension.id] = extension
                     attachActionDelegate(extension)
                     val name = extension.metaData.name ?: extension.id
-                    val badge = actions[extension.id]?.badgeText
+                    val badge = actionStates[extension.id]?.effective()?.badgeText
+                        ?: GeckoSpike.actionInfo(extension.id)?.badgeText
                     val enabled = extension.metaData.enabled
+                    val optionsUrl = optionsUrlFor(extension)
                     val row = LinearLayout(this@GeckoAccountActivity).apply {
                         orientation = LinearLayout.HORIZONTAL
                         gravity = Gravity.CENTER_VERTICAL
@@ -983,46 +1323,22 @@ class GeckoAccountActivity : AppCompatActivity() {
                     ).apply {
                         gravity = Gravity.CENTER_VERTICAL or Gravity.START
                         layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f)
-                        setOnClickListener {
-                            val action = actions[extension.id]
-                            when {
-                                action != null && enabled -> {
-                                    closePopupPanel()
-                                    // Action click is routed to the active
-                                    // tab session; make sure ours is active.
-                                    session?.let {
-                                        runCatching {
-                                            GeckoSpike.runtime(
-                                                this@GeckoAccountActivity,
-                                            ).webExtensionController
-                                                .setTabActive(it, true)
-                                        }
-                                    }
-                                    action.click() // triggers onTogglePopup
-                                }
-                                !enabled -> toast(
-                                    "Ekstensi nonaktif. Nyalakan dengan saklar di kanan.",
-                                )
-                                else -> {
-                                    // No browser-action captured yet (delegate
-                                    // attached after load): re-attach and
-                                    // open the options page if there is one,
-                                    // instead of a dead "no popup" toast.
-                                    attachActionDelegate(extension)
-                                    val options = extension.metaData
-                                        .optionsPageUrl
-                                    if (!options.isNullOrBlank()) {
-                                        openExtensionPage(extension, options)
-                                    } else {
-                                        toast(
-                                            "Popup $name belum siap. " +
-                                                "Muat ulang halaman akun lalu coba lagi.",
-                                        )
-                                    }
-                                }
-                            }
-                        }
+                        setOnClickListener { clickExtensionAction(extension) }
                     })
+                    // Options gets its own button in the row: before,
+                    // it was only reachable when the action click
+                    // happened to fail over to it.
+                    if (enabled && optionsUrl != null) {
+                        row.addView(sourceButton("Options").apply {
+                            layoutParams = LinearLayout.LayoutParams(-2, dp(44)).apply {
+                                marginStart = dp(6)
+                            }
+                            contentDescription = "Options $name"
+                            setOnClickListener {
+                                openExtensionPage(extension, optionsUrl)
+                            }
+                        })
+                    }
                     row.addView(Switch(this@GeckoAccountActivity).apply {
                         isChecked = enabled
                         contentDescription = "Aktifkan $name"
@@ -1041,8 +1357,39 @@ class GeckoAccountActivity : AppCompatActivity() {
                                 checked,
                             ) { result ->
                                 runOnUiThread {
+                                    if (destroyed || isFinishing ||
+                                        isDestroyed
+                                    ) {
+                                        return@runOnUiThread
+                                    }
                                     result.fold(
                                         onSuccess = {
+                                            if (generation !=
+                                                panelGeneration
+                                            ) {
+                                                // Panel was closed /
+                                                // replaced meanwhile:
+                                                // refresh state, do
+                                                // not reopen it.
+                                                refreshExtensionDelegates()
+                                                return@fold
+                                            }
+                                            if (!checked) {
+                                                // Disabled: its action
+                                                // and any open popup
+                                                // are stale immediately.
+                                                actionStates.remove(
+                                                    extension.id,
+                                                )
+                                                GeckoSpike.forgetAction(
+                                                    extension.id,
+                                                )
+                                                if (popupExtensionId ==
+                                                    extension.id
+                                                ) {
+                                                    closePopupPanel()
+                                                }
+                                            }
                                             toast(
                                                 if (checked) {
                                                     "Ekstensi dinyalakan: $name"
@@ -1073,99 +1420,294 @@ class GeckoAccountActivity : AppCompatActivity() {
                 }
             }
         }, { error ->
-            runOnUiThread { toast("Gagal memuat ekstensi: ${GeckoSpike.describeError(error)}") }
+            runOnUiThread {
+                if (destroyed || isFinishing || isDestroyed ||
+                    generation != panelGeneration
+                ) {
+                    return@runOnUiThread
+                }
+                // Error inside the panel, with retry — not just a
+                // toast over an empty list.
+                list.removeAllViews()
+                list.addView(sourceText(
+                    "Gagal memuat ekstensi: " +
+                        GeckoSpike.describeError(error),
+                    13f, textMain,
+                ))
+                list.addView(sourceButton("Coba lagi").apply {
+                    layoutParams = LinearLayout.LayoutParams(-1, dp(44)).apply {
+                        topMargin = dp(8)
+                    }
+                    setOnClickListener { showExtensionPanel() }
+                })
+            }
         })
+    }
+
+    /** Drop registry/delegate state for uninstalled/disabled extensions. */
+    private fun pruneStaleExtensions(live: List<WebExtension>) {
+        val liveIds = live.map { it.id }.toSet()
+        extensionsById.keys.retainAll(liveIds)
+        actionStates.keys.retainAll(liveIds)
+        delegateAttachedIds.retainAll(liveIds)
+        live.filter { !it.metaData.enabled }.forEach { extension ->
+            actionStates.remove(extension.id)
+            GeckoSpike.forgetAction(extension.id)
+        }
     }
 
     private fun refreshExtensionDelegates() {
         GeckoSpike.installedExtensions(this).accept({ extensions ->
-            extensions?.forEach { extension ->
+            if (destroyed || isFinishing || isDestroyed) return@accept
+            val live = extensions.orEmpty()
+            pruneStaleExtensions(live)
+            live.forEach { extension ->
                 extensionsById[extension.id] = extension
                 attachActionDelegate(extension)
             }
         }, { })
     }
 
-    private fun attachActionDelegate(extension: WebExtension) {
-        val delegate = object : WebExtension.ActionDelegate {
-            override fun onBrowserAction(
-                extension: WebExtension,
-                session: GeckoSession?,
-                action: WebExtension.Action,
-            ) {
-                actions[extension.id] = action
-            }
+    /** Options URL from MetaData, or baseUrl + recorded manifest path. */
+    private fun optionsUrlFor(extension: WebExtension): String? {
+        extension.metaData.optionsPageUrl
+            ?.takeIf { it.isNotBlank() }?.let { return it }
+        val path = GeckoSpike.optionsPathFor(this, extension.id)
+            ?: return null
+        val base = extension.metaData.baseUrl
+            ?.takeIf { it.isNotBlank() } ?: return null
+        return base.trimEnd('/') + "/" + path.trimStart('/')
+    }
 
-            override fun onPageAction(
-                extension: WebExtension,
-                session: GeckoSession?,
-                action: WebExtension.Action,
-            ) {
-                actions[extension.id] = action
-            }
+    private fun popupOptionsAvailable(): Boolean {
+        val extId = popupExtensionId ?: return false
+        if (popupIsOptions) return false
+        val extension = extensionsById[extId] ?: return false
+        return optionsUrlFor(extension) != null
+    }
 
-            override fun onTogglePopup(
-                extension: WebExtension,
-                action: WebExtension.Action,
-            ): GeckoResult<GeckoSession>? =
-                openActionPopup(extension.metaData.name ?: extension.id)
-
-            override fun onOpenPopup(
-                extension: WebExtension,
-                action: WebExtension.Action,
-            ): GeckoResult<GeckoSession>? =
-                openActionPopup(extension.metaData.name ?: extension.id)
+    /**
+     * Row tap: click the effective action (session override merged
+     * over default) and watch for the popup. If Gecko/extension
+     * never calls onTogglePopup/onOpenPopup (background dead, no
+     * default_popup, delegate race), fall back to Options or an
+     * honest error instead of the old silent nothing.
+     */
+    private fun clickExtensionAction(extension: WebExtension) {
+        if (destroyed || isFinishing || isDestroyed) return
+        val name = extension.metaData.name ?: extension.id
+        if (!extension.metaData.enabled) {
+            toast("Ekstensi nonaktif. Nyalakan dengan saklar di kanan.")
+            return
         }
-        extension.setActionDelegate(delegate)
+        attachActionDelegate(extension)
+        val action = actionStates[extension.id]?.effective()
+        if (action == null) {
+            val options = optionsUrlFor(extension)
+            if (options != null) {
+                openExtensionPage(extension, options)
+            } else {
+                toast(
+                    "Popup $name belum siap. " +
+                        "Muat ulang halaman akun lalu coba lagi.",
+                )
+            }
+            return
+        }
+        if (pendingClickExtensionId == extension.id) return
+        cancelPendingClick()
+        pendingClickExtensionId = extension.id
+        val watchdog = Runnable {
+            if (destroyed || isFinishing || isDestroyed) return@Runnable
+            if (pendingClickExtensionId != extension.id) return@Runnable
+            pendingClickExtensionId = null
+            pendingClickWatchdog = null
+            if (popupSession != null &&
+                popupExtensionId == extension.id
+            ) {
+                return@Runnable
+            }
+            val options = optionsUrlFor(extension)
+            if (options != null) {
+                toast(
+                    "Popup $name tidak terbuka; membuka Options.",
+                )
+                openExtensionPage(extension, options)
+            } else {
+                toast(
+                    "Popup $name tidak terbuka. Ekstensi mungkin " +
+                        "tidak punya popup atau background-nya gagal; " +
+                        "coba muat ulang halaman akun.",
+                )
+                showExtensionPanel()
+            }
+        }
+        pendingClickWatchdog = watchdog
+        uiHandler.postDelayed(watchdog, ACTION_CLICK_TIMEOUT_MS)
+        closePopupPanel(keepPendingClick = true)
+        // Action click is routed to the active tab session; make
+        // sure ours is active.
+        session?.let {
+            runCatching {
+                GeckoSpike.runtime(this).webExtensionController
+                    .setTabActive(it, true)
+            }
+        }
+        val clicked = runCatching { action.click() }.isSuccess
+        if (!clicked) {
+            cancelPendingClick()
+            toast("Gagal mengklik aksi ekstensi $name.")
+            showExtensionPanel()
+        }
+    }
+
+    private fun cancelPendingClick() {
+        pendingClickWatchdog?.let { uiHandler.removeCallbacks(it) }
+        pendingClickWatchdog = null
+        pendingClickExtensionId = null
+    }
+
+    // One shared delegate for every extension (the extension is a
+    // parameter of each callback). The old code minted a new
+    // delegate object on every attach, so repeated panel opens kept
+    // replacing delegates and losing captured action state.
+    private val actionDelegate = object : WebExtension.ActionDelegate {
+        override fun onBrowserAction(
+            extension: WebExtension,
+            session: GeckoSession?,
+            action: WebExtension.Action,
+        ) {
+            recordAction(extension, session, action, isPageAction = false)
+        }
+
+        override fun onPageAction(
+            extension: WebExtension,
+            session: GeckoSession?,
+            action: WebExtension.Action,
+        ) {
+            recordAction(extension, session, action, isPageAction = true)
+        }
+
+        override fun onTogglePopup(
+            extension: WebExtension,
+            action: WebExtension.Action,
+        ): GeckoResult<GeckoSession>? =
+            openActionPopup(extension, toggle = true)
+
+        override fun onOpenPopup(
+            extension: WebExtension,
+            action: WebExtension.Action,
+        ): GeckoResult<GeckoSession>? =
+            openActionPopup(extension, toggle = false)
+    }
+
+    private fun recordAction(
+        extension: WebExtension,
+        actionSession: GeckoSession?,
+        action: WebExtension.Action,
+        isPageAction: Boolean,
+    ) {
+        if (destroyed) return
+        // session == null: new default. session === our account tab:
+        // tab override. Any other session (popup/auth/other tab):
+        // not ours to display or click — ignore instead of letting
+        // it overwrite the registry entry.
+        if (actionSession != null && actionSession !== session) return
+        extensionsById[extension.id] = extension
+        val state = actionStates.getOrPut(extension.id) { ActionState() }
+        when {
+            isPageAction && actionSession == null ->
+                state.defaultPage = action
+            isPageAction -> state.sessionPage = action
+            actionSession == null -> state.defaultBrowser = action
+            else -> state.sessionBrowser = action
+        }
+        val effective = state.effective()
+        GeckoSpike.recordAction(
+            extension.id, effective?.title, effective?.badgeText,
+        )
+    }
+
+    // tabs.create / options page from inside an extension need a
+    // TabDelegate, otherwise they silently do nothing.
+    private val tabDelegate = object : WebExtension.TabDelegate {
+        override fun onNewTab(
+            extension: WebExtension,
+            details: WebExtension.CreateTabDetails,
+        ): GeckoResult<GeckoSession> {
+            val child = GeckoSession(
+                GeckoSessionSettings.Builder()
+                    .contextId("account-$accountUuid")
+                    .usePrivateMode(false)
+                    .build(),
+            )
+            if (destroyed || isFinishing || isDestroyed) {
+                return GeckoResult.fromValue(child)
+            }
+            wireSession(child)
+            child.open(GeckoSpike.runtime(this@GeckoAccountActivity))
+            runOnUiThread {
+                if (destroyed || isFinishing || isDestroyed) {
+                    runCatching { child.close() }
+                    return@runOnUiThread
+                }
+                showAuthOverlay(
+                    child,
+                    title = extension.metaData.name ?: "Ekstensi",
+                    isConnect = false,
+                )
+                details.url?.takeIf { it.isNotBlank() }
+                    ?.let { child.loadUri(it) }
+            }
+            return GeckoResult.fromValue(child)
+        }
+
+        override fun onOpenOptionsPage(extension: WebExtension) {
+            val options = optionsUrlFor(extension)
+            runOnUiThread {
+                if (destroyed || isFinishing || isDestroyed) {
+                    return@runOnUiThread
+                }
+                if (options != null) {
+                    openExtensionPage(extension, options)
+                } else {
+                    toast(
+                        "Ekstensi " +
+                            (extension.metaData.name ?: extension.id) +
+                            " tidak punya halaman Options.",
+                    )
+                }
+            }
+        }
+    }
+
+    private fun attachActionDelegate(extension: WebExtension) {
+        if (destroyed) return
+        val alreadyAttached = extension.id in delegateAttachedIds &&
+            extensionsById[extension.id] === extension
+        extensionsById[extension.id] = extension
+        if (alreadyAttached) return
+        delegateAttachedIds += extension.id
+        runCatching { extension.setActionDelegate(actionDelegate) }
         // GeckoView routes browser/page actions per session: without
         // the session-level delegate the action never reaches us and
         // the popup never opens.
         session?.let {
             runCatching {
-                it.webExtensionController.setActionDelegate(extension, delegate)
+                it.webExtensionController
+                    .setActionDelegate(extension, actionDelegate)
             }
         }
-        // tabs.create / options page from inside an extension need a
-        // TabDelegate, otherwise they silently do nothing.
-        runCatching {
-            extension.setTabDelegate(object : WebExtension.TabDelegate {
-                override fun onNewTab(
-                    extension: WebExtension,
-                    details: WebExtension.CreateTabDetails,
-                ): GeckoResult<GeckoSession> {
-                    val child = GeckoSession(
-                        GeckoSessionSettings.Builder()
-                            .contextId("account-$accountUuid")
-                            .usePrivateMode(false)
-                            .build(),
-                    )
-                    wireSession(child)
-                    child.open(GeckoSpike.runtime(this@GeckoAccountActivity))
-                    runOnUiThread {
-                        showAuthOverlay(
-                            child,
-                            title = extension.metaData.name ?: "Ekstensi",
-                            isConnect = false,
-                        )
-                        details.url?.takeIf { it.isNotBlank() }
-                            ?.let { child.loadUri(it) }
-                    }
-                    return GeckoResult.fromValue(child)
-                }
-
-                override fun onOpenOptionsPage(extension: WebExtension) {
-                    val options = extension.metaData.optionsPageUrl
-                    if (!options.isNullOrBlank()) {
-                        runOnUiThread { openExtensionPage(extension, options) }
-                    }
-                }
-            })
-        }
+        runCatching { extension.setTabDelegate(tabDelegate) }
     }
 
-    /** Options page / extension page in the small top-right panel. */
+    /** Options page / extension page in a large overlay panel. */
     private fun openExtensionPage(extension: WebExtension, url: String) {
+        // Destroyed check BEFORE creating a session: the old popup
+        // path created (and leaked) the session first.
         if (destroyed || isFinishing || isDestroyed) return
+        cancelPendingClick()
+        extensionsById[extension.id] = extension
         val popup = GeckoSession(
             GeckoSessionSettings.Builder()
                 .contextId("account-$accountUuid")
@@ -1176,10 +1718,28 @@ class GeckoAccountActivity : AppCompatActivity() {
         popup.open(GeckoSpike.runtime(this))
         showPopupSession(
             popup, url, extension.metaData.name ?: extension.id,
+            extension.id, isOptions = true,
         )
     }
 
-    private fun openActionPopup(title: String = "Ekstensi"): GeckoResult<GeckoSession> {
+    private fun openActionPopup(
+        extension: WebExtension,
+        toggle: Boolean,
+    ): GeckoResult<GeckoSession>? {
+        // Destroyed check before creating any session; returning
+        // null tells Gecko no popup will be displayed.
+        if (destroyed || isFinishing || isDestroyed) return null
+        cancelPendingClick()
+        // Toggle: a second click on the same extension closes its
+        // popup instead of stacking a fresh session over it.
+        if (toggle && popupSession != null &&
+            popupExtensionId == extension.id && !popupIsOptions
+        ) {
+            runOnUiThread { closePopupPanel() }
+            return null
+        }
+        extensionsById[extension.id] = extension
+        GeckoSpike.recordPopupOpened(this, extension.id, null)
         // Same per-account context as the account page, so the popup
         // sees this account's cookies/storage, not a shared jar.
         val popup = GeckoSession(
@@ -1188,12 +1748,14 @@ class GeckoAccountActivity : AppCompatActivity() {
                 .usePrivateMode(false)
                 .build(),
         )
-        if (destroyed || isFinishing || isDestroyed) {
-            return GeckoResult.fromValue(popup)
-        }
         wireSession(popup)
         popup.open(GeckoSpike.runtime(this))
-        runOnUiThread { showPopupSession(popup, null, title) }
+        val title = extension.metaData.name ?: extension.id
+        runOnUiThread {
+            showPopupSession(
+                popup, null, title, extension.id, isOptions = false,
+            )
+        }
         return GeckoResult.fromValue(popup)
     }
 
@@ -1201,8 +1763,26 @@ class GeckoAccountActivity : AppCompatActivity() {
         popup: GeckoSession,
         uri: String?,
         title: String = "Ekstensi",
+        extensionId: String? = null,
+        isOptions: Boolean = false,
     ) {
+        if (destroyed || isFinishing || isDestroyed) {
+            runCatching { popup.close() }
+            return
+        }
+        // Replace, never stack: close the previous popup session
+        // before showing the new one (the old code overwrote
+        // popupSession and leaked the old session + its delegates).
+        val previous = popupSession
+        cancelPopupWatchdog()
+        popupGeneration++
+        if (previous != null && previous !== popup) {
+            panelRoot.post { runCatching { previous.close() } }
+        }
         popupSession = popup
+        popupExtensionId = extensionId
+        popupIsOptions = isOptions
+        popupLoaded = false
         val view = GeckoView(this)
         popupView = view
         view.setSession(popup)
@@ -1216,9 +1796,28 @@ class GeckoAccountActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(12), 0, dp(4), 0)
         }
-        header.addView(sourceText(title, 14f, textMain, medium = true).apply {
+        header.addView(sourceText(
+            if (isOptions) "$title \u00B7 Options" else title,
+            14f, textMain, medium = true,
+        ).apply {
             layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f)
             gravity = Gravity.CENTER_VERTICAL
+        })
+        val extension = extensionId?.let { extensionsById[it] }
+        val optionsUrl = extension?.let { optionsUrlFor(it) }
+        if (!isOptions && extension != null && optionsUrl != null) {
+            header.addView(sourceButton("Options").apply {
+                layoutParams = LinearLayout.LayoutParams(-2, dp(44))
+                contentDescription = "Buka Options $title"
+                setOnClickListener {
+                    openExtensionPage(extension, optionsUrl)
+                }
+            })
+        }
+        header.addView(sourceButton("\u21BB").apply {
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+            contentDescription = "Muat ulang popup"
+            setOnClickListener { reloadPopup() }
         })
         header.addView(sourceButton("\u2715").apply {
             layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
@@ -1226,22 +1825,138 @@ class GeckoAccountActivity : AppCompatActivity() {
             setOnClickListener { closePopupPanel() }
         })
         panel.addView(header)
-        val maxPopupHeight = (
-            resources.displayMetrics.heightPixels * 0.7f
-            ).toInt().coerceAtLeast(dp(200))
-        panel.addView(
-            view,
-            LinearLayout.LayoutParams(-1, minOf(dp(480), maxPopupHeight)),
-        )
-        showPanel(panel)
+        val progress = ProgressBar(
+            this, null, android.R.attr.progressBarStyleHorizontal,
+        ).apply {
+            isIndeterminate = true
+            layoutParams = LinearLayout.LayoutParams(-1, dp(3))
+            visibility = View.VISIBLE
+        }
+        popupProgress = progress
+        panel.addView(progress)
+        // Error bar (watchdog / load failure): message + Muat ulang
+        // + Options, replacing the endless spinner.
+        val errorText = sourceText("", 13f, textMain)
+        popupErrorText = errorText
+        val errorBar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            visibility = View.GONE
+        }
+        errorBar.addView(errorText)
+        val errorButtons = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+        }
+        errorButtons.addView(sourceButton("Muat ulang").apply {
+            layoutParams = LinearLayout.LayoutParams(-2, dp(44)).apply {
+                topMargin = dp(6)
+            }
+            setOnClickListener { reloadPopup() }
+        })
+        if (!isOptions && extension != null && optionsUrl != null) {
+            errorButtons.addView(sourceButton("Options").apply {
+                layoutParams = LinearLayout.LayoutParams(-2, dp(44)).apply {
+                    topMargin = dp(6)
+                    marginStart = dp(8)
+                }
+                setOnClickListener {
+                    openExtensionPage(extension, optionsUrl)
+                }
+            })
+        }
+        errorBar.addView(errorButtons)
+        popupErrorBar = errorBar
+        panel.addView(errorBar)
+        val screenHeight = resources.displayMetrics.heightPixels
+        val screenWidth = resources.displayMetrics.widthPixels
+        if (isOptions) {
+            // Options pages are full forms: large overlay, not the
+            // small popup panel they used to be squeezed into.
+            val height = (screenHeight * 0.85f).toInt()
+                .coerceAtLeast(dp(320))
+            panel.addView(
+                view,
+                LinearLayout.LayoutParams(-1, height),
+            )
+            showPanel(
+                panel,
+                widthPx = minOf(dp(560), screenWidth - dp(24))
+                    .coerceAtLeast(dp(280)),
+            )
+        } else {
+            val maxPopupHeight = (screenHeight * 0.7f).toInt()
+                .coerceAtLeast(dp(200))
+            panel.addView(
+                view,
+                LinearLayout.LayoutParams(-1, minOf(dp(480), maxPopupHeight)),
+            )
+            showPanel(panel)
+        }
+        armPopupWatchdog()
         if (uri != null) popup.loadUri(uri)
     }
 
-    private fun showPanel(panel: View) {
+    private fun reloadPopup() {
+        if (destroyed || isFinishing || isDestroyed) return
+        val popup = popupSession ?: return
+        popupLoaded = false
+        hidePopupError()
+        popupProgress?.visibility = View.VISIBLE
+        armPopupWatchdog()
+        runCatching { popup.reload() }
+    }
+
+    private fun showPopupError(message: String) {
+        popupErrorText?.text = message
+        popupErrorBar?.visibility = View.VISIBLE
+    }
+
+    private fun hidePopupError() {
+        popupErrorBar?.visibility = View.GONE
+    }
+
+    private fun cancelPopupWatchdog() {
+        popupWatchdog?.let { uiHandler.removeCallbacks(it) }
+        popupWatchdog = null
+    }
+
+    /**
+     * ~10s watchdog: a popup that has not finished loading (waiting
+     * on a permission nobody answered, dead background, hung page)
+     * stops spinning and offers Muat ulang / Options.
+     */
+    private fun armPopupWatchdog() {
+        cancelPopupWatchdog()
+        val generation = popupGeneration
+        val watchdog = Runnable {
+            if (destroyed || isFinishing || isDestroyed) return@Runnable
+            if (generation != popupGeneration) return@Runnable
+            if (popupSession == null || popupLoaded) return@Runnable
+            popupProgress?.visibility = View.GONE
+            showPopupError(
+                (if (popupIsOptions) "Options" else "Popup") +
+                    " belum selesai dimuat setelah " +
+                    "${POPUP_WATCHDOG_MS / 1000} detik. Ekstensi " +
+                    "mungkin menunggu izin atau background-nya " +
+                    "tidak merespons. Coba Muat ulang" +
+                    if (popupOptionsAvailable()) {
+                        ", atau buka Options."
+                    } else {
+                        "."
+                    },
+            )
+        }
+        popupWatchdog = watchdog
+        uiHandler.postDelayed(watchdog, POPUP_WATCHDOG_MS)
+    }
+
+    private fun showPanel(panel: View, widthPx: Int? = null) {
         panelRoot.removeAllViews()
         panelRoot.visibility = View.VISIBLE
         panelRoot.setOnClickListener { closePopupPanel() }
-        val width = minOf(dp(360), resources.displayMetrics.widthPixels - dp(24))
+        val width = widthPx
+            ?: minOf(dp(360), resources.displayMetrics.widthPixels - dp(24))
         val params = FrameLayout.LayoutParams(width, -2).apply {
             gravity = Gravity.TOP or Gravity.END
             topMargin = dp(8)
@@ -1251,14 +1966,24 @@ class GeckoAccountActivity : AppCompatActivity() {
         panelRoot.addView(panel, params)
     }
 
-    private fun closePopupPanel() {
+    private fun closePopupPanel(keepPendingClick: Boolean = false) {
         // Extension list/popup only. Never touches the auth session, so
         // dismissing the panel cannot kill a Connect flow.
+        cancelPopupWatchdog()
+        if (!keepPendingClick) cancelPendingClick()
+        popupGeneration++
+        panelGeneration++
         panelRoot.removeAllViews()
         panelRoot.visibility = View.GONE
         val closing = popupSession
         popupSession = null
         popupView = null
+        popupExtensionId = null
+        popupIsOptions = false
+        popupLoaded = false
+        popupProgress = null
+        popupErrorBar = null
+        popupErrorText = null
         if (closing != null) {
             panelRoot.post { runCatching { closing.close() } }
         }
@@ -1384,6 +2109,9 @@ class GeckoAccountActivity : AppCompatActivity() {
         toast("Memasang ekstensi\u2026")
         GeckoSpike.installFromUrl(this, url) { result ->
             runOnUiThread {
+                if (destroyed || isFinishing || isDestroyed) {
+                    return@runOnUiThread
+                }
                 result.fold(
                     onSuccess = { ext ->
                         toast("Terpasang: ${ext.metaData.name ?: ext.id}")
@@ -1464,16 +2192,26 @@ class GeckoAccountActivity : AppCompatActivity() {
                     return
                 }
                 if (name.endsWith(".xpi", ignoreCase = true)) {
-                    GeckoSpike.installSigned(this, Uri.fromFile(local).toString()).accept(
-                        { ext ->
-                            local.delete()
-                            runOnUiThread { toast("Terpasang: ${ext?.metaData?.name ?: ext?.id}"); refreshExtensionDelegates(); showExtensionPanel() }
-                        },
-                        { error ->
-                            local.delete()
-                            runOnUiThread { toast("Gagal pasang XPI: ${GeckoSpike.describeError(error)}") }
-                        },
-                    )
+                    // installFromFile records manifest popup/options
+                    // paths and posts the install to the main thread.
+                    GeckoSpike.installFromFile(this, local) { result ->
+                        local.delete()
+                        runOnUiThread {
+                            if (destroyed || isFinishing || isDestroyed) {
+                                return@runOnUiThread
+                            }
+                            result.fold(
+                                onSuccess = { ext ->
+                                    toast("Terpasang: ${ext.metaData.name ?: ext.id}")
+                                    refreshExtensionDelegates()
+                                    showExtensionPanel()
+                                },
+                                onFailure = { error ->
+                                    toast("Gagal pasang XPI: ${GeckoSpike.describeError(error)}")
+                                },
+                            )
+                        }
+                    }
                 } else {
                     confirmUnsignedInstall(local)
                 }
@@ -1512,6 +2250,9 @@ class GeckoAccountActivity : AppCompatActivity() {
                 GeckoSpike.installChromeConverted(this, local) { result ->
                     local.delete()
                     runOnUiThread {
+                        if (destroyed || isFinishing || isDestroyed) {
+                            return@runOnUiThread
+                        }
                         result.fold(
                             onSuccess = { ext ->
                                 toast("Terpasang: ${ext.metaData.name ?: ext.id}")
@@ -2137,13 +2878,32 @@ class GeckoAccountActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         destroyed = true
-        // Detach extension action delegates so a dead activity is not
+        cancelPopupWatchdog()
+        cancelPendingClick()
+        popupGeneration++
+        panelGeneration++
+        androidPermissionCallback?.let { runCatching { it.reject() } }
+        androidPermissionCallback = null
+        androidPermissionNames = emptyArray()
+        // Detach extension delegates so a dead activity is not
         // kept alive (or called) through the runtime's extensions.
         extensionsById.values.forEach { extension ->
             runCatching { extension.setActionDelegate(null) }
+            runCatching { extension.setTabDelegate(null) }
+            session?.let { tab ->
+                runCatching {
+                    tab.webExtensionController
+                        .setActionDelegate(extension, null)
+                }
+            }
         }
         extensionsById.clear()
-        actions.clear()
+        actionStates.clear()
+        delegateAttachedIds.clear()
+        popupExtensionId = null
+        popupProgress = null
+        popupErrorBar = null
+        popupErrorText = null
         GeckoSpike.clearAccountProxy()
         cancelVerification()
         probeCallbacks.clear()
