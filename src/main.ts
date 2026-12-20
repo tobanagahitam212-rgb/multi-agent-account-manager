@@ -11647,8 +11647,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                           : `<div class="tpl-preview">${escapeHtml(t("Ekstensi GeckoView \u00b7 detail manifest tidak tersedia dari runtime"))}</div>`
                       }
                       ${
-                        item.popupPath || item.optionsPath
-                          ? `<div class="tpl-preview">${escapeHtml([item.popupPath ? t("Popup: {0}", item.popupPath) : "", item.optionsPath ? t("Options: {0}", item.optionsPath) : ""].filter(Boolean).join(" · "))}</div>`
+                        item.popupPath || item.hasPopup || item.optionsPath
+                          ? `<div class="tpl-preview">${escapeHtml([item.popupPath ? t("Popup: {0}", item.popupPath) : item.hasPopup ? t("Popup tersedia dari tombol puzzle di toolbar atas saat akun dibuka") : "", item.optionsPath ? t("Options: {0}", item.optionsPath) : ""].filter(Boolean).join(" · "))}</div>`
                           : ""
                       }
                       ${

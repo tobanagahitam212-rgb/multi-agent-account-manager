@@ -88,6 +88,7 @@ export interface BrowserExtensionMeta {
   chromeId?: string | null;
   sourceUrl?: string | null;
   popupPath?: string | null;
+  hasPopup?: boolean;
   optionsPath?: string | null;
   backgroundKind?: string | null;
   backgroundScripts?: string[];
